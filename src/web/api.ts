@@ -24,6 +24,8 @@ export interface UserLimits {
   minMemoryMiB: number;
   maxMemoryMiB: number;
   defaultMemoryMiB: number;
+  defaultCpus: number;
+  maxCpusPerInstance: number;
   idleTimeoutMinutes: number;
 }
 
@@ -38,6 +40,7 @@ export interface InstanceStatsView {
   uptimeMs: number;
   memoryMiB: number;
   cpus: number;
+  transport: string;
   netRxBytes: number;
   netTxBytes: number;
   diskReads: number;
@@ -124,6 +127,7 @@ export const api = {
     name: string;
     distro: DistroId;
     memoryMiB: number;
+    cpus: number;
     network: boolean;
     autoStart: boolean;
   }) =>
@@ -131,7 +135,7 @@ export const api = {
       method: "POST",
       body: JSON.stringify(payload)
     }),
-  updateInstance: (id: string, patch: { name?: string; memoryMiB?: number; network?: boolean }) =>
+  updateInstance: (id: string, patch: { name?: string; memoryMiB?: number; cpus?: number; network?: boolean }) =>
     requestJson<{ instance: InstanceView }>(`/api/instances/${encodeURIComponent(id)}`, {
       method: "PATCH",
       body: JSON.stringify(patch)

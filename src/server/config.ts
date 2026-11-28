@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 
 export interface OidcConfig {
@@ -33,6 +34,8 @@ export interface AppConfig {
   defaultMemoryMiB: number;
   minMemoryMiB: number;
   maxMemoryMiB: number;
+  defaultCpus: number;
+  maxCpusPerInstance: number;
   idleTimeoutMs: number;
   maxUploadBytes: number;
 }
@@ -108,8 +111,11 @@ export function loadConfig(): AppConfig {
   const defaultDevUser = process.env.DEV_USER || "developer";
 
   const minMemoryMiB = intEnv("MIN_MEMORY_MIB", 128, 64, 512);
-  const maxMemoryMiB = intEnv("MAX_MEMORY_MIB", 1024, minMemoryMiB, 4096);
-  const defaultMemoryMiB = Math.min(maxMemoryMiB, Math.max(minMemoryMiB, intEnv("DEFAULT_MEMORY_MIB", 256, minMemoryMiB, maxMemoryMiB)));
+  const maxMemoryMiB = intEnv("MAX_MEMORY_MIB", 2048, minMemoryMiB, 4096);
+  const defaultMemoryMiB = Math.min(maxMemoryMiB, Math.max(minMemoryMiB, intEnv("DEFAULT_MEMORY_MIB", 512, minMemoryMiB, maxMemoryMiB)));
+  const hostCpus = Math.max(1, os.cpus().length);
+  const maxCpusPerInstance = intEnv("MAX_CPUS_PER_INSTANCE", Math.min(4, hostCpus), 1, 8);
+  const defaultCpus = Math.min(maxCpusPerInstance, Math.max(1, intEnv("DEFAULT_CPUS", Math.min(2, maxCpusPerInstance), 1, maxCpusPerInstance)));
 
   return {
     port,
@@ -129,6 +135,8 @@ export function loadConfig(): AppConfig {
     defaultMemoryMiB,
     minMemoryMiB,
     maxMemoryMiB,
+    defaultCpus,
+    maxCpusPerInstance,
     idleTimeoutMs: intEnv("IDLE_TIMEOUT_MINUTES", 30, 0, 1440) * 60_000,
     maxUploadBytes: intEnv("MAX_UPLOAD_MB", 50, 1, 500) * 1024 * 1024
   };

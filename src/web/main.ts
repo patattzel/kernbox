@@ -735,9 +735,12 @@ function renderModal(): void {
     const limits = state.limits!;
     let chosenDistro: DistroId = "alpine";
     const defaultName = `playground-${state.instances.length + 1}`;
-    const memOptions = [128, 256, 512, 1024].filter((m) => m >= limits.minMemoryMiB && m <= limits.maxMemoryMiB);
+    const memOptions = [128, 256, 512, 1024, 2048].filter((m) => m >= limits.minMemoryMiB && m <= limits.maxMemoryMiB);
     if (!memOptions.includes(limits.defaultMemoryMiB)) memOptions.push(limits.defaultMemoryMiB);
     memOptions.sort((a, b) => a - b);
+    const cpuOptions = [1, 2, 4].filter((c) => c <= limits.maxCpusPerInstance);
+    if (!cpuOptions.includes(limits.defaultCpus)) cpuOptions.push(limits.defaultCpus);
+    cpuOptions.sort((a, b) => a - b);
 
     layer.innerHTML = `
       <div class="modal-backdrop" id="modal-backdrop">
@@ -765,16 +768,29 @@ function renderModal(): void {
                   .join("")}
               </div>
             </div>
-            <div class="field">
-              <label for="new-mem">Guest Memory (RAM)</label>
-              <select id="new-mem" class="input">
-                ${memOptions
-                  .map(
-                    (m) =>
-                      `<option value="${m}" ${m === limits.defaultMemoryMiB ? "selected" : ""}>${m} MiB</option>`
-                  )
-                  .join("")}
-              </select>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+              <div class="field">
+                <label for="new-mem">Guest Memory (RAM)</label>
+                <select id="new-mem" class="input">
+                  ${memOptions
+                    .map(
+                      (m) =>
+                        `<option value="${m}" ${m === limits.defaultMemoryMiB ? "selected" : ""}>${m} MiB</option>`
+                    )
+                    .join("")}
+                </select>
+              </div>
+              <div class="field">
+                <label for="new-cpus">vCPUs (SMP)</label>
+                <select id="new-cpus" class="input">
+                  ${cpuOptions
+                    .map(
+                      (c) =>
+                        `<option value="${c}" ${c === limits.defaultCpus ? "selected" : ""}>${c} ${c === 1 ? "CPU" : "CPUs"}</option>`
+                    )
+                    .join("")}
+                </select>
+              </div>
             </div>
             <label class="checkbox-row">
               <input type="checkbox" id="new-net" checked />
@@ -811,13 +827,14 @@ function renderModal(): void {
       const submitBtn = document.getElementById("create-submit") as HTMLButtonElement;
       const name = (document.getElementById("new-name") as HTMLInputElement).value.trim();
       const memoryMiB = Number((document.getElementById("new-mem") as HTMLSelectElement).value);
+      const cpus = Number((document.getElementById("new-cpus") as HTMLSelectElement).value);
       const network = (document.getElementById("new-net") as HTMLInputElement).checked;
       const autoStart = (document.getElementById("new-autostart") as HTMLInputElement).checked;
 
       submitBtn.disabled = true;
       submitBtn.textContent = autoStart ? "Creating & booting..." : "Creating...";
       try {
-        const { instance } = await api.createInstance({ name, distro: chosenDistro, memoryMiB, network, autoStart });
+        const { instance } = await api.createInstance({ name, distro: chosenDistro, memoryMiB, cpus, network, autoStart });
         state.modal = null;
         renderModal();
         state.selectedId = instance.id;
@@ -904,6 +921,14 @@ function renderModal(): void {
       }
     });
   } else if (state.modal === "rename" && inst) {
+    const limits = state.limits!;
+    const memOptions = [128, 256, 512, 1024, 2048].filter((m) => m >= limits.minMemoryMiB && m <= limits.maxMemoryMiB);
+    if (!memOptions.includes(inst.memoryMiB)) memOptions.push(inst.memoryMiB);
+    memOptions.sort((a, b) => a - b);
+    const cpuOptions = [1, 2, 4].filter((c) => c <= limits.maxCpusPerInstance);
+    if (!cpuOptions.includes(inst.cpus)) cpuOptions.push(inst.cpus);
+    cpuOptions.sort((a, b) => a - b);
+
     layer.innerHTML = `
       <div class="modal-backdrop" id="modal-backdrop">
         <div class="modal">
@@ -913,9 +938,23 @@ function renderModal(): void {
               <label for="edit-name">Instance Name</label>
               <input id="edit-name" class="input" type="text" required maxlength="48" value="${escapeHtml(inst.name)}" />
             </div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+              <div class="field">
+                <label for="edit-mem">Guest Memory (RAM)</label>
+                <select id="edit-mem" class="input">
+                  ${memOptions.map((m) => `<option value="${m}" ${m === inst.memoryMiB ? "selected" : ""}>${m} MiB</option>`).join("")}
+                </select>
+              </div>
+              <div class="field">
+                <label for="edit-cpus">vCPUs (SMP)</label>
+                <select id="edit-cpus" class="input">
+                  ${cpuOptions.map((c) => `<option value="${c}" ${c === inst.cpus ? "selected" : ""}>${c} ${c === 1 ? "CPU" : "CPUs"}</option>`).join("")}
+                </select>
+              </div>
+            </div>
             <label class="checkbox-row">
               <input type="checkbox" id="edit-net" ${inst.network ? "checked" : ""} />
-              <span>Enable internet access (takes effect on next start)</span>
+              <span>Enable internet access (RAM/CPU/net changes apply on next start)</span>
             </label>
             <div class="modal-actions">
               <button type="button" class="btn" id="modal-cancel">Cancel</button>
@@ -932,11 +971,13 @@ function renderModal(): void {
     layer.querySelector("#rename-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       const name = (document.getElementById("edit-name") as HTMLInputElement).value.trim();
+      const memoryMiB = Number((document.getElementById("edit-mem") as HTMLSelectElement).value);
+      const cpus = Number((document.getElementById("edit-cpus") as HTMLSelectElement).value);
       const network = (document.getElementById("edit-net") as HTMLInputElement).checked;
       state.modal = null;
       renderModal();
       try {
-        await api.updateInstance(inst.id, { name, network });
+        await api.updateInstance(inst.id, { name, memoryMiB, cpus, network });
         await refreshInstances(false);
         toast("Settings saved", "success");
       } catch (err) {
@@ -1134,10 +1175,10 @@ function renderApp(connectIfRunning: boolean): void {
       <span class="active-title">${escapeHtml(inst.name)}</span>
       <span class="badge badge-${inst.distro}">${inst.distro}</span>
       <div class="stat-pills">
-        <span class="stat-pill">${inst.memoryMiB} MiB</span>
+        <span class="stat-pill">${inst.cpus} vCPU · ${inst.memoryMiB} MiB</span>
         <span class="stat-pill">OS ${formatBytes(inst.diskUsageBytes)}</span>
         <span class="stat-pill">/work ${formatBytes(inst.workUsageBytes)}</span>
-        ${inst.stats ? `<span class="stat-pill">up ${formatUptime(inst.stats.uptimeMs)}</span>` : ""}
+        ${inst.stats ? `<span class="stat-pill">JIT ${inst.stats.jitCompiled} · up ${formatUptime(inst.stats.uptimeMs)}</span>` : ""}
         ${inst.network ? `<span class="stat-pill">net on</span>` : `<span class="stat-pill">offline</span>`}
       </div>
     </div>

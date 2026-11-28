@@ -246,6 +246,7 @@ export class VmManager {
           uptimeMs: Math.round(st.uptimeMs),
           memoryMiB: rt.vm.memoryMiB,
           cpus: st.cpus,
+          transport: rt.vm.transport,
           netRxBytes: st.net?.rx ?? 0,
           netTxBytes: st.net?.tx ?? 0,
           diskReads: st.block?.reads ?? 0,
@@ -290,7 +291,7 @@ export class VmManager {
       this.config.minMemoryMiB,
       Math.min(this.config.maxMemoryMiB, Math.floor(params.memoryMiB ?? this.config.defaultMemoryMiB))
     );
-    const cpus = Math.max(1, Math.min(2, Math.floor(params.cpus ?? 1)));
+    const cpus = Math.max(1, Math.min(this.config.maxCpusPerInstance, Math.floor(params.cpus ?? this.config.defaultCpus)));
     const network = params.network ?? true;
 
     const meta = await this.storage.createInstanceRecord({
@@ -310,7 +311,7 @@ export class VmManager {
   async updateInstance(
     userId: string,
     instanceId: string,
-    patch: { name?: string; memoryMiB?: number; network?: boolean }
+    patch: { name?: string; memoryMiB?: number; cpus?: number; network?: boolean }
   ): Promise<InstanceView> {
     const meta = await this.storage.readMeta(userId, instanceId);
     if (!meta) throw new Error("Instance not found");
@@ -325,6 +326,9 @@ export class VmManager {
         this.config.minMemoryMiB,
         Math.min(this.config.maxMemoryMiB, Math.floor(patch.memoryMiB))
       );
+    }
+    if (typeof patch.cpus === "number" && Number.isFinite(patch.cpus)) {
+      meta.cpus = Math.max(1, Math.min(this.config.maxCpusPerInstance, Math.floor(patch.cpus)));
     }
     if (typeof patch.network === "boolean") {
       meta.network = patch.network;
@@ -393,7 +397,8 @@ export class VmManager {
               }
             : undefined,
           memoryMiB: meta.memoryMiB,
-          cpus: meta.cpus,
+          cpus: Math.max(1, Math.min(this.config.maxCpusPerInstance, meta.cpus || 1)),
+          jit: true,
           log: (msg) => {
             if (process.env.DEBUG_VM === "1") {
               console.log(`[vm:${meta.id}] ${msg}`);

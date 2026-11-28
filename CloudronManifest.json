@@ -4,11 +4,11 @@
   "author": "Kernbox Contributors",
   "tagline": "Multi-user personal Linux playgrounds powered by unkernel",
   "description": "file://DESCRIPTION.md",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "healthCheckPath": "/health",
   "httpPort": 3000,
   "manifestVersion": 2,
-  "memoryLimit": 1073741824,
+  "memoryLimit": 2147483648,
   "minBoxVersion": "10.0.0",
   "icon": "logo.png",
   "addons": {

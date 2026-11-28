@@ -430,6 +430,7 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
         name: "alpine-box",
         distro: "alpine",
         memoryMiB: 192,
+        cpus: 2,
         network: true,
         autoStart: true
       })
@@ -439,10 +440,14 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
     assert.equal(created.data.instance.distro, "alpine");
     assert.equal(created.data.instance.status, "running");
 
-    // Verify real Alpine userland
+    // Verify real Alpine userland and SMP 2-CPU boot
     const rel = await handle.vmManager.execInInstance("dev:alice-alpine", instId, "cat", ["/etc/alpine-release"]);
     assert.equal(rel.exitCode, 0);
     assert.match(rel.stdout.trim(), /^\d+\.\d+/);
+
+    const nproc = await handle.vmManager.execInInstance("dev:alice-alpine", instId, "nproc", []);
+    assert.equal(nproc.exitCode, 0);
+    assert.equal(nproc.stdout.trim(), "2");
 
     // Write a file into /etc (root overlay -> persisted in kwdata.img)
     const writeOverlay = await handle.vmManager.execInInstance("dev:alice-alpine", instId, "sh", [

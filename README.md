@@ -57,9 +57,8 @@ Kernbox is packaged as a ready-to-install **Cloudron Community App** (`CloudronM
 
 ### Prerequisites
 
-- A Cloudron server (v8.3+ recommended)
-- The [Cloudron CLI](https://docs.cloudron.io/packaging/cli/) (`npm install -g cloudron`) logged into your Cloudron instance
-- Docker (or a container registry such as GHCR / Docker Hub)
+- A Cloudron server (**v10.0+** required for Community App `CloudronVersions.json` installs)
+- For CLI installs/builds: the [Cloudron CLI](https://docs.cloudron.io/packaging/cli/) (`npm install -g cloudron`) logged into your Cloudron instance
 
 ### Quick Install via Cloudron Community App URL (Recommended)
 
@@ -118,8 +117,10 @@ On first boot, `start.sh` creates `/app/data/env.sh`. Edit it via the Cloudron F
 | `MAX_INSTANCES_PER_USER` | `12` | Maximum stored instances per user |
 | `MAX_RUNNING_PER_USER` | `3` | Maximum concurrently running VMs per user |
 | `MIN_MEMORY_MIB` | `128` | Minimum selectable guest RAM (MiB) |
-| `DEFAULT_MEMORY_MIB` | `256` | Default guest RAM for new instances (MiB) |
-| `MAX_MEMORY_MIB` | `1024` | Maximum selectable guest RAM (MiB) |
+| `DEFAULT_MEMORY_MIB` | `512` | Default guest RAM for new instances (MiB) |
+| `MAX_MEMORY_MIB` | `2048` | Maximum selectable guest RAM (MiB) |
+| `DEFAULT_CPUS` | `2` | Default SMP vCPU count for new instances |
+| `MAX_CPUS_PER_INSTANCE` | `4` | Maximum selectable SMP vCPUs per instance (up to host CPU count) |
 | `IDLE_TIMEOUT_MINUTES` | `30` | Auto-stop VMs with no active terminal after N minutes (`0` disables) |
 | `MAX_UPLOAD_MB` | `50` | Maximum `/work` file upload size (MiB) |
 | `ALLOW_PRIVATE_NETWORK` | `false` | Allow guests to connect to RFC1918/loopback IPs (keep `false` on multi-user servers!) |

@@ -40,11 +40,57 @@
           "https://raw.githubusercontent.com/patattzel/kernbox/main/docs/screenshot.png"
         ],
         "changelog": "Initial release of Kernbox: multi-user unkernel Linux playgrounds (Alpine, Debian, BusyBox) with Cloudron OIDC SSO, persistent /app/data OS overlays & /work 9p mounts, multi-tab xterm.js terminal with scrollback replay, /work file browser, guest HTTP port preview, and SSRF-safe outbound Wisp proxy.",
-        "postInstallMessage": "### Welcome to Kernbox\n\n1. Open the app URL and sign in with your **Cloudron account** (OpenID Connect is pre-configured automatically).\n2. Click **+ New** in the sidebar to create your first Alpine, Debian, or BusyBox Linux playground.\n3. Files saved inside `/work` inside any VM are mounted directly to `/app/data` on Cloudron and included in your Cloudron backups.\n\n### Tuning Quotas & Limits\n\nYou can customize per-user quotas, guest RAM limits, idle auto-stop timeouts, and private network rules by editing `/app/data/env.sh` via the Cloudron File Manager and restarting the app.",
+        "postInstallMessage": "### Welcome to Kernbox\n\n1. Open the app URL and sign in with your **Cloudron account** (OpenID Connect is pre-configured automatically).\n2. Click **+ New** in the sidebar to create your first Alpine, Debian, or BusyBox Linux playground.\n3. Files saved inside `/work` inside any VM are mounted directly to `/app/data` on Cloudron and included in your Cloudron backups.\n\n### Tuning Quotas & Limits\n\nYou can customize per-user quotas, guest RAM/CPU limits, idle auto-stop timeouts, and private network rules by editing `/app/data/env.sh` via the Cloudron File Manager and restarting the app.",
         "dockerImage": "ghcr.io/patattzel/kernbox:0.1.0"
       },
       "creationDate": "Sat, 28 Nov 2026 20:10:00 GMT",
       "ts": "Sat, 28 Nov 2026 20:10:00 GMT",
+      "publishState": "published"
+    },
+    "0.2.0": {
+      "manifest": {
+        "id": "org.kernbox.cloudronapp",
+        "title": "Kernbox",
+        "author": "Kernbox Contributors",
+        "tagline": "Multi-user personal Linux playgrounds powered by unkernel",
+        "description": "**Kernbox** gives every Cloudron user their own personal Linux playgrounds — booting real Alpine Linux, Debian 13, or BusyBox environments in under a second inside an isolated WebAssembly Linux 7.x kernel powered by [unkernel](https://github.com/pithings/unkernel).\n\n### Highlights\n\n- **Cloudron SSO & Multi-User Isolation**: Every Cloudron user signs in via OpenID Connect (OIDC) and manages their own private instances.\n- **Multi-Core SMP & Wasm JIT Performance**: Runs each playground in its own shared-memory worker thread with SMP multi-core vCPUs (up to 4 vCPUs), runtime Wasm JIT compilation, and zero-latency TCP_NODELAY terminal streaming.\n- **Persistent Server-Side Storage & Backups**: Each instance stores its OS overlay (`kwdata.img`) and live-mounted `/work` workspace directly inside Cloudron's `/app/data`, automatically included in Cloudron backups and accessible across devices.\n- **Instant Instance Switching**: Create, start, stop, restart, clone, or reset OS overlays (while optionally keeping `/work`) in one click.\n- **Multi-Tab Persistent Terminal**: Powered by `xterm.js` with server-side scrollback replay — close your browser tab or switch devices and resume right where you left off.\n- **Built-in `/work` File Browser & Port Preview**: Upload/download files directly into `/work` and preview HTTP servers running on guest loopback ports over vsock.\n- **No Privileged Container Required**: Runs completely inside Cloudron's standard unprivileged, read-only container with an SSRF-safe outbound network proxy.",
+        "version": "0.2.0",
+        "healthCheckPath": "/health",
+        "httpPort": 3000,
+        "manifestVersion": 2,
+        "memoryLimit": 2147483648,
+        "minBoxVersion": "10.0.0",
+        "addons": {
+          "localstorage": {},
+          "oidc": {
+            "loginRedirectUri": "/auth/callback",
+            "logoutRedirectUri": "/"
+          }
+        },
+        "tags": [
+          "linux",
+          "terminal",
+          "sandbox",
+          "playground",
+          "developer",
+          "wasm"
+        ],
+        "website": "https://github.com/patattzel/kernbox",
+        "documentationUrl": "https://github.com/patattzel/kernbox#readme",
+        "packageUrl": "https://github.com/patattzel/kernbox",
+        "packagerName": "patattzel",
+        "packagerUrl": "https://github.com/patattzel",
+        "contactEmail": "patattzel@users.noreply.github.com",
+        "iconUrl": "https://raw.githubusercontent.com/patattzel/kernbox/main/logo.png",
+        "mediaLinks": [
+          "https://raw.githubusercontent.com/patattzel/kernbox/main/docs/screenshot.png"
+        ],
+        "changelog": "Performance & Cloudron 10 polish: SMP multi-core vCPU support (1–4 vCPUs, default 2 vCPUs) with SharedArrayBuffer worker transport and Wasm JIT telemetry, TCP_NODELAY + uncompressed zero-latency terminal WebSockets, Node.js V8 compile cache, 2 GiB default Cloudron memory limit (up to 2048 MiB per VM), and Node 24-native GitHub Actions.",
+        "postInstallMessage": "### Welcome to Kernbox\n\n1. Open the app URL and sign in with your **Cloudron account** (OpenID Connect is pre-configured automatically).\n2. Click **+ New** in the sidebar to create your first Alpine, Debian, or BusyBox Linux playground.\n3. Files saved inside `/work` inside any VM are mounted directly to `/app/data` on Cloudron and included in your Cloudron backups.\n\n### Tuning Quotas & Limits\n\nYou can customize per-user quotas, guest RAM/CPU limits, idle auto-stop timeouts, and private network rules by editing `/app/data/env.sh` via the Cloudron File Manager and restarting the app.",
+        "dockerImage": "ghcr.io/patattzel/kernbox:0.2.0"
+      },
+      "creationDate": "Sat, 28 Nov 2026 20:20:00 GMT",
+      "ts": "Sat, 28 Nov 2026 20:20:00 GMT",
       "publishState": "published"
     }
   }

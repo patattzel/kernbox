@@ -1,10 +1,13 @@
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import http from "node:http";
+import * as nodeModule from "node:module";
 import path from "node:path";
 import express from "express";
 import { checkSupport } from "unkernel/node";
 import { WebSocketServer } from "ws";
+
+nodeModule.enableCompileCache?.();
 import { AuthService, type AuthenticatedRequest } from "./auth.js";
 import { loadConfig, type AppConfig } from "./config.js";
 import { DistroManager, isValidDistroId } from "./distro-manager.js";
@@ -89,6 +92,8 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         minMemoryMiB: config.minMemoryMiB,
         maxMemoryMiB: config.maxMemoryMiB,
         defaultMemoryMiB: config.defaultMemoryMiB,
+        defaultCpus: config.defaultCpus,
+        maxCpusPerInstance: config.maxCpusPerInstance,
         idleTimeoutMinutes: Math.round(config.idleTimeoutMs / 60_000)
       }
     });
@@ -112,7 +117,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       const name = typeof req.body?.name === "string" ? req.body.name : "";
       const distro = isValidDistroId(req.body?.distro) ? req.body.distro : "alpine";
       const memoryMiB = typeof req.body?.memoryMiB === "number" ? req.body.memoryMiB : undefined;
-      const cpus = typeof req.body?.cpus === "number" ? req.body.cpus : 1;
+      const cpus = typeof req.body?.cpus === "number" ? req.body.cpus : undefined;
       const network = typeof req.body?.network === "boolean" ? req.body.network : true;
       const autoStart = req.body?.autoStart === true;
 
@@ -157,6 +162,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       const instance = await vmManager.updateInstance(req.user!.id, id, {
         name: typeof req.body?.name === "string" ? req.body.name : undefined,
         memoryMiB: typeof req.body?.memoryMiB === "number" ? req.body.memoryMiB : undefined,
+        cpus: typeof req.body?.cpus === "number" ? req.body.cpus : undefined,
         network: typeof req.body?.network === "boolean" ? req.body.network : undefined
       });
       res.json({ instance });
@@ -486,10 +492,17 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
   }
 
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
+  const wss = new WebSocketServer({
+    noServer: true,
+    perMessageDeflate: false,
+    maxPayload: 1024 * 1024
+  });
 
   server.on("upgrade", async (req, socket, head) => {
     try {
+      if ("setNoDelay" in socket && typeof socket.setNoDelay === "function") {
+        socket.setNoDelay(true);
+      }
       const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
       const match = WS_TERM_PATH_RE.exec(url.pathname);
       if (!match) {

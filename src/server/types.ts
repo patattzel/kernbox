@@ -34,6 +34,7 @@ export interface InstanceStatsView {
   uptimeMs: number;
   memoryMiB: number;
   cpus: number;
+  transport: string;
   netRxBytes: number;
   netTxBytes: number;
   diskReads: number;

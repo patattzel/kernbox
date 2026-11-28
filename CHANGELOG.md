@@ -2,6 +2,15 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.2.0] - 2026-11-28
+
+### Added & Improved
+- **SMP Multi-Core VMs**: Configurable 1–4 vCPUs per instance (default 2 vCPUs) running over `SharedArrayBuffer` worker transport with explicit Wasm JIT enabled and live JIT/vCPU stats in the UI.
+- **Zero-Latency Terminal Streaming**: Enabled `TCP_NODELAY` and disabled WebSocket `perMessageDeflate` compression for instant keystroke echo.
+- **Node.js V8 Compile Cache**: Enabled `module.enableCompileCache()` + `NODE_COMPILE_CACHE=/tmp/node-compile-cache` for faster container startups on Cloudron's read-only rootfs.
+- **Higher Defaults**: 2 GiB default Cloudron container memory limit, 512 MiB default guest RAM (up to 2048 MiB).
+- **Cloudron 10 Community App Catalog**: Published `CloudronVersions.json` (`minBoxVersion: "10.0.0"`) and upgraded all GitHub Actions to Node 24-native versions (`checkout@v7`, `setup-node@v7`, `docker/*@v4/v6/v7`).
+
 ## [0.1.0] - 2026-11-28
 
 ### Added

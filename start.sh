@@ -12,10 +12,12 @@ if [[ ! -f /app/data/env.sh ]]; then
 export MAX_INSTANCES_PER_USER=12
 export MAX_RUNNING_PER_USER=3
 
-# Guest VM memory bounds (MiB)
+# Guest VM compute & memory bounds
 export MIN_MEMORY_MIB=128
-export DEFAULT_MEMORY_MIB=256
-export MAX_MEMORY_MIB=1024
+export DEFAULT_MEMORY_MIB=512
+export MAX_MEMORY_MIB=2048
+export DEFAULT_CPUS=2
+export MAX_CPUS_PER_INSTANCE=4
 
 # Automatically stop idle VMs (minutes with no active terminal connections; 0 disables)
 export IDLE_TIMEOUT_MINUTES=30
@@ -35,6 +37,7 @@ chown -R cloudron:cloudron /app/data
 
 export HOME=/tmp
 export XDG_CACHE_HOME=/app/data/cache
+export NODE_COMPILE_CACHE=/tmp/node-compile-cache
 export DATA_DIR=/app/data
 export BUNDLED_DISTRO_DIR=/app/code/distros
 export WEB_DIST_DIR=/app/code/dist/web
@@ -43,4 +46,4 @@ export NODE_ENV=production
 export ALLOW_DEV_AUTH=false
 
 echo "==> Starting Kernbox on port ${PORT} (Node $(node -v))"
-exec /usr/local/bin/gosu cloudron:cloudron /usr/local/node-24/bin/node /app/code/dist/server/index.js
+exec /usr/local/bin/gosu cloudron:cloudron "$(command -v node)" /app/code/dist/server/index.js
