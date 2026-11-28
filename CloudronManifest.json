@@ -26,8 +26,8 @@
     "developer",
     "wasm"
   ],
-  "website": "https://github.com/kernbox/kernbox",
-  "documentationUrl": "https://github.com/kernbox/kernbox#readme",
-  "contactEmail": "maintainers@kernbox.org",
+  "website": "https://github.com/patattzel/kernbox",
+  "documentationUrl": "https://github.com/patattzel/kernbox#readme",
+  "contactEmail": "patattzel@users.noreply.github.com",
   "postInstallMessage": "file://POSTINSTALL.md"
 }

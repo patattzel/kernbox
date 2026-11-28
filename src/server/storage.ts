@@ -239,7 +239,12 @@ export class InstanceStorage {
    * Safely resolves a user-supplied relative path inside an instance's `/work` folder,
    * rejecting path traversal (`..`), null bytes, and symlink escapes.
    */
-  async resolveSafeWorkPath(userId: string, instanceId: string, relPath: string, opts?: { allowMissing?: boolean }): Promise<string> {
+  async resolveSafeWorkPath(
+    userId: string,
+    instanceId: string,
+    relPath: string,
+    opts?: { allowMissing?: boolean; allowSymlinkLeaf?: boolean }
+  ): Promise<string> {
     if (relPath.includes("\0")) {
       throw new Error("Invalid path");
     }
@@ -253,8 +258,20 @@ export class InstanceStorage {
       throw new Error("Path escapes workspace root");
     }
 
-    // Verify existing ancestor / target does not escape via symlink
-    let checkPath = candidate;
+    // Refuse symlink leaf entries (including dangling symlinks) unless explicitly allowed (e.g. rm)
+    try {
+      const lst = await fsp.lstat(candidate);
+      if (lst.isSymbolicLink() && !opts?.allowSymlinkLeaf) {
+        throw new Error("Refusing to operate through symbolic link");
+      }
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+        throw err;
+      }
+    }
+
+    // Verify every existing ancestor (and target when not a symlink leaf) stays inside rootReal
+    let checkPath = opts?.allowSymlinkLeaf ? path.dirname(candidate) : candidate;
     while (true) {
       try {
         const real = await fsp.realpath(checkPath);

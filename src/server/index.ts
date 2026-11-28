@@ -47,10 +47,18 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
   app.disable("x-powered-by");
   app.set("trust proxy", true);
 
-  app.use((_req, res, next) => {
+  app.use((req, res, next) => {
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("X-Frame-Options", "SAMEORIGIN");
     res.setHeader("Referrer-Policy", "same-origin");
+    // Enforce Origin check on state-changing requests (defense-in-depth alongside SameSite=Lax)
+    if (req.method !== "GET" && req.method !== "HEAD" && req.method !== "OPTIONS") {
+      const origin = req.headers.origin;
+      if (origin && !isAllowedOrigin(origin, req.headers.host, config.appOrigin)) {
+        res.status(403).json({ error: "Cross-origin request rejected" });
+        return;
+      }
+    }
     next();
   });
 
@@ -316,6 +324,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         return;
       }
       const filename = path.basename(absPath).replace(/["\r\n]/g, "_");
+      res.setHeader("Content-Security-Policy", "sandbox");
       res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
       res.setHeader("Content-Type", "application/octet-stream");
       fs.createReadStream(absPath).pipe(res);
@@ -397,7 +406,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       return;
     }
     try {
-      const absPath = await storage.resolveSafeWorkPath(req.user!.id, id, relPath);
+      const absPath = await storage.resolveSafeWorkPath(req.user!.id, id, relPath, { allowSymlinkLeaf: true });
       await fsp.rm(absPath, { recursive: true, force: true });
       res.json({ ok: true });
     } catch (err) {
@@ -443,9 +452,18 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         body: body as BodyInit | undefined
       });
       res.status(guestRes.status);
+      // Isolate guest-served pages in an opaque origin so they cannot call Kernbox's own /api or /ws endpoints
+      res.setHeader("Content-Security-Policy", "sandbox allow-scripts allow-forms allow-popups allow-downloads");
       guestRes.headers.forEach((v, k) => {
         const lower = k.toLowerCase();
-        if (lower === "transfer-encoding" || lower === "connection" || lower === "set-cookie") return;
+        if (
+          lower === "transfer-encoding" ||
+          lower === "connection" ||
+          lower === "set-cookie" ||
+          lower === "content-security-policy"
+        ) {
+          return;
+        }
         res.setHeader(k, v);
       });
       const buf = Buffer.from(await guestRes.arrayBuffer());
@@ -476,6 +494,14 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       const match = WS_TERM_PATH_RE.exec(url.pathname);
       if (!match) {
         socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+
+      // Prevent Cross-Site WebSocket Hijacking (CSWSH)
+      const origin = req.headers.origin;
+      if (origin && !isAllowedOrigin(origin, req.headers.host, config.appOrigin)) {
+        socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
         socket.destroy();
         return;
       }
@@ -580,6 +606,18 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
   };
 
   return { server, port: actualPort, config, storage, auth, vmManager, wisp, close };
+}
+
+function isAllowedOrigin(origin: string, hostHeader: string | undefined, appOrigin: string): boolean {
+  try {
+    const parsedOrigin = new URL(origin);
+    const parsedApp = new URL(appOrigin);
+    if (parsedOrigin.origin === parsedApp.origin) return true;
+    if (hostHeader && parsedOrigin.host.toLowerCase() === hostHeader.toLowerCase()) return true;
+    return false;
+  } catch {
+    return false;
+  }
 }
 
 function paramStr(value: string | string[] | undefined): string {

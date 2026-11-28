@@ -315,7 +315,7 @@ export class AuthService {
           audience: this.config.oidc.clientId
         });
 
-        if (idClaims.nonce && idClaims.nonce !== tx.nonce) {
+        if (idClaims.nonce !== tx.nonce) {
           throw new Error("OIDC nonce mismatch");
         }
 

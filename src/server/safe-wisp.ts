@@ -25,33 +25,90 @@ const INITIAL_BUFFER_PACKETS = 128;
 const CONNECT_TIMEOUT_MS = 15_000;
 const MAX_STREAMS_PER_CLIENT = 128;
 
+function parseIpv6Groups(ip: string): number[] | null {
+  const zoneIdx = ip.indexOf("%");
+  const clean = (zoneIdx >= 0 ? ip.slice(0, zoneIdx) : ip).toLowerCase();
+  const halves = clean.split("::");
+  if (halves.length > 2) return null;
+
+  const parsePart = (part: string): number[] | null => {
+    if (!part) return [];
+    const tokens = part.split(":");
+    const out: number[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (tok.includes(".")) {
+        // Embedded IPv4 must be the last token
+        if (i !== tokens.length - 1 || net.isIPv4(tok) === false) return null;
+        const octets = tok.split(".").map((n) => Number.parseInt(n, 10));
+        out.push((octets[0] << 8) | octets[1], (octets[2] << 8) | octets[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(tok)) return null;
+        out.push(Number.parseInt(tok, 16));
+      }
+    }
+    return out;
+  };
+
+  const left = parsePart(halves[0]);
+  if (!left) return null;
+  if (halves.length === 1) {
+    return left.length === 8 ? left : null;
+  }
+  const right = parsePart(halves[1]);
+  if (!right) return null;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+function isBlockedIpv4Octets(a: number, b: number, _c: number, _d: number): boolean {
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10.0.0.0/8 (RFC1918)
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT / Tailscale)
+  if (a === 127) return true; // 127.0.0.0/8 (loopback)
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local / cloud metadata)
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC1918 / Docker / Cloudron)
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC1918)
+  if (a === 192 && b === 0) return true; // 192.0.0.0/24, 192.0.2.0/24
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15
+  if (a >= 224) return true; // multicast / reserved
+  return false;
+}
+
 export function isBlockedIp(ip: string): boolean {
   const family = net.isIP(ip);
   if (family === 4) {
     const parts = ip.split(".").map((n) => Number.parseInt(n, 10));
     if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) return true;
-    const [a, b] = parts;
-    if (a === 0) return true; // 0.0.0.0/8
-    if (a === 10) return true; // 10.0.0.0/8 (RFC1918)
-    if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT / Tailscale)
-    if (a === 127) return true; // 127.0.0.0/8 (loopback)
-    if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local / cloud metadata)
-    if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC1918 / Docker / Cloudron)
-    if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC1918)
-    if (a === 192 && b === 0) return true; // 192.0.0.0/24, 192.0.2.0/24
-    if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15
-    if (a >= 224) return true; // multicast / reserved
-    return false;
+    return isBlockedIpv4Octets(parts[0], parts[1], parts[2], parts[3]);
   }
   if (family === 6) {
-    const lower = ip.toLowerCase();
-    if (lower === "::" || lower === "::1") return true;
-    if (lower.startsWith("::ffff:")) {
-      return isBlockedIp(lower.slice(7));
+    const g = parseIpv6Groups(ip);
+    if (!g) return true;
+    const isZeroPrefix = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0;
+    // :: (unspecified) or ::1 (loopback)
+    if (isZeroPrefix && g[5] === 0 && g[6] === 0 && (g[7] === 0 || g[7] === 1)) return true;
+    // IPv4-mapped (::ffff:0:0/96) or IPv4-compatible (::0:0/96)
+    if (isZeroPrefix && (g[5] === 0xffff || g[5] === 0)) {
+      return isBlockedIpv4Octets((g[6] >> 8) & 0xff, g[6] & 0xff, (g[7] >> 8) & 0xff, g[7] & 0xff);
     }
-    if (lower.startsWith("fc") || lower.startsWith("fd")) return true; // ULA fc00::/7
-    if (lower.startsWith("fe8") || lower.startsWith("fe9") || lower.startsWith("fea") || lower.startsWith("feb")) return true; // link-local fe80::/10
-    if (lower.startsWith("ff")) return true; // multicast
+    // NAT64 well-known prefix 64:ff9b::/96 and local-use 64:ff9b:1::/48
+    if (g[0] === 0x0064 && g[1] === 0xff9b && ((g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) || g[2] === 1)) {
+      return isBlockedIpv4Octets((g[6] >> 8) & 0xff, g[6] & 0xff, (g[7] >> 8) & 0xff, g[7] & 0xff);
+    }
+    // 6to4 (2002::/16) carrying embedded IPv4 in g[1], g[2]
+    if (g[0] === 0x2002) {
+      return isBlockedIpv4Octets((g[1] >> 8) & 0xff, g[1] & 0xff, (g[2] >> 8) & 0xff, g[2] & 0xff);
+    }
+    // Discard-only 100::/64
+    if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true;
+    // Unique local fc00::/7
+    if ((g[0] & 0xfe00) === 0xfc00) return true;
+    // Link-local fe80::/10 and site-local fec0::/10
+    if ((g[0] & 0xffc0) === 0xfe80 || (g[0] & 0xffc0) === 0xfec0) return true;
+    // Multicast ff00::/8
+    if ((g[0] & 0xff00) === 0xff00) return true;
     return false;
   }
   return true;

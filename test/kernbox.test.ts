@@ -75,6 +75,12 @@ describe("SSRF-safe Wisp relay & IP filtering", () => {
       "::",
       "::ffff:127.0.0.1",
       "::ffff:172.18.0.2",
+      "::ffff:7f00:1",
+      "0:0:0:0:0:0:0:1",
+      "0:0:0:0:0:ffff:7f00:0001",
+      "64:ff9b::127.0.0.1",
+      "2002:7f00:0001::1",
+      "100::1",
       "fc00::1",
       "fd12::1",
       "fe80::1"
@@ -255,6 +261,40 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
     const traversalRes = await alice.fetch(`/api/instances/${instId}/files/download?path=../meta.json`);
     assert.equal(traversalRes.status, 400);
 
+    // Dangling symlink upload escape must be rejected
+    const workDir = handle.storage.instancePaths("dev:alice", instId).workDir;
+    await fsp.symlink("/tmp/kernbox-should-never-exist", path.join(workDir, "dangling-escape"));
+    const symlinkUpload = await alice.fetch(`/api/instances/${instId}/files/upload?path=dangling-escape`, {
+      method: "PUT",
+      body: "pwned"
+    });
+    assert.equal(symlinkUpload.status, 400);
+    assert.equal(fs.existsSync("/tmp/kernbox-should-never-exist"), false);
+    // Deleting the symlink itself is allowed and only removes the link
+    const delLink = await alice.fetch(`/api/instances/${instId}/files?path=dangling-escape`, { method: "DELETE" });
+    assert.equal(delLink.status, 200);
+
+    // Cross-origin POST (CSRF) and cross-origin WS upgrade (CSWSH) must be rejected with 403
+    const csrfRes = await alice.fetch(`/api/instances/${instId}/stop`, {
+      method: "POST",
+      headers: { origin: "https://evil.example" }
+    });
+    assert.equal(csrfRes.status, 403);
+
+    await assert.rejects(
+      () =>
+        new Promise<void>((resolve, reject) => {
+          const ws = new WebSocket(`${wsBaseUrl}/ws/instances/${instId}/terminals/default`, {
+            headers: { cookie: alice.cookieHeader, origin: "https://evil.example" }
+          });
+          ws.once("open", () => {
+            ws.close();
+            resolve();
+          });
+          ws.once("error", reject);
+        })
+    );
+
     // Connect over WebSocket PTY, read /work/greeting.txt inside Linux, write /work/from-vm.txt, and write to /data/persist.txt
     let tabId = "";
     const firstOutput = await new Promise<string>((resolve, reject) => {
@@ -424,6 +464,8 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
 
     const previewRes = await alice.fetch(`/preview/${instId}/8088/index.html`);
     assert.equal(previewRes.status, 200);
+    const csp = previewRes.headers.get("content-security-policy") || "";
+    assert.ok(csp.includes("sandbox") && !csp.includes("allow-same-origin"), `Expected sandboxed CSP without allow-same-origin, got: ${csp}`);
     assert.equal(await previewRes.text(), "<h1>Hello from Kernbox Guest</h1>");
 
     // Stop cleanly, restart, and verify /etc/kernbox-marker survived in Alpine overlay
