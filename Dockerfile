@@ -19,7 +19,6 @@ RUN set -eux; \
     /usr/local/node-24/bin/node -v
 
 ENV PATH="/usr/local/node-24/bin:${PATH}" \
-    NODE_ENV="production" \
     PORT="3000" \
     DATA_DIR="/app/data" \
     BUNDLED_DISTRO_DIR="/app/code/distros" \
@@ -28,7 +27,7 @@ ENV PATH="/usr/local/node-24/bin:${PATH}" \
 WORKDIR /app/code
 
 COPY package.json package-lock.json ./
-RUN npm ci
+RUN npm ci --include=dev
 
 COPY tsconfig.server.json tsconfig.web.json vite.config.ts ./
 COPY src ./src
@@ -40,6 +39,8 @@ RUN npm run build \
     && npm prune --omit=dev \
     && npm cache clean --force \
     && rm -rf /root/.npm /tmp/*
+
+ENV NODE_ENV="production"
 
 COPY start.sh /app/code/start.sh
 RUN chmod +x /app/code/start.sh

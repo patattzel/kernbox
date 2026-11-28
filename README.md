@@ -61,12 +61,24 @@ Kernbox is packaged as a ready-to-install **Cloudron Community App** (`CloudronM
 - The [Cloudron CLI](https://docs.cloudron.io/packaging/cli/) (`npm install -g cloudron`) logged into your Cloudron instance
 - Docker (or a container registry such as GHCR / Docker Hub)
 
-### Quick Install (Pre-built GHCR Image)
+### Quick Install via Cloudron Community App URL (Recommended)
 
-GitHub Actions automatically builds and publishes the Cloudron image to GHCR:
+In your Cloudron Dashboard (**App Store → Custom / Community App**) or via the Cloudron CLI, use the `CloudronVersions.json` URL:
+
+```text
+https://raw.githubusercontent.com/patattzel/kernbox/main/CloudronVersions.json
+```
+
+Or via Cloudron CLI:
 
 ```bash
-cloudron install --image ghcr.io/patattzel/kernbox:latest --location kernbox.yourdomain.com
+cloudron install --versions-url https://raw.githubusercontent.com/patattzel/kernbox/main/CloudronVersions.json --location kernbox.yourdomain.com
+```
+
+Or directly from the pre-built GHCR image:
+
+```bash
+cloudron install --image ghcr.io/patattzel/kernbox:0.1.0 --location kernbox.yourdomain.com
 ```
 
 ### Build & Install from Source
