@@ -13,7 +13,7 @@
         "httpPort": 3000,
         "manifestVersion": 2,
         "memoryLimit": 1073741824,
-        "minBoxVersion": "8.3.0",
+        "minBoxVersion": "9.1.0",
         "addons": {
           "localstorage": {},
           "oidc": {
