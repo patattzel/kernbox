@@ -1,0 +1,313 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import path from "node:path";
+import type { DistroId, InstanceMeta, WorkFileEntry } from "./types.js";
+
+const INSTANCE_ID_RE = /^[a-z0-9][a-z0-9-]{2,47}$/;
+
+/**
+ * Deterministic, filesystem-safe directory name for a user ID (OIDC `sub` or dev user).
+ * Uses a sanitized readable prefix plus a short SHA-256 hash suffix to avoid collisions.
+ */
+export function safeUserDirName(userId: string): string {
+  const prefix = userId
+    .toLowerCase()
+    .replace(/[^a-z0-9_-]/g, "_")
+    .replace(/_+/g, "_")
+    .replace(/^_+|_+$/g, "")
+    .slice(0, 32) || "user";
+  const hash = crypto.createHash("sha256").update(userId).digest("hex").slice(0, 12);
+  return `${prefix}-${hash}`;
+}
+
+export function isValidInstanceId(id: string): boolean {
+  return INSTANCE_ID_RE.test(id);
+}
+
+export function generateInstanceId(name: string): string {
+  const slug = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 24) || "box";
+  const rand = crypto.randomBytes(4).toString("hex");
+  return `${slug}-${rand}`;
+}
+
+export interface InstancePaths {
+  dir: string;
+  metaPath: string;
+  dataImgPath: string;
+  workDir: string;
+}
+
+export class InstanceStorage {
+  readonly dataDir: string;
+
+  constructor(dataDir: string) {
+    this.dataDir = path.resolve(dataDir);
+    fs.mkdirSync(path.join(this.dataDir, "users"), { recursive: true });
+  }
+
+  userInstancesDir(userId: string): string {
+    return path.join(this.dataDir, "users", safeUserDirName(userId), "instances");
+  }
+
+  instancePaths(userId: string, instanceId: string): InstancePaths {
+    if (!isValidInstanceId(instanceId)) {
+      throw new Error(`Invalid instance ID: ${instanceId}`);
+    }
+    const dir = path.join(this.userInstancesDir(userId), instanceId);
+    return {
+      dir,
+      metaPath: path.join(dir, "meta.json"),
+      dataImgPath: path.join(dir, "kwdata.img"),
+      workDir: path.join(dir, "work")
+    };
+  }
+
+  async listInstances(userId: string): Promise<InstanceMeta[]> {
+    const baseDir = this.userInstancesDir(userId);
+    let entries: fs.Dirent[];
+    try {
+      entries = await fsp.readdir(baseDir, { withFileTypes: true });
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw err;
+    }
+
+    const metas: InstanceMeta[] = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory() || !isValidInstanceId(entry.name)) continue;
+      const meta = await this.readMeta(userId, entry.name);
+      if (meta && meta.userId === userId) {
+        metas.push(meta);
+      }
+    }
+    metas.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    return metas;
+  }
+
+  async readMeta(userId: string, instanceId: string): Promise<InstanceMeta | null> {
+    const { metaPath } = this.instancePaths(userId, instanceId);
+    try {
+      const raw = await fsp.readFile(metaPath, "utf8");
+      const parsed = JSON.parse(raw) as InstanceMeta;
+      if (parsed.userId !== userId || parsed.id !== instanceId) return null;
+      return parsed;
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw err;
+    }
+  }
+
+  async writeMeta(meta: InstanceMeta): Promise<void> {
+    const paths = this.instancePaths(meta.userId, meta.id);
+    await fsp.mkdir(paths.dir, { recursive: true });
+    await fsp.mkdir(paths.workDir, { recursive: true });
+    const tmpPath = `${paths.metaPath}.${crypto.randomBytes(4).toString("hex")}.tmp`;
+    await fsp.writeFile(tmpPath, JSON.stringify(meta, null, 2) + "\n", "utf8");
+    await fsp.rename(tmpPath, paths.metaPath);
+  }
+
+  async createInstanceRecord(params: {
+    userId: string;
+    name: string;
+    distro: DistroId;
+    memoryMiB: number;
+    cpus: number;
+    network: boolean;
+  }): Promise<InstanceMeta> {
+    const now = new Date().toISOString();
+    const id = generateInstanceId(params.name);
+    const meta: InstanceMeta = {
+      id,
+      userId: params.userId,
+      name: params.name,
+      distro: params.distro,
+      memoryMiB: params.memoryMiB,
+      cpus: params.cpus,
+      network: params.network,
+      createdAt: now,
+      updatedAt: now,
+      lastStartedAt: null
+    };
+    await this.writeMeta(meta);
+    return meta;
+  }
+
+  async deleteInstanceDir(userId: string, instanceId: string): Promise<void> {
+    const { dir } = this.instancePaths(userId, instanceId);
+    await fsp.rm(dir, { recursive: true, force: true });
+  }
+
+  /**
+   * Returns actual allocated disk usage of a sparse file (stat.blocks * 512),
+   * falling back to logical size if blocks is unavailable.
+   */
+  async allocatedFileBytes(filePath: string): Promise<number> {
+    try {
+      const st = await fsp.stat(filePath);
+      if (typeof st.blocks === "number" && st.blocks > 0) {
+        return Math.min(st.size, st.blocks * 512);
+      }
+      return st.size;
+    } catch {
+      return 0;
+    }
+  }
+
+  async dirUsageBytes(dirPath: string): Promise<number> {
+    let total = 0;
+    let entries: fs.Dirent[];
+    try {
+      entries = await fsp.readdir(dirPath, { withFileTypes: true });
+    } catch {
+      return 0;
+    }
+    for (const entry of entries) {
+      const full = path.join(dirPath, entry.name);
+      if (entry.isDirectory()) {
+        total += await this.dirUsageBytes(full);
+      } else if (entry.isFile()) {
+        try {
+          const st = await fsp.lstat(full);
+          total += st.size;
+        } catch {
+          // ignore race
+        }
+      }
+    }
+    return total;
+  }
+
+  /**
+   * Copies a sparse disk image while preserving zero-block sparseness so a 4 GiB
+   * sparse ext4 image only allocates its real used blocks on disk.
+   */
+  async copySparseFile(srcPath: string, dstPath: string): Promise<void> {
+    const src = await fsp.open(srcPath, "r");
+    const dst = await fsp.open(dstPath, "w");
+    try {
+      const st = await src.stat();
+      await dst.truncate(st.size);
+      const chunkSize = 1024 * 1024; // 1 MiB
+      const buf = Buffer.allocUnsafe(chunkSize);
+      const zeroBuf = Buffer.alloc(chunkSize);
+      let offset = 0;
+      while (offset < st.size) {
+        const toRead = Math.min(chunkSize, st.size - offset);
+        const { bytesRead } = await src.read(buf, 0, toRead, offset);
+        if (bytesRead <= 0) break;
+        const slice = buf.subarray(0, bytesRead);
+        if (slice.compare(zeroBuf.subarray(0, bytesRead)) !== 0) {
+          await dst.write(slice, 0, bytesRead, offset);
+        }
+        offset += bytesRead;
+      }
+    } finally {
+      await src.close();
+      await dst.close();
+    }
+  }
+
+  async copyDirRecursive(srcDir: string, dstDir: string): Promise<void> {
+    await fsp.mkdir(dstDir, { recursive: true });
+    let entries: fs.Dirent[];
+    try {
+      entries = await fsp.readdir(srcDir, { withFileTypes: true });
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw err;
+    }
+    for (const entry of entries) {
+      const src = path.join(srcDir, entry.name);
+      const dst = path.join(dstDir, entry.name);
+      if (entry.isDirectory()) {
+        await this.copyDirRecursive(src, dst);
+      } else if (entry.isSymbolicLink()) {
+        const target = await fsp.readlink(src);
+        await fsp.symlink(target, dst);
+      } else if (entry.isFile()) {
+        await fsp.copyFile(src, dst);
+      }
+    }
+  }
+
+  /**
+   * Safely resolves a user-supplied relative path inside an instance's `/work` folder,
+   * rejecting path traversal (`..`), null bytes, and symlink escapes.
+   */
+  async resolveSafeWorkPath(userId: string, instanceId: string, relPath: string, opts?: { allowMissing?: boolean }): Promise<string> {
+    if (relPath.includes("\0")) {
+      throw new Error("Invalid path");
+    }
+    const { workDir } = this.instancePaths(userId, instanceId);
+    await fsp.mkdir(workDir, { recursive: true });
+    const rootReal = await fsp.realpath(workDir);
+    const cleaned = relPath.replace(/^\/+/, "");
+    const candidate = path.resolve(rootReal, cleaned);
+
+    if (candidate !== rootReal && !candidate.startsWith(rootReal + path.sep)) {
+      throw new Error("Path escapes workspace root");
+    }
+
+    // Verify existing ancestor / target does not escape via symlink
+    let checkPath = candidate;
+    while (true) {
+      try {
+        const real = await fsp.realpath(checkPath);
+        if (real !== rootReal && !real.startsWith(rootReal + path.sep)) {
+          throw new Error("Symlink escapes workspace root");
+        }
+        break;
+      } catch (err: unknown) {
+        if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+          if (!opts?.allowMissing && checkPath === candidate) {
+            throw err;
+          }
+          const parent = path.dirname(checkPath);
+          if (parent === checkPath) throw new Error("Invalid path");
+          checkPath = parent;
+        } else {
+          throw err;
+        }
+      }
+    }
+    return candidate;
+  }
+
+  async listWorkFiles(userId: string, instanceId: string, relDir = ""): Promise<WorkFileEntry[]> {
+    const absDir = await this.resolveSafeWorkPath(userId, instanceId, relDir);
+    const entries = await fsp.readdir(absDir, { withFileTypes: true });
+    const { workDir } = this.instancePaths(userId, instanceId);
+    const rootReal = await fsp.realpath(workDir);
+    const result: WorkFileEntry[] = [];
+
+    for (const entry of entries) {
+      const full = path.join(absDir, entry.name);
+      let st: fs.Stats;
+      try {
+        st = await fsp.lstat(full);
+      } catch {
+        continue;
+      }
+      const rel = path.relative(rootReal, full).split(path.sep).join("/");
+      result.push({
+        name: entry.name,
+        path: rel,
+        type: entry.isDirectory() ? "directory" : entry.isSymbolicLink() ? "symlink" : "file",
+        size: entry.isFile() ? st.size : 0,
+        modifiedAt: st.mtime.toISOString()
+      });
+    }
+
+    result.sort((a, b) => {
+      if (a.type === "directory" && b.type !== "directory") return -1;
+      if (a.type !== "directory" && b.type === "directory") return 1;
+      return a.name.localeCompare(b.name);
+    });
+    return result;
+  }
+}

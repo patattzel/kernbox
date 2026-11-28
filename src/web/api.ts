@@ -1,0 +1,199 @@
+export type DistroId = "alpine" | "debian" | "base";
+export type InstanceStatus = "stopped" | "starting" | "running" | "stopping" | "error";
+
+export interface AuthUser {
+  id: string;
+  username: string;
+  name: string;
+  email?: string;
+  authMode: "oidc" | "dev";
+}
+
+export interface AuthStatus {
+  authenticated: boolean;
+  user: AuthUser | null;
+  oidcEnabled: boolean;
+  devAuthEnabled: boolean;
+  providerName: string;
+  defaultDevUser?: string;
+}
+
+export interface UserLimits {
+  maxInstancesPerUser: number;
+  maxRunningPerUser: number;
+  minMemoryMiB: number;
+  maxMemoryMiB: number;
+  defaultMemoryMiB: number;
+  idleTimeoutMinutes: number;
+}
+
+export interface TerminalTabSummary {
+  id: string;
+  title: string;
+  createdAt: string;
+  clients: number;
+}
+
+export interface InstanceStatsView {
+  uptimeMs: number;
+  memoryMiB: number;
+  cpus: number;
+  netRxBytes: number;
+  netTxBytes: number;
+  diskReads: number;
+  diskWrites: number;
+  jitCompiled: number;
+}
+
+export interface InstanceView {
+  id: string;
+  userId: string;
+  name: string;
+  distro: DistroId;
+  memoryMiB: number;
+  cpus: number;
+  network: boolean;
+  createdAt: string;
+  updatedAt: string;
+  lastStartedAt: string | null;
+  status: InstanceStatus;
+  errorMessage?: string;
+  diskUsageBytes: number;
+  workUsageBytes: number;
+  terminals: TerminalTabSummary[];
+  stats?: InstanceStatsView;
+}
+
+export interface DistroOption {
+  id: DistroId;
+  label: string;
+  description: string;
+  shell: string;
+  packageManager: string;
+  cached: boolean;
+  downloading: boolean;
+  downloadProgress?: number;
+}
+
+export interface WorkFileEntry {
+  name: string;
+  path: string;
+  type: "file" | "directory" | "symlink";
+  size: number;
+  modifiedAt: string;
+}
+
+async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    credentials: "same-origin",
+    ...init,
+    headers: {
+      ...(init?.body && typeof init.body === "string" ? { "content-type": "application/json" } : {}),
+      ...(init?.headers ?? {})
+    }
+  });
+  const text = await res.text();
+  let data: unknown = {};
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch {
+      data = { error: text };
+    }
+  }
+  if (!res.ok) {
+    const msg = (data as { error?: string })?.error || `Request failed (${res.status})`;
+    throw new Error(msg);
+  }
+  return data as T;
+}
+
+export const api = {
+  authStatus: () => requestJson<AuthStatus>("/auth/status"),
+  devLogin: (username: string) =>
+    requestJson<{ user: AuthUser }>("/auth/dev-login", {
+      method: "POST",
+      body: JSON.stringify({ username })
+    }),
+  logout: () => requestJson<{ ok: boolean; logoutUrl: string | null }>("/auth/logout", { method: "POST" }),
+
+  me: () => requestJson<{ user: AuthUser; limits: UserLimits }>("/api/me"),
+  distros: () => requestJson<{ distros: DistroOption[] }>("/api/distros"),
+  listInstances: () => requestJson<{ instances: InstanceView[] }>("/api/instances"),
+  createInstance: (payload: {
+    name: string;
+    distro: DistroId;
+    memoryMiB: number;
+    network: boolean;
+    autoStart: boolean;
+  }) =>
+    requestJson<{ instance: InstanceView }>("/api/instances", {
+      method: "POST",
+      body: JSON.stringify(payload)
+    }),
+  updateInstance: (id: string, patch: { name?: string; memoryMiB?: number; network?: boolean }) =>
+    requestJson<{ instance: InstanceView }>(`/api/instances/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch)
+    }),
+  deleteInstance: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/instances/${encodeURIComponent(id)}`, { method: "DELETE" }),
+  startInstance: (id: string) =>
+    requestJson<{ instance: InstanceView }>(`/api/instances/${encodeURIComponent(id)}/start`, { method: "POST" }),
+  stopInstance: (id: string) =>
+    requestJson<{ instance: InstanceView }>(`/api/instances/${encodeURIComponent(id)}/stop`, { method: "POST" }),
+  restartInstance: (id: string) =>
+    requestJson<{ instance: InstanceView }>(`/api/instances/${encodeURIComponent(id)}/restart`, { method: "POST" }),
+  cloneInstance: (id: string, name?: string) =>
+    requestJson<{ instance: InstanceView }>(`/api/instances/${encodeURIComponent(id)}/clone`, {
+      method: "POST",
+      body: JSON.stringify({ name })
+    }),
+  resetInstance: (id: string, keepWork: boolean) =>
+    requestJson<{ instance: InstanceView }>(`/api/instances/${encodeURIComponent(id)}/reset`, {
+      method: "POST",
+      body: JSON.stringify({ keepWork })
+    }),
+  spawnTerminal: (id: string, cols: number, rows: number) =>
+    requestJson<{ terminal: TerminalTabSummary }>(`/api/instances/${encodeURIComponent(id)}/terminals`, {
+      method: "POST",
+      body: JSON.stringify({ cols, rows })
+    }),
+  closeTerminal: (id: string, tabId: string) =>
+    requestJson<{ ok: boolean }>(
+      `/api/instances/${encodeURIComponent(id)}/terminals/${encodeURIComponent(tabId)}`,
+      { method: "DELETE" }
+    ),
+
+  listFiles: (id: string, relPath = "") =>
+    requestJson<{ path: string; files: WorkFileEntry[] }>(
+      `/api/instances/${encodeURIComponent(id)}/files?path=${encodeURIComponent(relPath)}`
+    ),
+  mkdir: (id: string, relPath: string) =>
+    requestJson<{ ok: boolean }>(`/api/instances/${encodeURIComponent(id)}/files/mkdir`, {
+      method: "POST",
+      body: JSON.stringify({ path: relPath })
+    }),
+  uploadFile: async (id: string, relPath: string, file: Blob) => {
+    const res = await fetch(
+      `/api/instances/${encodeURIComponent(id)}/files/upload?path=${encodeURIComponent(relPath)}`,
+      {
+        method: "PUT",
+        credentials: "same-origin",
+        headers: { "content-type": "application/octet-stream" },
+        body: file
+      }
+    );
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new Error((data as { error?: string }).error || `Upload failed (${res.status})`);
+    }
+  },
+  deleteFile: (id: string, relPath: string) =>
+    requestJson<{ ok: boolean }>(
+      `/api/instances/${encodeURIComponent(id)}/files?path=${encodeURIComponent(relPath)}`,
+      { method: "DELETE" }
+    ),
+  downloadUrl: (id: string, relPath: string) =>
+    `/api/instances/${encodeURIComponent(id)}/files/download?path=${encodeURIComponent(relPath)}`
+};

@@ -1,0 +1,723 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import { createKernel, nodeFs, type Pty, type WorkerKernel } from "unkernel/node";
+import type { WebSocket } from "ws";
+import type { AppConfig } from "./config.js";
+import type { DistroManager } from "./distro-manager.js";
+import type { SafeWispServer } from "./safe-wisp.js";
+import type { InstanceStorage } from "./storage.js";
+import type { DistroId, InstanceMeta, InstanceStatus, InstanceView, TerminalTabSummary } from "./types.js";
+
+const SCROLLBACK_LIMIT_BYTES = 128 * 1024;
+const GRACEFUL_SHUTDOWN_TIMEOUT_MS = 6_000;
+
+class ScrollbackRing {
+  private chunks: Uint8Array[] = [];
+  private totalBytes = 0;
+
+  push(chunk: Uint8Array): void {
+    if (chunk.byteLength === 0) return;
+    const copy = new Uint8Array(chunk);
+    this.chunks.push(copy);
+    this.totalBytes += copy.byteLength;
+    while (this.totalBytes > SCROLLBACK_LIMIT_BYTES && this.chunks.length > 1) {
+      const removed = this.chunks.shift()!;
+      this.totalBytes -= removed.byteLength;
+    }
+    if (this.totalBytes > SCROLLBACK_LIMIT_BYTES && this.chunks.length === 1) {
+      const only = this.chunks[0];
+      this.chunks[0] = only.subarray(only.byteLength - SCROLLBACK_LIMIT_BYTES);
+      this.totalBytes = this.chunks[0].byteLength;
+    }
+  }
+
+  snapshot(): Buffer {
+    if (this.chunks.length === 0) return Buffer.alloc(0);
+    return Buffer.concat(this.chunks);
+  }
+}
+
+export class TerminalSession {
+  readonly id: string;
+  readonly title: string;
+  readonly createdAt: string;
+  readonly pty: Pty;
+  readonly clients = new Set<WebSocket>();
+  private readonly scrollback = new ScrollbackRing();
+  private closed = false;
+  private onEndedCallback: () => void;
+
+  constructor(id: string, title: string, pty: Pty, onEnded: () => void) {
+    this.id = id;
+    this.title = title;
+    this.createdAt = new Date().toISOString();
+    this.pty = pty;
+    this.onEndedCallback = onEnded;
+    void this.pumpOutput();
+    void this.watchEnd();
+  }
+
+  get isClosed(): boolean {
+    return this.closed;
+  }
+
+  summary(): TerminalTabSummary {
+    return {
+      id: this.id,
+      title: this.title,
+      createdAt: this.createdAt,
+      clients: this.clients.size
+    };
+  }
+
+  attach(ws: WebSocket): void {
+    this.clients.add(ws);
+    const history = this.scrollback.snapshot();
+    if (history.byteLength > 0 && ws.readyState === ws.OPEN) {
+      ws.send(history);
+    }
+  }
+
+  detach(ws: WebSocket): void {
+    this.clients.delete(ws);
+  }
+
+  async write(data: Uint8Array | string): Promise<void> {
+    if (this.closed) return;
+    try {
+      await this.pty.write(data);
+    } catch {
+      // PTY closed
+    }
+  }
+
+  resize(cols: number, rows: number): void {
+    if (this.closed) return;
+    const safeCols = Math.max(20, Math.min(400, Math.floor(cols)));
+    const safeRows = Math.max(5, Math.min(200, Math.floor(rows)));
+    try {
+      this.pty.resize(safeCols, safeRows);
+    } catch {
+      // ignore
+    }
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    try {
+      this.pty.close();
+    } catch {
+      // ignore
+    }
+    for (const ws of this.clients) {
+      if (ws.readyState === ws.OPEN) {
+        ws.close(1000, "Terminal closed");
+      }
+    }
+    this.clients.clear();
+  }
+
+  private async pumpOutput(): Promise<void> {
+    const reader = this.pty.output.getReader();
+    try {
+      while (!this.closed) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        this.scrollback.push(value);
+        const buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+        for (const ws of this.clients) {
+          if (ws.readyState === ws.OPEN) {
+            ws.send(buf);
+          }
+        }
+      }
+    } catch {
+      // stream terminated
+    } finally {
+      reader.releaseLock();
+    }
+  }
+
+  private async watchEnd(): Promise<void> {
+    try {
+      await this.pty.ended;
+    } catch {
+      // ignore
+    }
+    if (this.closed) return;
+    this.closed = true;
+    const notice = Buffer.from("\r\n\x1b[90m[Shell exited — open a new tab or reconnect to start a fresh shell]\x1b[0m\r\n");
+    for (const ws of this.clients) {
+      if (ws.readyState === ws.OPEN) {
+        ws.send(notice);
+        ws.close(1000, "Shell exited");
+      }
+    }
+    this.clients.clear();
+    this.onEndedCallback();
+  }
+}
+
+interface RunningInstance {
+  key: string;
+  userId: string;
+  instanceId: string;
+  status: InstanceStatus;
+  errorMessage?: string;
+  vm: WorkerKernel | null;
+  terminals: Map<string, TerminalSession>;
+  nextTabNum: number;
+  lastActivityMs: number;
+  startPromise?: Promise<void>;
+  stopPromise?: Promise<void>;
+}
+
+export class VmManager {
+  private readonly config: AppConfig;
+  private readonly storage: InstanceStorage;
+  private readonly distros: DistroManager;
+  private readonly wisp: SafeWispServer;
+  private readonly runtime = new Map<string, RunningInstance>();
+  private idleTimer: NodeJS.Timeout | null = null;
+
+  constructor(config: AppConfig, storage: InstanceStorage, distros: DistroManager, wisp: SafeWispServer) {
+    this.config = config;
+    this.storage = storage;
+    this.distros = distros;
+    this.wisp = wisp;
+
+    if (this.config.idleTimeoutMs > 0) {
+      this.idleTimer = setInterval(() => {
+        void this.reapIdleInstances();
+      }, 60_000);
+      this.idleTimer.unref();
+    }
+  }
+
+  private key(userId: string, instanceId: string): string {
+    return `${userId}\0${instanceId}`;
+  }
+
+  private countUserRunning(userId: string): number {
+    let count = 0;
+    for (const r of this.runtime.values()) {
+      if (r.userId === userId && (r.status === "running" || r.status === "starting")) {
+        count++;
+      }
+    }
+    return count;
+  }
+
+  getRunningSummary(): { totalRunning: number } {
+    let totalRunning = 0;
+    for (const r of this.runtime.values()) {
+      if (r.status === "running" || r.status === "starting") totalRunning++;
+    }
+    return { totalRunning };
+  }
+
+  async listViews(userId: string): Promise<InstanceView[]> {
+    const metas = await this.storage.listInstances(userId);
+    return Promise.all(metas.map((meta) => this.toView(meta)));
+  }
+
+  async getView(userId: string, instanceId: string): Promise<InstanceView | null> {
+    const meta = await this.storage.readMeta(userId, instanceId);
+    if (!meta) return null;
+    return this.toView(meta);
+  }
+
+  private async toView(meta: InstanceMeta): Promise<InstanceView> {
+    const rt = this.runtime.get(this.key(meta.userId, meta.id));
+    const paths = this.storage.instancePaths(meta.userId, meta.id);
+    const [diskUsageBytes, workUsageBytes] = await Promise.all([
+      this.storage.allocatedFileBytes(paths.dataImgPath),
+      this.storage.dirUsageBytes(paths.workDir)
+    ]);
+
+    let statsView: InstanceView["stats"];
+    if (rt?.vm && rt.status === "running") {
+      try {
+        const st = rt.vm.stats();
+        statsView = {
+          uptimeMs: Math.round(st.uptimeMs),
+          memoryMiB: rt.vm.memoryMiB,
+          cpus: st.cpus,
+          netRxBytes: st.net?.rx ?? 0,
+          netTxBytes: st.net?.tx ?? 0,
+          diskReads: st.block?.reads ?? 0,
+          diskWrites: st.block?.writes ?? 0,
+          jitCompiled: st.jit?.compiled ?? 0
+        };
+      } catch {
+        // ignore if transitioning
+      }
+    }
+
+    return {
+      ...meta,
+      status: rt?.status ?? "stopped",
+      errorMessage: rt?.errorMessage,
+      diskUsageBytes,
+      workUsageBytes,
+      terminals: rt ? [...rt.terminals.values()].map((t) => t.summary()) : [],
+      stats: statsView
+    };
+  }
+
+  async createInstance(params: {
+    userId: string;
+    name: string;
+    distro: DistroId;
+    memoryMiB?: number;
+    cpus?: number;
+    network?: boolean;
+  }): Promise<InstanceView> {
+    const existing = await this.storage.listInstances(params.userId);
+    if (existing.length >= this.config.maxInstancesPerUser) {
+      throw new Error(`Instance limit reached (max ${this.config.maxInstancesPerUser} per user)`);
+    }
+
+    const cleanName = params.name.trim().slice(0, 48);
+    if (!cleanName) {
+      throw new Error("Instance name is required");
+    }
+
+    const memoryMiB = Math.max(
+      this.config.minMemoryMiB,
+      Math.min(this.config.maxMemoryMiB, Math.floor(params.memoryMiB ?? this.config.defaultMemoryMiB))
+    );
+    const cpus = Math.max(1, Math.min(2, Math.floor(params.cpus ?? 1)));
+    const network = params.network ?? true;
+
+    const meta = await this.storage.createInstanceRecord({
+      userId: params.userId,
+      name: cleanName,
+      distro: params.distro,
+      memoryMiB,
+      cpus,
+      network
+    });
+
+    const paths = this.storage.instancePaths(params.userId, meta.id);
+    await this.distros.ensureDataDisk(paths.dataImgPath);
+    return this.toView(meta);
+  }
+
+  async updateInstance(
+    userId: string,
+    instanceId: string,
+    patch: { name?: string; memoryMiB?: number; network?: boolean }
+  ): Promise<InstanceView> {
+    const meta = await this.storage.readMeta(userId, instanceId);
+    if (!meta) throw new Error("Instance not found");
+
+    if (typeof patch.name === "string") {
+      const cleanName = patch.name.trim().slice(0, 48);
+      if (!cleanName) throw new Error("Instance name cannot be empty");
+      meta.name = cleanName;
+    }
+    if (typeof patch.memoryMiB === "number" && Number.isFinite(patch.memoryMiB)) {
+      meta.memoryMiB = Math.max(
+        this.config.minMemoryMiB,
+        Math.min(this.config.maxMemoryMiB, Math.floor(patch.memoryMiB))
+      );
+    }
+    if (typeof patch.network === "boolean") {
+      meta.network = patch.network;
+    }
+    meta.updatedAt = new Date().toISOString();
+    await this.storage.writeMeta(meta);
+    return this.toView(meta);
+  }
+
+  async startInstance(userId: string, instanceId: string): Promise<InstanceView> {
+    const meta = await this.storage.readMeta(userId, instanceId);
+    if (!meta) throw new Error("Instance not found");
+
+    const k = this.key(userId, instanceId);
+    const existing = this.runtime.get(k);
+    if (existing) {
+      if (existing.status === "running") {
+        existing.lastActivityMs = Date.now();
+        return this.toView(meta);
+      }
+      if (existing.startPromise) {
+        await existing.startPromise;
+        return this.toView(meta);
+      }
+      if (existing.stopPromise) {
+        await existing.stopPromise;
+      }
+    }
+
+    if (this.countUserRunning(userId) >= this.config.maxRunningPerUser) {
+      throw new Error(`Running instance limit reached (max ${this.config.maxRunningPerUser} running per user)`);
+    }
+
+    const rt: RunningInstance = {
+      key: k,
+      userId,
+      instanceId,
+      status: "starting",
+      vm: null,
+      terminals: new Map(),
+      nextTabNum: 1,
+      lastActivityMs: Date.now()
+    };
+    this.runtime.set(k, rt);
+
+    const startTask = (async () => {
+      try {
+        const paths = this.storage.instancePaths(userId, instanceId);
+        await fsp.mkdir(paths.workDir, { recursive: true });
+        await this.distros.ensureDataDisk(paths.dataImgPath);
+        const distroPath = await this.distros.resolveDistroPath(meta.distro);
+
+        const vm = await createKernel({
+          worker: true,
+          distro: distroPath,
+          disks: [{ kind: "file", path: paths.dataImgPath }],
+          net: meta.network
+            ? {
+                kind: "net",
+                backend: {
+                  kind: "wisp",
+                  servers: this.wisp.url,
+                  headers: this.wisp.headers
+                },
+                hostLoopback: false
+              }
+            : undefined,
+          memoryMiB: meta.memoryMiB,
+          cpus: meta.cpus,
+          log: (msg) => {
+            if (process.env.DEBUG_VM === "1") {
+              console.log(`[vm:${meta.id}] ${msg}`);
+            }
+          }
+        });
+
+        // Explicitly mount /work over 9p and await completion before marking the VM ready
+        await vm.mount("/work", nodeFs(paths.workDir));
+
+        rt.vm = vm;
+        rt.status = "running";
+        rt.lastActivityMs = Date.now();
+
+        meta.lastStartedAt = new Date().toISOString();
+        meta.updatedAt = meta.lastStartedAt;
+        await this.storage.writeMeta(meta);
+
+        // Watch unexpected VM exits (e.g., user ran `poweroff` inside the shell)
+        void vm.exited.then(async () => {
+          for (const term of rt.terminals.values()) {
+            await term.close();
+          }
+          rt.terminals.clear();
+          if (this.runtime.get(k) === rt) {
+            rt.status = "stopped";
+            rt.vm = null;
+            this.runtime.delete(k);
+          }
+        });
+      } catch (err) {
+        rt.status = "error";
+        rt.errorMessage = err instanceof Error ? err.message : String(err);
+        rt.vm = null;
+        throw err;
+      } finally {
+        rt.startPromise = undefined;
+      }
+    })();
+
+    rt.startPromise = startTask;
+    await startTask;
+    return this.toView(meta);
+  }
+
+  async stopInstance(userId: string, instanceId: string): Promise<InstanceView> {
+    const meta = await this.storage.readMeta(userId, instanceId);
+    if (!meta) throw new Error("Instance not found");
+
+    const k = this.key(userId, instanceId);
+    const rt = this.runtime.get(k);
+    if (!rt) {
+      return this.toView(meta);
+    }
+    if (rt.stopPromise) {
+      await rt.stopPromise;
+      return this.toView(meta);
+    }
+    if (rt.startPromise) {
+      try {
+        await rt.startPromise;
+      } catch {
+        this.runtime.delete(k);
+        return this.toView(meta);
+      }
+    }
+
+    rt.status = "stopping";
+    const stopTask = (async () => {
+      const vm = rt.vm;
+      for (const term of rt.terminals.values()) {
+        await term.close();
+      }
+      rt.terminals.clear();
+
+      if (vm) {
+        try {
+          await vm.sync({ timeout: 2500 });
+        } catch {
+          // continue shutdown
+        }
+        try {
+          // Ask Linux to power off cleanly so ext4 unmounts properly
+          const poweroffPromise = vm
+            .exec("poweroff", [], { user: "root" })
+            .catch(() => {
+              vm.write("\npoweroff\n");
+            });
+          await Promise.race([
+            vm.exited,
+            (async () => {
+              await poweroffPromise;
+              await new Promise((r) => setTimeout(r, GRACEFUL_SHUTDOWN_TIMEOUT_MS));
+            })()
+          ]);
+        } catch {
+          // fall through to hard stop
+        }
+
+        // If still running after graceful timeout, force stop
+        try {
+          await Promise.race([
+            vm.exited,
+            vm.stop({ code: 0, reason: "stopped by user" })
+          ]);
+        } catch {
+          // ignore
+        }
+      }
+
+      rt.vm = null;
+      rt.status = "stopped";
+      if (this.runtime.get(k) === rt) {
+        this.runtime.delete(k);
+      }
+    })();
+
+    rt.stopPromise = stopTask;
+    await stopTask;
+    return this.toView(meta);
+  }
+
+  async restartInstance(userId: string, instanceId: string): Promise<InstanceView> {
+    await this.stopInstance(userId, instanceId);
+    return this.startInstance(userId, instanceId);
+  }
+
+  async cloneInstance(userId: string, sourceId: string, newName?: string): Promise<InstanceView> {
+    const source = await this.storage.readMeta(userId, sourceId);
+    if (!source) throw new Error("Source instance not found");
+
+    const existing = await this.storage.listInstances(userId);
+    if (existing.length >= this.config.maxInstancesPerUser) {
+      throw new Error(`Instance limit reached (max ${this.config.maxInstancesPerUser} per user)`);
+    }
+
+    const k = this.key(userId, sourceId);
+    const rt = this.runtime.get(k);
+    if (rt?.vm && rt.status === "running") {
+      await rt.vm.sync({ timeout: 3000 });
+    }
+
+    const cloneName = (newName?.trim() || `${source.name} (copy)`).slice(0, 48);
+    const clonedMeta = await this.storage.createInstanceRecord({
+      userId,
+      name: cloneName,
+      distro: source.distro,
+      memoryMiB: source.memoryMiB,
+      cpus: source.cpus,
+      network: source.network
+    });
+
+    const srcPaths = this.storage.instancePaths(userId, sourceId);
+    const dstPaths = this.storage.instancePaths(userId, clonedMeta.id);
+
+    if (fs.existsSync(srcPaths.dataImgPath)) {
+      await this.storage.copySparseFile(srcPaths.dataImgPath, dstPaths.dataImgPath);
+    } else {
+      await this.distros.ensureDataDisk(dstPaths.dataImgPath);
+    }
+    await this.storage.copyDirRecursive(srcPaths.workDir, dstPaths.workDir);
+
+    return this.toView(clonedMeta);
+  }
+
+  async resetInstance(userId: string, instanceId: string, keepWork = true): Promise<InstanceView> {
+    const meta = await this.storage.readMeta(userId, instanceId);
+    if (!meta) throw new Error("Instance not found");
+
+    await this.stopInstance(userId, instanceId);
+    const paths = this.storage.instancePaths(userId, instanceId);
+    await fsp.rm(paths.dataImgPath, { force: true });
+    await fsp.rm(`${paths.dataImgPath}.kwsnap`, { force: true });
+    await this.distros.ensureDataDisk(paths.dataImgPath);
+
+    if (!keepWork) {
+      await fsp.rm(paths.workDir, { recursive: true, force: true });
+      await fsp.mkdir(paths.workDir, { recursive: true });
+    }
+
+    meta.updatedAt = new Date().toISOString();
+    await this.storage.writeMeta(meta);
+    return this.toView(meta);
+  }
+
+  async deleteInstance(userId: string, instanceId: string): Promise<void> {
+    const meta = await this.storage.readMeta(userId, instanceId);
+    if (!meta) throw new Error("Instance not found");
+    await this.stopInstance(userId, instanceId);
+    await this.storage.deleteInstanceDir(userId, instanceId);
+  }
+
+  async getOrCreateTerminal(
+    userId: string,
+    instanceId: string,
+    tabId?: string,
+    size?: { cols: number; rows: number }
+  ): Promise<TerminalSession> {
+    const k = this.key(userId, instanceId);
+    let rt = this.runtime.get(k);
+    if (!rt || rt.status !== "running" || !rt.vm) {
+      await this.startInstance(userId, instanceId);
+      rt = this.runtime.get(k);
+    }
+    if (!rt || !rt.vm || rt.status !== "running") {
+      throw new Error("Instance failed to start");
+    }
+    rt.lastActivityMs = Date.now();
+
+    if (tabId && tabId !== "default") {
+      const found = rt.terminals.get(tabId);
+      if (found && !found.isClosed) return found;
+    }
+    if (tabId === "default" && rt.terminals.size > 0) {
+      const first = [...rt.terminals.values()].find((t) => !t.isClosed);
+      if (first) return first;
+    }
+
+    return this.spawnTerminal(userId, instanceId, size);
+  }
+
+  async spawnTerminal(
+    userId: string,
+    instanceId: string,
+    size?: { cols: number; rows: number }
+  ): Promise<TerminalSession> {
+    const k = this.key(userId, instanceId);
+    const rt = this.runtime.get(k);
+    if (!rt || !rt.vm || rt.status !== "running") {
+      throw new Error("Instance is not running");
+    }
+    if (rt.terminals.size >= 8) {
+      throw new Error("Maximum 8 terminal tabs per instance");
+    }
+
+    const meta = await this.storage.readMeta(userId, instanceId);
+    const cols = Math.max(20, Math.min(400, size?.cols ?? 100));
+    const rows = Math.max(5, Math.min(200, size?.rows ?? 30));
+
+    const pty =
+      meta?.distro === "base"
+        ? await rt.vm.spawn("/bin/sh", [], { cols, rows, term: "xterm-256color" })
+        : await rt.vm.spawn(undefined, undefined, { cols, rows, term: "xterm-256color" });
+
+    const id = `tab-${crypto.randomBytes(4).toString("hex")}`;
+    const title = `Shell ${rt.nextTabNum++}`;
+    const session = new TerminalSession(id, title, pty, () => {
+      rt.terminals.delete(id);
+    });
+    rt.terminals.set(id, session);
+    rt.lastActivityMs = Date.now();
+    return session;
+  }
+
+  async closeTerminal(userId: string, instanceId: string, tabId: string): Promise<void> {
+    const rt = this.runtime.get(this.key(userId, instanceId));
+    if (!rt) return;
+    const term = rt.terminals.get(tabId);
+    if (!term) return;
+    rt.terminals.delete(tabId);
+    await term.close();
+  }
+
+  touchActivity(userId: string, instanceId: string): void {
+    const rt = this.runtime.get(this.key(userId, instanceId));
+    if (rt) rt.lastActivityMs = Date.now();
+  }
+
+  async execInInstance(userId: string, instanceId: string, command: string, args: string[] = []): Promise<{
+    stdout: string;
+    stderr: string;
+    exitCode: number | null;
+  }> {
+    const rt = this.runtime.get(this.key(userId, instanceId));
+    if (!rt || !rt.vm || rt.status !== "running") {
+      throw new Error("Instance is not running");
+    }
+    rt.lastActivityMs = Date.now();
+    const res = await rt.vm.exec(command, args);
+    return {
+      stdout: typeof res.stdout === "string" ? res.stdout : Buffer.from(res.stdout).toString("utf8"),
+      stderr: typeof res.stderr === "string" ? res.stderr : Buffer.from(res.stderr).toString("utf8"),
+      exitCode: res.exitCode
+    };
+  }
+
+  async fetchFromGuest(userId: string, instanceId: string, port: number, targetPath: string, init: RequestInit): Promise<Response> {
+    const rt = this.runtime.get(this.key(userId, instanceId));
+    if (!rt || !rt.vm || rt.status !== "running") {
+      throw new Error("Instance is not running");
+    }
+    rt.lastActivityMs = Date.now();
+    const normalizedPath = targetPath.startsWith("/") ? targetPath : `/${targetPath}`;
+    return rt.vm.fetch(`http://127.0.0.1:${port}${normalizedPath}`, init);
+  }
+
+  private async reapIdleInstances(): Promise<void> {
+    const now = Date.now();
+    for (const rt of [...this.runtime.values()]) {
+      if (rt.status !== "running") continue;
+      let activeClients = 0;
+      for (const t of rt.terminals.values()) {
+        activeClients += t.clients.size;
+      }
+      if (activeClients > 0) {
+        rt.lastActivityMs = now;
+        continue;
+      }
+      if (now - rt.lastActivityMs >= this.config.idleTimeoutMs) {
+        console.log(`[vm] Auto-stopping idle instance ${rt.instanceId} for user ${rt.userId}`);
+        await this.stopInstance(rt.userId, rt.instanceId).catch(() => {});
+      }
+    }
+  }
+
+  async shutdownAll(): Promise<void> {
+    if (this.idleTimer) {
+      clearInterval(this.idleTimer);
+      this.idleTimer = null;
+    }
+    const stops: Promise<unknown>[] = [];
+    for (const rt of [...this.runtime.values()]) {
+      stops.push(this.stopInstance(rt.userId, rt.instanceId).catch(() => {}));
+    }
+    await Promise.all(stops);
+  }
+}

@@ -1,0 +1,583 @@
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import { after, before, describe, it } from "node:test";
+import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import { WebSocket } from "ws";
+import { createKernboxServer, type KernboxServerHandle } from "../src/server/index.js";
+import { isBlockedIp, SafeWispServer } from "../src/server/safe-wisp.js";
+
+class CookieClient {
+  private cookie = "";
+  constructor(private readonly baseUrl: string) {}
+
+  get cookieHeader(): string {
+    return this.cookie;
+  }
+
+  async fetch(urlPath: string, init?: RequestInit): Promise<Response> {
+    const headers = new Headers(init?.headers ?? {});
+    if (this.cookie) headers.set("cookie", this.cookie);
+    const res = await fetch(`${this.baseUrl}${urlPath}`, {
+      redirect: "manual",
+      ...init,
+      headers
+    });
+    const setCookies = res.headers.getSetCookie?.() ?? [];
+    for (const sc of setCookies) {
+      const pair = sc.split(";")[0];
+      const eq = pair.indexOf("=");
+      if (eq > 0) {
+        const name = pair.slice(0, eq).trim();
+        const val = pair.slice(eq + 1).trim();
+        const map = new Map<string, string>();
+        for (const p of this.cookie.split(";").map((s) => s.trim()).filter(Boolean)) {
+          const idx = p.indexOf("=");
+          if (idx > 0) map.set(p.slice(0, idx), p.slice(idx + 1));
+        }
+        if (val === "") map.delete(name);
+        else map.set(name, val);
+        this.cookie = [...map.entries()].map(([k, v]) => `${k}=${v}`).join("; ");
+      }
+    }
+    return res;
+  }
+
+  async json<T>(urlPath: string, init?: RequestInit): Promise<{ status: number; data: T }> {
+    const headers = new Headers(init?.headers ?? {});
+    if (init?.body && typeof init.body === "string" && !headers.has("content-type")) {
+      headers.set("content-type", "application/json");
+    }
+    const res = await this.fetch(urlPath, { ...init, headers });
+    const data = (await res.json()) as T;
+    return { status: res.status, data };
+  }
+}
+
+describe("SSRF-safe Wisp relay & IP filtering", () => {
+  it("blocks private, loopback, Cloudron/Docker, metadata, and link-local IPs", () => {
+    const blocked = [
+      "127.0.0.1",
+      "127.255.255.254",
+      "10.0.0.1",
+      "172.16.0.1",
+      "172.18.0.1", // Cloudron Docker bridge
+      "172.31.255.255",
+      "192.168.1.1",
+      "169.254.169.254", // cloud metadata
+      "100.64.0.1",
+      "0.0.0.0",
+      "224.0.0.1",
+      "::1",
+      "::",
+      "::ffff:127.0.0.1",
+      "::ffff:172.18.0.2",
+      "fc00::1",
+      "fd12::1",
+      "fe80::1"
+    ];
+    for (const ip of blocked) {
+      assert.equal(isBlockedIp(ip), true, `Expected ${ip} to be blocked`);
+    }
+
+    const allowed = ["1.1.1.1", "8.8.8.8", "93.184.216.34", "172.32.0.1", "2606:4700:4700::1111"];
+    for (const ip of allowed) {
+      assert.equal(isBlockedIp(ip), false, `Expected ${ip} to be allowed`);
+    }
+  });
+
+  it("rejects unauthorized Wisp clients and blocks loopback TCP CONNECT packets", async () => {
+    const wisp = new SafeWispServer({ allowPrivateNetwork: false });
+    await wisp.start();
+    try {
+      // 1. Missing token must fail upgrade with 403
+      await assert.rejects(
+        () =>
+          new Promise<void>((resolve, reject) => {
+            const ws = new WebSocket(wisp.url);
+            ws.once("open", () => {
+              ws.close();
+              resolve();
+            });
+            ws.once("error", reject);
+          })
+      );
+
+      // 2. Valid token receives handshake CONTINUE and blocks CONNECT to 127.0.0.1
+      const closeReason = await new Promise<number>((resolve, reject) => {
+        const ws = new WebSocket(wisp.url, { headers: wisp.headers });
+        let handshakeDone = false;
+        ws.on("message", (raw) => {
+          const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw as ArrayBuffer);
+          if (!handshakeDone) {
+            assert.equal(buf[0], 0x03); // CONTINUE
+            handshakeDone = true;
+            // Send CONNECT (0x01) for streamId=1, type=TCP(1), port=3000, host="127.0.0.1"
+            const hostBytes = Buffer.from("127.0.0.1", "utf8");
+            const pkt = Buffer.alloc(5 + 3 + hostBytes.length);
+            pkt[0] = 0x01;
+            pkt.writeUInt32LE(1, 1);
+            pkt[5] = 0x01;
+            pkt.writeUInt16LE(3000, 6);
+            hostBytes.copy(pkt, 8);
+            ws.send(pkt);
+            return;
+          }
+          if (buf[0] === 0x04 && buf.readUInt32LE(1) === 1) {
+            ws.close();
+            resolve(buf[5]);
+          }
+        });
+        ws.once("error", reject);
+      });
+      assert.equal(closeReason, 0x48, "Expected Wisp close reason 0x48 (blocked by proxy)");
+    } finally {
+      await wisp.close();
+    }
+  });
+});
+
+describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocket PTY", () => {
+  let tmpDir: string;
+  let handle: KernboxServerHandle;
+  let baseUrl: string;
+  let wsBaseUrl: string;
+
+  before(async () => {
+    tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "kernbox-test-"));
+    handle = await createKernboxServer({
+      port: 0,
+      host: "127.0.0.1",
+      dataDir: path.join(tmpDir, "data"),
+      distroCacheDir: path.join(tmpDir, "cache"),
+      bundledDistroDir: path.resolve(process.cwd(), "distros-cache"),
+      oidc: null,
+      allowDevAuth: true,
+      maxInstancesPerUser: 5,
+      maxRunningPerUser: 2,
+      defaultMemoryMiB: 128,
+      minMemoryMiB: 64,
+      maxMemoryMiB: 512,
+      idleTimeoutMs: 0
+    });
+    baseUrl = `http://127.0.0.1:${handle.port}`;
+    wsBaseUrl = `ws://127.0.0.1:${handle.port}`;
+  });
+
+  after(async () => {
+    await handle.close();
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  });
+
+  it("exposes unauthenticated /health and requires auth on /api/*", async () => {
+    const h = await fetch(`${baseUrl}/health`);
+    assert.equal(h.status, 200);
+    const body = (await h.json()) as { status: string; app: string };
+    assert.equal(body.status, "ok");
+    assert.equal(body.app, "kernbox");
+
+    const unauth = await fetch(`${baseUrl}/api/instances`);
+    assert.equal(unauth.status, 401);
+  });
+
+  it("enforces strict multi-user isolation, path-traversal protection, real VM boot, /work sync, WS PTY scrollback, clone, and OS reset", async () => {
+    const alice = new CookieClient(baseUrl);
+    const bob = new CookieClient(baseUrl);
+
+    const aLogin = await alice.json<{ user: { username: string } }>("/auth/dev-login", {
+      method: "POST",
+      body: JSON.stringify({ username: "alice" })
+    });
+    assert.equal(aLogin.status, 200);
+    assert.equal(aLogin.data.user.username, "alice");
+
+    const bLogin = await bob.json<{ user: { username: string } }>("/auth/dev-login", {
+      method: "POST",
+      body: JSON.stringify({ username: "bob" })
+    });
+    assert.equal(bLogin.status, 200);
+    assert.equal(bLogin.data.user.username, "bob");
+
+    // Alice creates and starts a real unkernel VM ("base" boots instantly with zero download)
+    const created = await alice.json<{ instance: { id: string; status: string; distro: string } }>("/api/instances", {
+      method: "POST",
+      body: JSON.stringify({
+        name: "alice-lab",
+        distro: "base",
+        memoryMiB: 128,
+        network: false,
+        autoStart: true
+      })
+    });
+    assert.equal(created.status, 201);
+    const instId = created.data.instance.id;
+    assert.equal(created.data.instance.status, "running");
+
+    // Bob must NOT see or touch Alice's instance
+    const bobList = await bob.json<{ instances: unknown[] }>("/api/instances");
+    assert.equal(bobList.data.instances.length, 0);
+
+    const bobGet = await bob.json("/api/instances/" + instId);
+    assert.equal(bobGet.status, 404);
+
+    const bobStop = await bob.json(`/api/instances/${instId}/stop`, { method: "POST" });
+    assert.equal(bobStop.status, 404);
+
+    const bobFiles = await bob.json(`/api/instances/${instId}/files`);
+    assert.equal(bobFiles.status, 404);
+
+    // Bob cannot open WebSocket to Alice's instance
+    await assert.rejects(
+      () =>
+        new Promise<void>((resolve, reject) => {
+          const ws = new WebSocket(`${wsBaseUrl}/ws/instances/${instId}/terminals/default`, {
+            headers: { cookie: bob.cookieHeader }
+          });
+          ws.once("open", () => {
+            ws.close();
+            resolve();
+          });
+          ws.once("error", reject);
+        })
+    );
+
+    // Upload a file via REST API into Alice's /work
+    const uploadRes = await alice.fetch(`/api/instances/${instId}/files/upload?path=greeting.txt`, {
+      method: "PUT",
+      body: "hello-from-cloudron-storage\n"
+    });
+    assert.equal(uploadRes.status, 201);
+
+    // Path traversal must be rejected
+    const traversalRes = await alice.fetch(`/api/instances/${instId}/files/download?path=../meta.json`);
+    assert.equal(traversalRes.status, 400);
+
+    // Connect over WebSocket PTY, read /work/greeting.txt inside Linux, write /work/from-vm.txt, and write to /data/persist.txt
+    let tabId = "";
+    const firstOutput = await new Promise<string>((resolve, reject) => {
+      const ws = new WebSocket(`${wsBaseUrl}/ws/instances/${instId}/terminals/default?cols=80&rows=24`, {
+        headers: { cookie: alice.cookieHeader }
+      });
+      let acc = "";
+      let sent = false;
+      const timer = setTimeout(() => {
+        ws.close();
+        reject(new Error(`Timed out waiting for PTY output; got: ${JSON.stringify(acc)}`));
+      }, 15_000);
+
+      ws.on("message", (data, isBinary) => {
+        if (!isBinary) {
+          const msg = JSON.parse(data.toString("utf8")) as { type: string; tabId?: string };
+          if (msg.type === "ready" && msg.tabId) {
+            tabId = msg.tabId;
+            if (!sent) {
+              sent = true;
+              ws.send(
+                Buffer.from(
+                  'cat /work/greeting.txt && echo vm-wrote-this > /work/from-vm.txt && echo persisted-overlay > /data/persist.txt && printf "__KERNBOX_%s__\\n" DONE\n'
+                )
+              );
+            }
+          }
+          return;
+        }
+        acc += Buffer.from(data as Buffer).toString("utf8");
+        if (acc.includes("__KERNBOX_DONE__")) {
+          clearTimeout(timer);
+          ws.close();
+          resolve(acc);
+        }
+      });
+      ws.once("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+
+    assert.ok(firstOutput.includes("hello-from-cloudron-storage"), `Expected uploaded file in guest output: ${firstOutput}`);
+    assert.ok(tabId.startsWith("tab-"), `Expected tabId, got ${tabId}`);
+
+    // Verify reconnect replays scrollback from the running shell
+    const replayed = await new Promise<string>((resolve, reject) => {
+      const ws = new WebSocket(`${wsBaseUrl}/ws/instances/${instId}/terminals/${tabId}`, {
+        headers: { cookie: alice.cookieHeader }
+      });
+      let acc = "";
+      const timer = setTimeout(() => {
+        ws.close();
+        reject(new Error(`Timed out waiting for scrollback replay; got: ${JSON.stringify(acc)}`));
+      }, 5000);
+      ws.on("message", (data, isBinary) => {
+        if (!isBinary) return;
+        acc += Buffer.from(data as Buffer).toString("utf8");
+        if (acc.includes("__KERNBOX_DONE__")) {
+          clearTimeout(timer);
+          ws.close();
+          resolve(acc);
+        }
+      });
+      ws.once("error", (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+    assert.ok(replayed.includes("__KERNBOX_DONE__"));
+
+    // Verify file written by VM appears in Cloudron /work file browser API
+    const dlRes = await alice.fetch(`/api/instances/${instId}/files/download?path=from-vm.txt`);
+    assert.equal(dlRes.status, 200);
+    assert.equal((await dlRes.text()).trim(), "vm-wrote-this");
+
+    // Stop cleanly and restart -> verify /data/persist.txt survived in kwdata.img!
+    const stopRes = await alice.json<{ instance: { status: string } }>(`/api/instances/${instId}/stop`, { method: "POST" });
+    assert.equal(stopRes.status, 200);
+    assert.equal(stopRes.data.instance.status, "stopped");
+
+    const startRes = await alice.json<{ instance: { status: string } }>(`/api/instances/${instId}/start`, { method: "POST" });
+    assert.equal(startRes.status, 200);
+    assert.equal(startRes.data.instance.status, "running");
+
+    const checkPersist = await handle.vmManager.execInInstance("dev:alice", instId, "cat", ["/data/persist.txt"]);
+    assert.equal(checkPersist.stdout.trim(), "persisted-overlay");
+
+    // Clone the instance -> verify clone has independent copy of /work/from-vm.txt
+    const cloned = await alice.json<{ instance: { id: string; name: string } }>(`/api/instances/${instId}/clone`, {
+      method: "POST",
+      body: JSON.stringify({ name: "alice-clone" })
+    });
+    assert.equal(cloned.status, 201);
+    const cloneId = cloned.data.instance.id;
+    const cloneDl = await alice.fetch(`/api/instances/${cloneId}/files/download?path=from-vm.txt`);
+    assert.equal(cloneDl.status, 200);
+    assert.equal((await cloneDl.text()).trim(), "vm-wrote-this");
+
+    // Reset OS with keepWork=true -> /work stays, /data/persist.txt is wiped
+    const resetRes = await alice.json<{ instance: { status: string } }>(`/api/instances/${instId}/reset`, {
+      method: "POST",
+      body: JSON.stringify({ keepWork: true })
+    });
+    assert.equal(resetRes.status, 200);
+    assert.equal(resetRes.data.instance.status, "stopped");
+
+    const stillThere = await alice.fetch(`/api/instances/${instId}/files/download?path=from-vm.txt`);
+    assert.equal(stillThere.status, 200);
+
+    await alice.json(`/api/instances/${instId}/start`, { method: "POST" });
+    const afterReset = await handle.vmManager.execInInstance("dev:alice", instId, "sh", [
+      "-c",
+      "test -f /data/persist.txt && echo EXISTS || echo GONE"
+    ]);
+    assert.equal(afterReset.stdout.trim(), "GONE");
+
+    // Delete both instances
+    assert.equal((await alice.json(`/api/instances/${instId}`, { method: "DELETE" })).status, 200);
+    assert.equal((await alice.json(`/api/instances/${cloneId}`, { method: "DELETE" })).status, 200);
+  });
+
+  it("boots Alpine Linux with overlay persistence and proxies guest HTTP preview over vsock", async () => {
+    const alice = new CookieClient(baseUrl);
+    await alice.json("/auth/dev-login", {
+      method: "POST",
+      body: JSON.stringify({ username: "alice-alpine" })
+    });
+
+    const created = await alice.json<{ instance: { id: string; status: string; distro: string } }>("/api/instances", {
+      method: "POST",
+      body: JSON.stringify({
+        name: "alpine-box",
+        distro: "alpine",
+        memoryMiB: 192,
+        network: true,
+        autoStart: true
+      })
+    });
+    assert.equal(created.status, 201);
+    const instId = created.data.instance.id;
+    assert.equal(created.data.instance.distro, "alpine");
+    assert.equal(created.data.instance.status, "running");
+
+    // Verify real Alpine userland
+    const rel = await handle.vmManager.execInInstance("dev:alice-alpine", instId, "cat", ["/etc/alpine-release"]);
+    assert.equal(rel.exitCode, 0);
+    assert.match(rel.stdout.trim(), /^\d+\.\d+/);
+
+    // Write a file into /etc (root overlay -> persisted in kwdata.img)
+    const writeOverlay = await handle.vmManager.execInInstance("dev:alice-alpine", instId, "sh", [
+      "-c",
+      'sudo sh -c "echo kernbox-alpine-ok > /etc/kernbox-marker"'
+    ]);
+    assert.equal(writeOverlay.exitCode, 0);
+
+    // Start a tiny nc-based HTTP responder on guest 127.0.0.1:8088 serving /work/index.html and test /preview/:id/8088/
+    await alice.fetch(`/api/instances/${instId}/files/upload?path=index.html`, {
+      method: "PUT",
+      body: "<h1>Hello from Kernbox Guest</h1>"
+    });
+    const httpd = await handle.vmManager.execInInstance("dev:alice-alpine", instId, "sh", [
+      "-c",
+      'nohup sh -c \'BODY=$(cat /work/index.html); printf "HTTP/1.1 200 OK\\r\\nContent-Type: text/html\\r\\nContent-Length: %d\\r\\nConnection: close\\r\\n\\r\\n%s" "${#BODY}" "$BODY" | nc -l -p 8088 >/dev/null 2>&1\' </dev/null >/dev/null 2>&1 & sleep 0.2'
+    ]);
+    assert.equal(httpd.exitCode, 0, `httpd failed: ${httpd.stderr}`);
+
+    const previewRes = await alice.fetch(`/preview/${instId}/8088/index.html`);
+    assert.equal(previewRes.status, 200);
+    assert.equal(await previewRes.text(), "<h1>Hello from Kernbox Guest</h1>");
+
+    // Stop cleanly, restart, and verify /etc/kernbox-marker survived in Alpine overlay
+    await alice.json(`/api/instances/${instId}/stop`, { method: "POST" });
+    await alice.json(`/api/instances/${instId}/start`, { method: "POST" });
+
+    const checkOverlay = await handle.vmManager.execInInstance("dev:alice-alpine", instId, "cat", ["/etc/kernbox-marker"]);
+    assert.equal(checkOverlay.stdout.trim(), "kernbox-alpine-ok");
+
+    assert.equal((await alice.json(`/api/instances/${instId}`, { method: "DELETE" })).status, 200);
+  });
+});
+
+describe("Cloudron OIDC Authentication Flow", () => {
+  it("completes Authorization Code + PKCE + RS256 JWKS verification end-to-end", async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "kernbox-oidc-"));
+    const { publicKey, privateKey } = await generateKeyPair("RS256");
+    const jwk = await exportJWK(publicKey);
+    jwk.kid = "cloudron-test-key";
+    jwk.alg = "RS256";
+    jwk.use = "sig";
+
+    let lastNonce = "";
+    let idpPort = 0;
+
+    // Spin up a mock Cloudron OIDC provider
+    const idp = http.createServer(async (req, res) => {
+      const url = new URL(req.url || "/", `http://127.0.0.1:${idpPort}`);
+      if (url.pathname === "/.well-known/openid-configuration") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            issuer: `http://127.0.0.1:${idpPort}`,
+            authorization_endpoint: `http://127.0.0.1:${idpPort}/authorize`,
+            token_endpoint: `http://127.0.0.1:${idpPort}/token`,
+            jwks_uri: `http://127.0.0.1:${idpPort}/jwks`
+          })
+        );
+        return;
+      }
+      if (url.pathname === "/jwks") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ keys: [jwk] }));
+        return;
+      }
+      if (url.pathname === "/token" && req.method === "POST") {
+        const chunks: Buffer[] = [];
+        for await (const c of req) chunks.push(Buffer.from(c));
+        const body = new URLSearchParams(Buffer.concat(chunks).toString("utf8"));
+        assert.equal(body.get("client_id"), "cloudron-client-1");
+        assert.equal(body.get("client_secret"), "cloudron-secret-1");
+        assert.ok(body.get("code_verifier"), "Expected PKCE code_verifier");
+
+        const idToken = await new SignJWT({
+          sub: "patrick",
+          preferred_username: "patrick",
+          name: "Patrick Cloudron",
+          email: "patrick@example.org",
+          nonce: lastNonce
+        })
+          .setProtectedHeader({ alg: "RS256", kid: "cloudron-test-key" })
+          .setIssuer(`http://127.0.0.1:${idpPort}`)
+          .setAudience("cloudron-client-1")
+          .setIssuedAt()
+          .setExpirationTime("5m")
+          .sign(privateKey);
+
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ id_token: idToken, access_token: "mock-access", token_type: "Bearer" }));
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+
+    await new Promise<void>((resolve) =>
+      idp.listen(0, "127.0.0.1", () => {
+        idpPort = (idp.address() as { port: number }).port;
+        resolve();
+      })
+    );
+
+    const serverHandle = await createKernboxServer({
+      port: 0,
+      host: "127.0.0.1",
+      appOrigin: "http://127.0.0.1", // updated below via callback
+      dataDir: path.join(tmpDir, "data"),
+      distroCacheDir: path.join(tmpDir, "cache"),
+      oidc: {
+        issuer: `http://127.0.0.1:${idpPort}`,
+        clientId: "cloudron-client-1",
+        clientSecret: "cloudron-secret-1",
+        providerName: "Cloudron Test"
+      },
+      allowDevAuth: false,
+      idleTimeoutMs: 0
+    });
+
+    try {
+      const appUrl = `http://127.0.0.1:${serverHandle.port}`;
+      serverHandle.config.appOrigin = appUrl;
+      const client = new CookieClient(appUrl);
+
+      // Step 1: /auth/login redirects to Cloudron OIDC with state, nonce, PKCE
+      const loginRes = await client.fetch("/auth/login");
+      assert.equal(loginRes.status, 302);
+      const location = new URL(loginRes.headers.get("location")!);
+      assert.equal(location.pathname, "/authorize");
+      assert.equal(location.searchParams.get("code_challenge_method"), "S256");
+      const state = location.searchParams.get("state")!;
+      lastNonce = location.searchParams.get("nonce")!;
+      assert.ok(state && lastNonce);
+
+      // Step 2: /auth/callback exchanges code, verifies RS256 JWT, sets session cookie
+      const cbRes = await client.fetch(`/auth/callback?code=test-auth-code&state=${encodeURIComponent(state)}`);
+      assert.equal(cbRes.status, 302);
+      assert.equal(cbRes.headers.get("location"), "/");
+
+      // Step 3: Authenticated /api/me returns Cloudron user identity
+      const me = await client.json<{ user: { id: string; username: string; name: string; authMode: string } }>("/api/me");
+      assert.equal(me.status, 200);
+      assert.equal(me.data.user.id, "patrick");
+      assert.equal(me.data.user.username, "patrick");
+      assert.equal(me.data.user.name, "Patrick Cloudron");
+      assert.equal(me.data.user.authMode, "oidc");
+
+      // Dev login must be disabled when allowDevAuth is false
+      const devBlocked = await client.json("/auth/dev-login", {
+        method: "POST",
+        body: JSON.stringify({ username: "hacker" })
+      });
+      assert.equal(devBlocked.status, 403);
+    } finally {
+      await serverHandle.close();
+      await new Promise<void>((resolve) => idp.close(() => resolve()));
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+
+// Verify Cloudron packaging files exist and manifest is valid JSON
+describe("Cloudron Community App package integrity", () => {
+  it("has valid CloudronManifest.json, Dockerfile, start.sh, and PNG icon", () => {
+    const root = process.cwd();
+    const manifest = JSON.parse(fs.readFileSync(path.join(root, "CloudronManifest.json"), "utf8"));
+    assert.equal(manifest.manifestVersion, 2);
+    assert.equal(manifest.httpPort, 3000);
+    assert.equal(manifest.healthCheckPath, "/health");
+    assert.ok(manifest.addons.localstorage);
+    assert.equal(manifest.addons.oidc.loginRedirectUri, "/auth/callback");
+    assert.ok(fs.existsSync(path.join(root, "Dockerfile")));
+    assert.ok(fs.existsSync(path.join(root, "start.sh")));
+    assert.ok(fs.existsSync(path.join(root, "DESCRIPTION.md")));
+    assert.ok(fs.existsSync(path.join(root, "POSTINSTALL.md")));
+    assert.ok(fs.existsSync(path.join(root, "logo.png")));
+  });
+});

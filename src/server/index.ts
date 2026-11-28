@@ -1,0 +1,625 @@
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import http from "node:http";
+import path from "node:path";
+import express from "express";
+import { checkSupport } from "unkernel/node";
+import { WebSocketServer } from "ws";
+import { AuthService, type AuthenticatedRequest } from "./auth.js";
+import { loadConfig, type AppConfig } from "./config.js";
+import { DistroManager, isValidDistroId } from "./distro-manager.js";
+import { SafeWispServer } from "./safe-wisp.js";
+import { InstanceStorage, isValidInstanceId } from "./storage.js";
+import { VmManager } from "./vm-manager.js";
+
+export interface KernboxServerHandle {
+  server: http.Server;
+  port: number;
+  config: AppConfig;
+  storage: InstanceStorage;
+  auth: AuthService;
+  vmManager: VmManager;
+  wisp: SafeWispServer;
+  close: () => Promise<void>;
+}
+
+const WS_TERM_PATH_RE = /^\/ws\/instances\/([a-z0-9-]+)\/terminals\/([a-zA-Z0-9_-]+)$/;
+
+export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): Promise<KernboxServerHandle> {
+  const support = await checkSupport();
+  if (!support.ok) {
+    throw new Error(`Runtime missing WebAssembly/JSPI support for unkernel: ${support.problems.join("; ")}`);
+  }
+
+  const config: AppConfig = { ...loadConfig(), ...overrideConfig };
+  const storage = new InstanceStorage(config.dataDir);
+  const auth = new AuthService(config);
+  const distros = new DistroManager(config);
+  const wisp = new SafeWispServer({
+    allowPrivateNetwork: config.allowPrivateNetwork,
+    log: (m) => console.log(m)
+  });
+  await wisp.start();
+
+  const vmManager = new VmManager(config, storage, distros, wisp);
+
+  const app = express();
+  app.disable("x-powered-by");
+  app.set("trust proxy", true);
+
+  app.use((_req, res, next) => {
+    res.setHeader("X-Content-Type-Options", "nosniff");
+    res.setHeader("X-Frame-Options", "SAMEORIGIN");
+    res.setHeader("Referrer-Policy", "same-origin");
+    next();
+  });
+
+  app.use(express.json({ limit: "2mb" }));
+
+  // Cloudron health check (unauthenticated)
+  app.get("/health", (_req, res) => {
+    res.json({
+      status: "ok",
+      app: "kernbox",
+      ...vmManager.getRunningSummary()
+    });
+  });
+
+  // Auth routes
+  app.use("/auth", auth.createRouter());
+
+  // Protected API routes
+  const api = express.Router();
+  api.use(auth.requireAuth);
+
+  api.get("/me", (req: AuthenticatedRequest, res) => {
+    res.json({
+      user: req.user,
+      limits: {
+        maxInstancesPerUser: config.maxInstancesPerUser,
+        maxRunningPerUser: config.maxRunningPerUser,
+        minMemoryMiB: config.minMemoryMiB,
+        maxMemoryMiB: config.maxMemoryMiB,
+        defaultMemoryMiB: config.defaultMemoryMiB,
+        idleTimeoutMinutes: Math.round(config.idleTimeoutMs / 60_000)
+      }
+    });
+  });
+
+  api.get("/distros", (_req, res) => {
+    res.json({ distros: distros.listDistros() });
+  });
+
+  api.get("/instances", async (req: AuthenticatedRequest, res) => {
+    try {
+      const instances = await vmManager.listViews(req.user!.id);
+      res.json({ instances });
+    } catch (err) {
+      res.status(500).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.post("/instances", async (req: AuthenticatedRequest, res) => {
+    try {
+      const name = typeof req.body?.name === "string" ? req.body.name : "";
+      const distro = isValidDistroId(req.body?.distro) ? req.body.distro : "alpine";
+      const memoryMiB = typeof req.body?.memoryMiB === "number" ? req.body.memoryMiB : undefined;
+      const cpus = typeof req.body?.cpus === "number" ? req.body.cpus : 1;
+      const network = typeof req.body?.network === "boolean" ? req.body.network : true;
+      const autoStart = req.body?.autoStart === true;
+
+      let instance = await vmManager.createInstance({
+        userId: req.user!.id,
+        name,
+        distro,
+        memoryMiB,
+        cpus,
+        network
+      });
+      if (autoStart) {
+        instance = await vmManager.startInstance(req.user!.id, instance.id);
+      }
+      res.status(201).json({ instance });
+    } catch (err) {
+      res.status(400).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.get("/instances/:id", async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    if (!isValidInstanceId(id)) {
+      res.status(400).json({ error: "Invalid instance ID" });
+      return;
+    }
+    const instance = await vmManager.getView(req.user!.id, id);
+    if (!instance) {
+      res.status(404).json({ error: "Instance not found" });
+      return;
+    }
+    res.json({ instance });
+  });
+
+  api.patch("/instances/:id", async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    if (!isValidInstanceId(id)) {
+      res.status(400).json({ error: "Invalid instance ID" });
+      return;
+    }
+    try {
+      const instance = await vmManager.updateInstance(req.user!.id, id, {
+        name: typeof req.body?.name === "string" ? req.body.name : undefined,
+        memoryMiB: typeof req.body?.memoryMiB === "number" ? req.body.memoryMiB : undefined,
+        network: typeof req.body?.network === "boolean" ? req.body.network : undefined
+      });
+      res.json({ instance });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.delete("/instances/:id", async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    if (!isValidInstanceId(id)) {
+      res.status(400).json({ error: "Invalid instance ID" });
+      return;
+    }
+    try {
+      await vmManager.deleteInstance(req.user!.id, id);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.post("/instances/:id/start", async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    if (!isValidInstanceId(id)) {
+      res.status(400).json({ error: "Invalid instance ID" });
+      return;
+    }
+    try {
+      const instance = await vmManager.startInstance(req.user!.id, id);
+      res.json({ instance });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.post("/instances/:id/stop", async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    if (!isValidInstanceId(id)) {
+      res.status(400).json({ error: "Invalid instance ID" });
+      return;
+    }
+    try {
+      const instance = await vmManager.stopInstance(req.user!.id, id);
+      res.json({ instance });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.post("/instances/:id/restart", async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    if (!isValidInstanceId(id)) {
+      res.status(400).json({ error: "Invalid instance ID" });
+      return;
+    }
+    try {
+      const instance = await vmManager.restartInstance(req.user!.id, id);
+      res.json({ instance });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.post("/instances/:id/clone", async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    if (!isValidInstanceId(id)) {
+      res.status(400).json({ error: "Invalid instance ID" });
+      return;
+    }
+    try {
+      const name = typeof req.body?.name === "string" ? req.body.name : undefined;
+      const instance = await vmManager.cloneInstance(req.user!.id, id, name);
+      res.status(201).json({ instance });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.post("/instances/:id/reset", async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    if (!isValidInstanceId(id)) {
+      res.status(400).json({ error: "Invalid instance ID" });
+      return;
+    }
+    try {
+      const keepWork = req.body?.keepWork !== false;
+      const instance = await vmManager.resetInstance(req.user!.id, id, keepWork);
+      res.json({ instance });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
+  // Terminal tab management
+  api.post("/instances/:id/terminals", async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    if (!isValidInstanceId(id)) {
+      res.status(400).json({ error: "Invalid instance ID" });
+      return;
+    }
+    try {
+      const cols = typeof req.body?.cols === "number" ? req.body.cols : 100;
+      const rows = typeof req.body?.rows === "number" ? req.body.rows : 30;
+      const term = await vmManager.spawnTerminal(req.user!.id, id, { cols, rows });
+      res.status(201).json({ terminal: term.summary() });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.delete("/instances/:id/terminals/:tabId", async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    const tabId = paramStr(req.params.tabId);
+    if (!isValidInstanceId(id)) {
+      res.status(400).json({ error: "Invalid instance ID" });
+      return;
+    }
+    await vmManager.closeTerminal(req.user!.id, id, tabId);
+    res.json({ ok: true });
+  });
+
+  // Workspace (/work) file browser API — backed directly in Cloudron /app/data
+  api.get("/instances/:id/files", async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    if (!isValidInstanceId(id)) {
+      res.status(400).json({ error: "Invalid instance ID" });
+      return;
+    }
+    const meta = await storage.readMeta(req.user!.id, id);
+    if (!meta) {
+      res.status(404).json({ error: "Instance not found" });
+      return;
+    }
+    const relPath = typeof req.query.path === "string" ? req.query.path : "";
+    try {
+      const files = await storage.listWorkFiles(req.user!.id, id, relPath);
+      res.json({ path: relPath, files });
+    } catch (err) {
+      res.status(400).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.get("/instances/:id/files/download", async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    if (!isValidInstanceId(id)) {
+      res.status(400).json({ error: "Invalid instance ID" });
+      return;
+    }
+    const meta = await storage.readMeta(req.user!.id, id);
+    if (!meta) {
+      res.status(404).json({ error: "Instance not found" });
+      return;
+    }
+    const relPath = typeof req.query.path === "string" ? req.query.path : "";
+    if (!relPath) {
+      res.status(400).json({ error: "Missing path query parameter" });
+      return;
+    }
+    try {
+      const absPath = await storage.resolveSafeWorkPath(req.user!.id, id, relPath);
+      const st = await fsp.stat(absPath);
+      if (!st.isFile()) {
+        res.status(400).json({ error: "Path is not a file" });
+        return;
+      }
+      const filename = path.basename(absPath).replace(/["\r\n]/g, "_");
+      res.setHeader("Content-Disposition", `attachment; filename="${filename}"`);
+      res.setHeader("Content-Type", "application/octet-stream");
+      fs.createReadStream(absPath).pipe(res);
+    } catch (err) {
+      res.status(400).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.put(
+    "/instances/:id/files/upload",
+    express.raw({ type: "*/*", limit: config.maxUploadBytes }),
+    async (req: AuthenticatedRequest, res) => {
+      const id = paramStr(req.params.id);
+      if (!isValidInstanceId(id)) {
+        res.status(400).json({ error: "Invalid instance ID" });
+        return;
+      }
+      const meta = await storage.readMeta(req.user!.id, id);
+      if (!meta) {
+        res.status(404).json({ error: "Instance not found" });
+        return;
+      }
+      const relPath = typeof req.query.path === "string" ? req.query.path.trim() : "";
+      if (!relPath || relPath.endsWith("/")) {
+        res.status(400).json({ error: "Valid file path required" });
+        return;
+      }
+      try {
+        const absPath = await storage.resolveSafeWorkPath(req.user!.id, id, relPath, { allowMissing: true });
+        await fsp.mkdir(path.dirname(absPath), { recursive: true });
+        const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+        await fsp.writeFile(absPath, body);
+        res.status(201).json({ ok: true, path: relPath, size: body.byteLength });
+      } catch (err) {
+        res.status(400).json({ error: errorMessage(err) });
+      }
+    }
+  );
+
+  api.post("/instances/:id/files/mkdir", async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    if (!isValidInstanceId(id)) {
+      res.status(400).json({ error: "Invalid instance ID" });
+      return;
+    }
+    const meta = await storage.readMeta(req.user!.id, id);
+    if (!meta) {
+      res.status(404).json({ error: "Instance not found" });
+      return;
+    }
+    const relPath = typeof req.body?.path === "string" ? req.body.path.trim() : "";
+    if (!relPath) {
+      res.status(400).json({ error: "Directory path required" });
+      return;
+    }
+    try {
+      const absPath = await storage.resolveSafeWorkPath(req.user!.id, id, relPath, { allowMissing: true });
+      await fsp.mkdir(absPath, { recursive: true });
+      res.status(201).json({ ok: true, path: relPath });
+    } catch (err) {
+      res.status(400).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.delete("/instances/:id/files", async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    if (!isValidInstanceId(id)) {
+      res.status(400).json({ error: "Invalid instance ID" });
+      return;
+    }
+    const meta = await storage.readMeta(req.user!.id, id);
+    if (!meta) {
+      res.status(404).json({ error: "Instance not found" });
+      return;
+    }
+    const relPath = typeof req.query.path === "string" ? req.query.path.trim() : "";
+    if (!relPath || relPath === "/" || relPath === ".") {
+      res.status(400).json({ error: "Cannot delete workspace root" });
+      return;
+    }
+    try {
+      const absPath = await storage.resolveSafeWorkPath(req.user!.id, id, relPath);
+      await fsp.rm(absPath, { recursive: true, force: true });
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(400).json({ error: errorMessage(err) });
+    }
+  });
+
+  app.use("/api", api);
+
+  // Authenticated guest loopback HTTP preview over vsock (vm.fetch)
+  app.use("/preview/:id/:port", auth.requireAuth, async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    const port = Number.parseInt(paramStr(req.params.port), 10);
+    if (!isValidInstanceId(id) || !Number.isInteger(port) || port < 1 || port > 65535) {
+      res.status(400).send("Invalid instance ID or port");
+      return;
+    }
+    const meta = await storage.readMeta(req.user!.id, id);
+    if (!meta) {
+      res.status(404).send("Instance not found");
+      return;
+    }
+    try {
+      const subPath = req.url || "/";
+      const forwardHeaders = new Headers();
+      for (const [k, v] of Object.entries(req.headers)) {
+        const lower = k.toLowerCase();
+        if (lower === "host" || lower === "cookie" || lower === "authorization" || lower === "connection") continue;
+        if (typeof v === "string") forwardHeaders.set(k, v);
+      }
+      const method = req.method.toUpperCase();
+      let body: Uint8Array | undefined;
+      if (method !== "GET" && method !== "HEAD") {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        }
+        if (chunks.length > 0) body = Buffer.concat(chunks);
+      }
+      const guestRes = await vmManager.fetchFromGuest(req.user!.id, id, port, subPath, {
+        method,
+        headers: forwardHeaders,
+        body: body as BodyInit | undefined
+      });
+      res.status(guestRes.status);
+      guestRes.headers.forEach((v, k) => {
+        const lower = k.toLowerCase();
+        if (lower === "transfer-encoding" || lower === "connection" || lower === "set-cookie") return;
+        res.setHeader(k, v);
+      });
+      const buf = Buffer.from(await guestRes.arrayBuffer());
+      res.send(buf);
+    } catch (err) {
+      res.status(502).send(`Guest port ${port} unreachable: ${errorMessage(err)}`);
+    }
+  });
+
+  // Static web frontend + SPA fallback
+  if (fs.existsSync(config.webDistDir)) {
+    app.use(express.static(config.webDistDir, { index: "index.html" }));
+    app.get("/{*splat}", (req, res, next) => {
+      if (req.path.startsWith("/api/") || req.path.startsWith("/auth/") || req.path.startsWith("/ws/")) {
+        next();
+        return;
+      }
+      res.sendFile(path.join(config.webDistDir, "index.html"));
+    });
+  }
+
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
+
+  server.on("upgrade", async (req, socket, head) => {
+    try {
+      const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+      const match = WS_TERM_PATH_RE.exec(url.pathname);
+      if (!match) {
+        socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+
+      const user = await auth.authenticateRequest(req);
+      if (!user) {
+        socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+
+      const instanceId = match[1];
+      const tabId = match[2];
+      if (!isValidInstanceId(instanceId)) {
+        socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+
+      const meta = await storage.readMeta(user.id, instanceId);
+      if (!meta) {
+        socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+
+      const cols = Number.parseInt(url.searchParams.get("cols") || "100", 10) || 100;
+      const rows = Number.parseInt(url.searchParams.get("rows") || "30", 10) || 30;
+
+      wss.handleUpgrade(req, socket, head, async (ws) => {
+        let session;
+        try {
+          session = await vmManager.getOrCreateTerminal(user.id, instanceId, tabId, { cols, rows });
+        } catch (err) {
+          ws.close(1011, errorMessage(err).slice(0, 120));
+          return;
+        }
+
+        // Send initial control metadata frame as JSON text; raw terminal I/O is binary
+        ws.send(JSON.stringify({ type: "ready", tabId: session.id, title: session.title }));
+        session.attach(ws);
+
+        ws.on("message", (data, isBinary) => {
+          vmManager.touchActivity(user.id, instanceId);
+          if (isBinary) {
+            const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
+            void session.write(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
+            return;
+          }
+          const text = data.toString("utf8");
+          if (text.startsWith("{")) {
+            try {
+              const msg = JSON.parse(text) as { type?: string; cols?: number; rows?: number; data?: string };
+              if (msg.type === "resize" && typeof msg.cols === "number" && typeof msg.rows === "number") {
+                session.resize(msg.cols, msg.rows);
+                return;
+              }
+              if (msg.type === "input" && typeof msg.data === "string") {
+                void session.write(msg.data);
+                return;
+              }
+              if (msg.type === "ping") {
+                ws.send(JSON.stringify({ type: "pong" }));
+                return;
+              }
+            } catch {
+              // fall through as raw input
+            }
+          }
+          void session.write(text);
+        });
+
+        ws.on("close", () => {
+          session.detach(ws);
+        });
+      });
+    } catch {
+      socket.write("HTTP/1.1 500 Internal Server Error\r\n\r\n");
+      socket.destroy();
+    }
+  });
+
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(config.port, config.host, () => resolve());
+  });
+
+  const addr = server.address();
+  const actualPort = addr && typeof addr === "object" ? addr.port : config.port;
+
+  let closing = false;
+  const close = async (): Promise<void> => {
+    if (closing) return;
+    closing = true;
+    for (const client of wss.clients) {
+      client.close(1001, "Server shutting down");
+    }
+    wss.close();
+    await vmManager.shutdownAll();
+    await wisp.close();
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  };
+
+  return { server, port: actualPort, config, storage, auth, vmManager, wisp, close };
+}
+
+function paramStr(value: string | string[] | undefined): string {
+  return Array.isArray(value) ? value[0] || "" : value || "";
+}
+
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function statusForError(err: unknown): number {
+  const msg = errorMessage(err).toLowerCase();
+  if (msg.includes("not found")) return 404;
+  if (msg.includes("limit reached")) return 429;
+  return 400;
+}
+
+// Run directly when invoked as main entrypoint
+const isDirectRun =
+  process.argv[1] &&
+  (path.resolve(process.argv[1]) === path.resolve(new URL(import.meta.url).pathname) ||
+    process.argv[1].endsWith("/index.js") ||
+    process.argv[1].endsWith("/index.ts"));
+
+if (isDirectRun) {
+  createKernboxServer()
+    .then((handle) => {
+      console.log(
+        `[kernbox] listening on http://${handle.config.host}:${handle.port} (data=${handle.config.dataDir}, oidc=${handle.auth.isOidcEnabled}, devAuth=${handle.auth.isDevAuthEnabled})`
+      );
+      const shutdown = async (sig: string) => {
+        console.log(`[kernbox] received ${sig}, syncing & shutting down VMs cleanly...`);
+        await handle.close();
+        process.exit(0);
+      };
+      process.on("SIGTERM", () => void shutdown("SIGTERM"));
+      process.on("SIGINT", () => void shutdown("SIGINT"));
+    })
+    .catch((err) => {
+      console.error("[kernbox] fatal startup error:", err);
+      process.exit(1);
+    });
+}

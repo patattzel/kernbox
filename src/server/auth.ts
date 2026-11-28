@@ -1,0 +1,412 @@
+import crypto from "node:crypto";
+import type { IncomingMessage } from "node:http";
+import type { NextFunction, Request, Response, Router } from "express";
+import express from "express";
+import { createRemoteJWKSet, jwtVerify, SignJWT } from "jose";
+import type { AppConfig, OidcConfig } from "./config.js";
+import type { AuthUser } from "./types.js";
+
+const SESSION_COOKIE = "kernbox_session";
+const OIDC_TX_COOKIE = "kernbox_oidc_tx";
+const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
+const OIDC_TX_TTL_SECONDS = 60 * 10; // 10 minutes
+
+interface OidcDiscoveryDoc {
+  issuer: string;
+  authorization_endpoint: string;
+  token_endpoint: string;
+  jwks_uri: string;
+  userinfo_endpoint?: string;
+  end_session_endpoint?: string;
+}
+
+export interface AuthenticatedRequest extends Request {
+  user?: AuthUser;
+}
+
+export function parseCookies(cookieHeader: string | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!cookieHeader) return out;
+  for (const part of cookieHeader.split(";")) {
+    const idx = part.indexOf("=");
+    if (idx <= 0) continue;
+    const key = part.slice(0, idx).trim();
+    const val = part.slice(idx + 1).trim();
+    try {
+      out[key] = decodeURIComponent(val);
+    } catch {
+      out[key] = val;
+    }
+  }
+  return out;
+}
+
+function base64Url(buf: Buffer): string {
+  return buf.toString("base64url");
+}
+
+function createPkcePair(): { verifier: string; challenge: string } {
+  const verifier = base64Url(crypto.randomBytes(32));
+  const challenge = base64Url(crypto.createHash("sha256").update(verifier).digest());
+  return { verifier, challenge };
+}
+
+export class AuthService {
+  private readonly config: AppConfig;
+  private discoveryCache: OidcDiscoveryDoc | null = null;
+  private jwksCache: ReturnType<typeof createRemoteJWKSet> | null = null;
+
+  constructor(config: AppConfig) {
+    this.config = config;
+  }
+
+  get isOidcEnabled(): boolean {
+    return this.config.oidc !== null;
+  }
+
+  get isDevAuthEnabled(): boolean {
+    return this.config.allowDevAuth;
+  }
+
+  get providerName(): string {
+    return this.config.oidc?.providerName || "Local Dev";
+  }
+
+  private get isHttpsOrigin(): boolean {
+    return this.config.appOrigin.startsWith("https://");
+  }
+
+  private cookieAttrs(maxAgeSeconds: number, path = "/"): string {
+    const parts = [
+      `Path=${path}`,
+      `Max-Age=${maxAgeSeconds}`,
+      "HttpOnly",
+      "SameSite=Lax"
+    ];
+    if (this.isHttpsOrigin) {
+      parts.push("Secure");
+    }
+    return parts.join("; ");
+  }
+
+  async signSession(user: AuthUser): Promise<string> {
+    return new SignJWT({
+      username: user.username,
+      name: user.name,
+      email: user.email,
+      authMode: user.authMode
+    })
+      .setProtectedHeader({ alg: "HS256" })
+      .setSubject(user.id)
+      .setIssuedAt()
+      .setExpirationTime(`${SESSION_TTL_SECONDS}s`)
+      .sign(this.config.sessionSecret);
+  }
+
+  async verifySessionToken(token: string): Promise<AuthUser | null> {
+    try {
+      const { payload } = await jwtVerify(token, this.config.sessionSecret, {
+        algorithms: ["HS256"]
+      });
+      if (!payload.sub || typeof payload.username !== "string") return null;
+      return {
+        id: payload.sub,
+        username: payload.username,
+        name: typeof payload.name === "string" ? payload.name : payload.username,
+        email: typeof payload.email === "string" ? payload.email : undefined,
+        authMode: payload.authMode === "oidc" ? "oidc" : "dev"
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async authenticateRequest(req: IncomingMessage): Promise<AuthUser | null> {
+    const cookies = parseCookies(req.headers.cookie);
+    const token = cookies[SESSION_COOKIE];
+    if (!token) return null;
+    return this.verifySessionToken(token);
+  }
+
+  requireAuth = async (req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> => {
+    const user = await this.authenticateRequest(req);
+    if (!user) {
+      res.status(401).json({ error: "Authentication required" });
+      return;
+    }
+    req.user = user;
+    next();
+  };
+
+  setSessionCookie(res: Response, token: string): void {
+    res.append("Set-Cookie", `${SESSION_COOKIE}=${encodeURIComponent(token)}; ${this.cookieAttrs(SESSION_TTL_SECONDS)}`);
+  }
+
+  clearSessionCookie(res: Response): void {
+    res.append("Set-Cookie", `${SESSION_COOKIE}=; ${this.cookieAttrs(0)}`);
+  }
+
+  private async getOidcDiscovery(oidc: OidcConfig): Promise<OidcDiscoveryDoc> {
+    if (this.discoveryCache) return this.discoveryCache;
+
+    if (oidc.authEndpoint && oidc.tokenEndpoint && oidc.keysEndpoint) {
+      this.discoveryCache = {
+        issuer: oidc.issuer,
+        authorization_endpoint: oidc.authEndpoint,
+        token_endpoint: oidc.tokenEndpoint,
+        jwks_uri: oidc.keysEndpoint,
+        userinfo_endpoint: oidc.profileEndpoint,
+        end_session_endpoint: oidc.logoutEndpoint
+      };
+      return this.discoveryCache;
+    }
+
+    const url = oidc.discoveryUrl || `${oidc.issuer}/.well-known/openid-configuration`;
+    const res = await fetch(url, { headers: { accept: "application/json" } });
+    if (!res.ok) {
+      throw new Error(`OIDC discovery failed (${res.status}) at ${url}`);
+    }
+    const doc = (await res.json()) as OidcDiscoveryDoc;
+    if (!doc.authorization_endpoint || !doc.token_endpoint || !doc.jwks_uri) {
+      throw new Error("OIDC discovery document missing required endpoints");
+    }
+    this.discoveryCache = {
+      ...doc,
+      issuer: doc.issuer || oidc.issuer
+    };
+    return this.discoveryCache;
+  }
+
+  private getJwks(jwksUri: string): ReturnType<typeof createRemoteJWKSet> {
+    if (!this.jwksCache) {
+      this.jwksCache = createRemoteJWKSet(new URL(jwksUri));
+    }
+    return this.jwksCache;
+  }
+
+  createRouter(): Router {
+    const router = express.Router();
+
+    router.get("/status", async (req, res) => {
+      const user = await this.authenticateRequest(req);
+      res.json({
+        authenticated: user !== null,
+        user,
+        oidcEnabled: this.isOidcEnabled,
+        devAuthEnabled: this.isDevAuthEnabled,
+        providerName: this.providerName,
+        defaultDevUser: this.isDevAuthEnabled ? this.config.defaultDevUser : undefined
+      });
+    });
+
+    router.get("/login", async (_req, res) => {
+      if (!this.config.oidc) {
+        res.redirect("/?login=1");
+        return;
+      }
+      try {
+        const discovery = await this.getOidcDiscovery(this.config.oidc);
+        const state = base64Url(crypto.randomBytes(24));
+        const nonce = base64Url(crypto.randomBytes(24));
+        const pkce = createPkcePair();
+
+        const txToken = await new SignJWT({
+          state,
+          nonce,
+          verifier: pkce.verifier
+        })
+          .setProtectedHeader({ alg: "HS256" })
+          .setIssuedAt()
+          .setExpirationTime(`${OIDC_TX_TTL_SECONDS}s`)
+          .sign(this.config.sessionSecret);
+
+        res.append("Set-Cookie", `${OIDC_TX_COOKIE}=${encodeURIComponent(txToken)}; ${this.cookieAttrs(OIDC_TX_TTL_SECONDS, "/auth")}`);
+
+        const redirectUri = `${this.config.appOrigin}/auth/callback`;
+        const authUrl = new URL(discovery.authorization_endpoint);
+        authUrl.searchParams.set("response_type", "code");
+        authUrl.searchParams.set("client_id", this.config.oidc.clientId);
+        authUrl.searchParams.set("redirect_uri", redirectUri);
+        authUrl.searchParams.set("scope", "openid profile email");
+        authUrl.searchParams.set("state", state);
+        authUrl.searchParams.set("nonce", nonce);
+        authUrl.searchParams.set("code_challenge", pkce.challenge);
+        authUrl.searchParams.set("code_challenge_method", "S256");
+
+        res.redirect(authUrl.toString());
+      } catch (err) {
+        console.error("[auth] OIDC login init failed:", err);
+        res.status(502).send("Failed to start OIDC login flow. Check Cloudron OIDC configuration.");
+      }
+    });
+
+    router.get("/callback", async (req, res) => {
+      if (!this.config.oidc) {
+        res.status(400).send("OIDC is not configured");
+        return;
+      }
+      const code = typeof req.query.code === "string" ? req.query.code : "";
+      const state = typeof req.query.state === "string" ? req.query.state : "";
+      const errorParam = typeof req.query.error === "string" ? req.query.error : "";
+
+      if (errorParam) {
+        res.status(403).send(`OIDC login rejected: ${errorParam}`);
+        return;
+      }
+      if (!code || !state) {
+        res.status(400).send("Missing OIDC code or state");
+        return;
+      }
+
+      const cookies = parseCookies(req.headers.cookie);
+      const txToken = cookies[OIDC_TX_COOKIE];
+      res.append("Set-Cookie", `${OIDC_TX_COOKIE}=; ${this.cookieAttrs(0, "/auth")}`);
+
+      if (!txToken) {
+        res.status(400).send("Missing OIDC transaction cookie");
+        return;
+      }
+
+      try {
+        const { payload: tx } = await jwtVerify(txToken, this.config.sessionSecret, { algorithms: ["HS256"] });
+        if (tx.state !== state || typeof tx.verifier !== "string" || typeof tx.nonce !== "string") {
+          res.status(400).send("OIDC state mismatch");
+          return;
+        }
+
+        const discovery = await this.getOidcDiscovery(this.config.oidc);
+        const redirectUri = `${this.config.appOrigin}/auth/callback`;
+
+        const tokenBody = new URLSearchParams({
+          grant_type: "authorization_code",
+          code,
+          redirect_uri: redirectUri,
+          client_id: this.config.oidc.clientId,
+          client_secret: this.config.oidc.clientSecret,
+          code_verifier: tx.verifier
+        });
+
+        const tokenRes = await fetch(discovery.token_endpoint, {
+          method: "POST",
+          headers: {
+            "content-type": "application/x-www-form-urlencoded",
+            accept: "application/json"
+          },
+          body: tokenBody.toString()
+        });
+
+        if (!tokenRes.ok) {
+          const text = await tokenRes.text();
+          throw new Error(`Token exchange failed (${tokenRes.status}): ${text.slice(0, 200)}`);
+        }
+
+        const tokens = (await tokenRes.json()) as {
+          id_token?: string;
+          access_token?: string;
+        };
+
+        if (!tokens.id_token) {
+          throw new Error("Token response missing id_token");
+        }
+
+        const jwks = this.getJwks(discovery.jwks_uri);
+        const { payload: idClaims } = await jwtVerify(tokens.id_token, jwks, {
+          issuer: discovery.issuer,
+          audience: this.config.oidc.clientId
+        });
+
+        if (idClaims.nonce && idClaims.nonce !== tx.nonce) {
+          throw new Error("OIDC nonce mismatch");
+        }
+
+        let profile: Record<string, unknown> = { ...idClaims };
+        if (tokens.access_token && discovery.userinfo_endpoint && (!profile.preferred_username || !profile.name)) {
+          try {
+            const uiRes = await fetch(discovery.userinfo_endpoint, {
+              headers: {
+                authorization: `Bearer ${tokens.access_token}`,
+                accept: "application/json"
+              }
+            });
+            if (uiRes.ok) {
+              const uiJson = (await uiRes.json()) as Record<string, unknown>;
+              profile = { ...profile, ...uiJson };
+            }
+          } catch {
+            // fallback to id_token claims
+          }
+        }
+
+        const sub = typeof profile.sub === "string" && profile.sub ? profile.sub : "";
+        if (!sub) {
+          throw new Error("OIDC claims missing sub");
+        }
+        const username =
+          (typeof profile.preferred_username === "string" && profile.preferred_username) ||
+          (typeof profile.email === "string" && profile.email.split("@")[0]) ||
+          sub;
+        const name = (typeof profile.name === "string" && profile.name) || username;
+        const email = typeof profile.email === "string" ? profile.email : undefined;
+
+        const user: AuthUser = {
+          id: sub,
+          username,
+          name,
+          email,
+          authMode: "oidc"
+        };
+
+        const sessionToken = await this.signSession(user);
+        this.setSessionCookie(res, sessionToken);
+        res.redirect("/");
+      } catch (err) {
+        console.error("[auth] OIDC callback error:", err);
+        res.status(401).send("OIDC authentication failed. Please try logging in again.");
+      }
+    });
+
+    router.post("/dev-login", async (req, res) => {
+      if (!this.config.allowDevAuth) {
+        res.status(403).json({ error: "Local dev login is disabled" });
+        return;
+      }
+      const rawUsername = typeof req.body?.username === "string" ? req.body.username.trim() : this.config.defaultDevUser;
+      const username = rawUsername.toLowerCase().replace(/[^a-z0-9._-]/g, "").slice(0, 32);
+      if (!username || username.length < 2) {
+        res.status(400).json({ error: "Username must be at least 2 alphanumeric characters" });
+        return;
+      }
+      const displayName = typeof req.body?.name === "string" && req.body.name.trim() ? req.body.name.trim().slice(0, 64) : username;
+      const user: AuthUser = {
+        id: `dev:${username}`,
+        username,
+        name: displayName,
+        email: `${username}@local.dev`,
+        authMode: "dev"
+      };
+      const sessionToken = await this.signSession(user);
+      this.setSessionCookie(res, sessionToken);
+      res.json({ user });
+    });
+
+    router.post("/logout", async (_req, res) => {
+      this.clearSessionCookie(res);
+      let logoutUrl: string | null = null;
+      if (this.config.oidc) {
+        try {
+          const discovery = await this.getOidcDiscovery(this.config.oidc);
+          if (discovery.end_session_endpoint) {
+            const u = new URL(discovery.end_session_endpoint);
+            u.searchParams.set("post_logout_redirect_uri", `${this.config.appOrigin}/`);
+            logoutUrl = u.toString();
+          }
+        } catch {
+          // ignore
+        }
+      }
+      res.json({ ok: true, logoutUrl });
+    });
+
+    return router;
+  }
+}

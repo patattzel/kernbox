@@ -1,0 +1,33 @@
+{
+  "id": "org.kernbox.cloudronapp",
+  "title": "Kernbox",
+  "author": "Kernbox Contributors",
+  "tagline": "Multi-user personal Linux playgrounds powered by unkernel",
+  "description": "file://DESCRIPTION.md",
+  "version": "0.1.0",
+  "healthCheckPath": "/health",
+  "httpPort": 3000,
+  "manifestVersion": 2,
+  "memoryLimit": 1073741824,
+  "minBoxVersion": "8.3.0",
+  "icon": "logo.png",
+  "addons": {
+    "localstorage": {},
+    "oidc": {
+      "loginRedirectUri": "/auth/callback",
+      "logoutRedirectUri": "/"
+    }
+  },
+  "tags": [
+    "linux",
+    "terminal",
+    "sandbox",
+    "playground",
+    "developer",
+    "wasm"
+  ],
+  "website": "https://github.com/kernbox/kernbox",
+  "documentationUrl": "https://github.com/kernbox/kernbox#readme",
+  "contactEmail": "maintainers@kernbox.org",
+  "postInstallMessage": "file://POSTINSTALL.md"
+}
