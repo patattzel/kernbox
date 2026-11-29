@@ -1094,9 +1094,13 @@ function renderModal(): void {
       const file = fileInput.files?.[0];
       if (!file) return;
       submitBtn.disabled = true;
-      submitBtn.textContent = "Importing...";
+      submitBtn.textContent = "Uploading 0%...";
       try {
-        const { instance } = await api.importInstance(file, nameInput.value);
+        const { instance } = await api.importInstance(file, nameInput.value, (sent, total) => {
+          const pct = total > 0 ? Math.min(100, Math.round((sent / total) * 100)) : 100;
+          submitBtn.textContent =
+            pct >= 100 ? "Extracting archive..." : `Uploading ${pct}% (${formatBytes(sent)} / ${formatBytes(total)})...`;
+        });
         state.modal = null;
         renderModal();
         state.selectedId = instance.id;

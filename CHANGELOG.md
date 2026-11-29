@@ -2,6 +2,12 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.9.1] - 2026-11-29
+
+### Fixed
+- **HTTP 413 on Archive Import (Cloudflare / Proxy Body Limits)**: Added chunked archive uploads (`POST /api/instances/import/init` → 4 MiB `PUT .../chunk` → `POST .../complete`) with live percentage progress in the Import modal so large `.kernbox.tar.gz` archives sail past Cloudflare's 100 MB per-request limit and reverse-proxy body limits.
+- **Safari Viewport Console Warning**: Removed the unsupported `interactive-widget=resizes-content` directive from `<meta name="viewport">` (keyboard sizing is already handled across iOS & Android via `window.visualViewport`). Bumped Service Worker cache to `kernbox-shell-v11`.
+
 ## [0.9.0] - 2026-11-29
 
 ### Improved

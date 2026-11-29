@@ -796,7 +796,7 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
     const rawTar = zlib.gunzipSync(archiveBuf);
     assert.equal(rawTar.includes(Buffer.from("super-private-token-xyz")), false, "Secrets must never appear in exported archive");
 
-    // Import into Bob's account with custom name
+    // Import into Bob's account with custom name (single-shot)
     const impRes = await bob.fetch("/api/instances/import?name=bob-restored", {
       method: "POST",
       headers: { "content-type": "application/gzip" },
@@ -811,6 +811,33 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
     assert.equal(impData.instance.distro, "alpine");
     assert.equal(impData.instance.keepAlive, true);
     assert.equal(impData.instance.startupCommand, "echo exported-startup-ok");
+
+    // Also test chunked import (init -> 2 chunks -> complete, bypassing proxy/Cloudflare 413 limits)
+    const initChunked = await bob.json<{ uploadId: string; chunkSize: number }>("/api/instances/import/init", {
+      method: "POST",
+      body: JSON.stringify({ totalSize: archiveBuf.byteLength, name: "bob-chunked" })
+    });
+    assert.equal(initChunked.status, 201);
+    const mid = Math.floor(archiveBuf.byteLength / 2);
+    const c1 = await bob.fetch(`/api/instances/import/${initChunked.data.uploadId}/chunk?offset=0`, {
+      method: "PUT",
+      headers: { "content-type": "application/octet-stream" },
+      body: archiveBuf.subarray(0, mid)
+    });
+    assert.equal(c1.status, 200);
+    const c2 = await bob.fetch(`/api/instances/import/${initChunked.data.uploadId}/chunk?offset=${mid}`, {
+      method: "PUT",
+      headers: { "content-type": "application/octet-stream" },
+      body: archiveBuf.subarray(mid)
+    });
+    assert.equal(c2.status, 200);
+    const doneChunked = await bob.json<{ instance: { id: string; name: string } }>(
+      `/api/instances/import/${initChunked.data.uploadId}/complete`,
+      { method: "POST", body: JSON.stringify({}) }
+    );
+    assert.equal(doneChunked.status, 201);
+    assert.equal(doneChunked.data.instance.name, "bob-chunked");
+    assert.equal((await bob.json(`/api/instances/${doneChunked.data.instance.id}`, { method: "DELETE" })).status, 200);
 
     // Corrupt non-gzip upload must return 400 cleanly
     const badImp = await bob.fetch("/api/instances/import", {

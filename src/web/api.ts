@@ -211,25 +211,53 @@ export const api = {
       body: JSON.stringify({ keepWork })
     }),
   exportInstanceUrl: (id: string) => `/api/instances/${encodeURIComponent(id)}/export`,
-  importInstance: async (file: File, customName?: string): Promise<{ instance: InstanceView }> => {
-    const qs = customName?.trim() ? `?name=${encodeURIComponent(customName.trim())}` : "";
-    const res = await fetch(`/api/instances/import${qs}`, {
+  importInstance: async (
+    file: File,
+    customName?: string,
+    onProgress?: (sentBytes: number, totalBytes: number) => void
+  ): Promise<{ instance: InstanceView }> => {
+    const cleanName = customName?.trim() || undefined;
+    const { uploadId, chunkSize } = await requestJson<{ uploadId: string; chunkSize: number }>("/api/instances/import/init", {
       method: "POST",
-      credentials: "same-origin",
-      headers: { "content-type": "application/gzip" },
-      body: file
+      body: JSON.stringify({ totalSize: file.size, name: cleanName })
     });
-    const text = await res.text();
-    let data: unknown = {};
+    const step = Math.max(256 * 1024, chunkSize || 4 * 1024 * 1024);
     try {
-      data = text ? JSON.parse(text) : {};
-    } catch {
-      data = { error: text };
+      let offset = 0;
+      while (offset < file.size) {
+        const end = Math.min(file.size, offset + step);
+        const slice = file.slice(offset, end);
+        const res = await fetch(`/api/instances/import/${encodeURIComponent(uploadId)}/chunk?offset=${offset}`, {
+          method: "PUT",
+          credentials: "same-origin",
+          headers: { "content-type": "application/octet-stream" },
+          body: slice
+        });
+        if (!res.ok) {
+          const text = await res.text().catch(() => "");
+          let msg = `Chunk upload failed (${res.status})`;
+          try {
+            const parsed = JSON.parse(text) as { error?: string };
+            if (parsed.error) msg = parsed.error;
+          } catch {
+            // ignore non-json proxy error
+          }
+          throw new Error(msg);
+        }
+        offset = end;
+        onProgress?.(offset, file.size);
+      }
+      return await requestJson<{ instance: InstanceView }>(`/api/instances/import/${encodeURIComponent(uploadId)}/complete`, {
+        method: "POST",
+        body: JSON.stringify({ name: cleanName })
+      });
+    } catch (err) {
+      void fetch(`/api/instances/import/${encodeURIComponent(uploadId)}`, {
+        method: "DELETE",
+        credentials: "same-origin"
+      }).catch(() => {});
+      throw err;
     }
-    if (!res.ok) {
-      throw new Error((data as { error?: string })?.error || `Import failed (${res.status})`);
-    }
-    return data as { instance: InstanceView };
   },
   listShares: (id: string) =>
     requestJson<{ shares: PublicShare[] }>(`/api/instances/${encodeURIComponent(id)}/shares`),

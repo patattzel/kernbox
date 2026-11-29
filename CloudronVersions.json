@@ -631,6 +631,56 @@
       "creationDate": "Sun, 29 Nov 2026 21:00:00 GMT",
       "ts": "Sun, 29 Nov 2026 21:00:00 GMT",
       "publishState": "published"
+    },
+    "0.9.1": {
+      "manifest": {
+        "id": "org.kernbox.cloudronapp",
+        "title": "Kernbox",
+        "author": "Kernbox Contributors",
+        "tagline": "Multi-user personal Linux playgrounds powered by unkernel",
+        "description": "**Kernbox** gives every Cloudron user their own personal Linux playgrounds — booting real Alpine Linux, Debian 13, or BusyBox environments in under a second inside an isolated WebAssembly Linux 7.x kernel powered by [unkernel](https://github.com/pithings/unkernel).\n\n### Highlights\n\n- **Cloudron SSO & Multi-User Isolation**: Every Cloudron user signs in via OpenID Connect (OIDC) and manages their own private instances.\n- **REST API, `/exec`, OpenAPI 3.1 & Built-in MCP Server (`/mcp`)**: Create scoped Personal Access Tokens (`kbx_...`) to run isolated commands via `POST /api/instances/:id/exec` or connect AI agents (Antigravity, Claude, Cursor, n8n) directly to your self-hosted Linux sandboxes over MCP.\n- **Instance Export & Import (`.kernbox.tar.gz`)**: Export any Linux playground (OS overlay + `/work` + settings, excluding secrets) as a compact sparse archive and import it via Cloudflare-safe chunked uploads with live progress.\n- **Public Preview Share Links (`/share/<token>/`)**: Publish any guest loopback HTTP port with an unguessable public URL, optional expiry, instant revoke, and strict `CSP: sandbox` isolation.\n- **Per-Instance Always-On, Auto-Boot & Startup Commands**: Mark individual playgrounds as **Keep running** (immune to idle auto-stop), **Auto-start on app restart**, and configure an optional **Startup Command** (e.g. `sh /work/boot.sh` or a Gitea `:host` Actions runner) running inside a dedicated `⚡ Startup` terminal tab.\n- **Mobile-First PWA (Termius-Style UX)**: Installable Progressive Web App for iOS & Android with a sticky extra-keys bar, slide-over instance drawer, bottom-sheet menus, and `visualViewport` keyboard sizing.\n- **Encrypted Secret Vault (AES-256-GCM)**: Store global and per-instance API keys/tokens encrypted per user with a write-only UI and `.env` import, injected RAM-only as `$ENV_VAR` and `/run/kernbox/secrets/<NAME>`.",
+        "version": "0.9.1",
+        "healthCheckPath": "/health",
+        "httpPort": 3000,
+        "manifestVersion": 2,
+        "memoryLimit": 2147483648,
+        "minBoxVersion": "10.0.0",
+        "addons": {
+          "localstorage": {},
+          "oidc": {
+            "loginRedirectUri": "/auth/callback",
+            "logoutRedirectUri": "/"
+          }
+        },
+        "tags": [
+          "linux",
+          "terminal",
+          "sandbox",
+          "playground",
+          "developer",
+          "wasm",
+          "pwa",
+          "mcp"
+        ],
+        "website": "https://github.com/patattzel/kernbox",
+        "documentationUrl": "https://github.com/patattzel/kernbox#readme",
+        "packageUrl": "https://github.com/patattzel/kernbox",
+        "packagerName": "patattzel",
+        "packagerUrl": "https://github.com/patattzel",
+        "contactEmail": "patattzel@users.noreply.github.com",
+        "iconUrl": "https://raw.githubusercontent.com/patattzel/kernbox/main/logo.png",
+        "mediaLinks": [
+          "https://raw.githubusercontent.com/patattzel/kernbox/main/docs/screenshot.png",
+          "https://raw.githubusercontent.com/patattzel/kernbox/main/docs/screenshot-mobile.png",
+          "https://raw.githubusercontent.com/patattzel/kernbox/main/docs/screenshot-secrets.png"
+        ],
+        "changelog": "Fixed HTTP 413 errors when importing archives behind Cloudflare or reverse proxies by switching imports to 4 MiB chunked uploads with live progress, and removed the Safari viewport console warning.",
+        "postInstallMessage": "### Welcome to Kernbox\n\n1. Open the app URL and sign in with your **Cloudron account** (OpenID Connect is pre-configured automatically).\n2. On mobile (iOS Safari / Android Chrome), use **Add to Home Screen** / **Install App** for the full-screen Termius-style PWA experience.\n3. Open **API / MCP** in the sidebar footer to create scoped Personal Access Tokens (`kbx_...`) for `POST /api/instances/:id/exec`, n8n, iOS Shortcuts, or connecting AI agents via `/mcp`.\n4. Use **Preview** to publicly share guest HTTP ports via `/share/<token>/`, and **⋯ → Export Archive** / **⬆ Import** to back up playgrounds as `.kernbox.tar.gz`.\n\n### Tuning Quotas & Limits\n\nYou can customize per-user quotas, guest RAM/CPU limits, idle auto-stop timeouts, and private network rules by editing `/app/data/env.sh` via the Cloudron File Manager and restarting the app.",
+        "dockerImage": "ghcr.io/patattzel/kernbox:0.9.1"
+      },
+      "creationDate": "Sun, 29 Nov 2026 21:26:00 GMT",
+      "ts": "Sun, 29 Nov 2026 21:26:00 GMT",
+      "publishState": "published"
     }
   }
 }

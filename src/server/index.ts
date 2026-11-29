@@ -300,6 +300,128 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
   });
 
+  // Chunked import sessions (4 MiB chunks bypass Cloudflare's 100 MB & proxy body limits)
+  const IMPORT_CHUNK_SIZE = 4 * 1024 * 1024;
+  const IMPORT_MAX_CHUNK = 8 * 1024 * 1024;
+  const chunkedImports = new Map<
+    string,
+    { userId: string; tmpPath: string; totalSize: number; received: number; customName?: string; updatedAt: number }
+  >();
+  const pruneChunkedImports = () => {
+    const cutoff = Date.now() - 30 * 60_000;
+    for (const [uid, sess] of chunkedImports) {
+      if (sess.updatedAt < cutoff) {
+        chunkedImports.delete(uid);
+        void fsp.rm(sess.tmpPath, { force: true }).catch(() => {});
+      }
+    }
+  };
+
+  api.post("/instances/import/init", auth.requireScope("full"), async (req: AuthenticatedRequest, res) => {
+    pruneChunkedImports();
+    const totalSize = Number(req.body?.totalSize);
+    if (!Number.isFinite(totalSize) || totalSize <= 0) {
+      res.status(400).json({ error: "Valid totalSize is required" });
+      return;
+    }
+    if (totalSize > config.maxImportBytes) {
+      res.status(413).json({
+        error: `Archive exceeds limit of ${Math.round(config.maxImportBytes / (1024 * 1024))} MiB`
+      });
+      return;
+    }
+    const existing = await storage.listInstances(req.user!.id);
+    if (existing.length >= config.maxInstancesPerUser) {
+      res.status(429).json({ error: `Instance limit reached (max ${config.maxInstancesPerUser} per user)` });
+      return;
+    }
+    const uploadId = `imp_${crypto.randomBytes(10).toString("hex")}`;
+    const tmpPath = path.join(os.tmpdir(), `kernbox-chunked-${uploadId}.tar.gz`);
+    await fsp.writeFile(tmpPath, Buffer.alloc(0), { mode: 0o600 });
+    const customName = typeof req.body?.name === "string" && req.body.name.trim() ? req.body.name.trim() : undefined;
+    chunkedImports.set(uploadId, {
+      userId: req.user!.id,
+      tmpPath,
+      totalSize,
+      received: 0,
+      customName,
+      updatedAt: Date.now()
+    });
+    res.status(201).json({ uploadId, chunkSize: IMPORT_CHUNK_SIZE });
+  });
+
+  api.put("/instances/import/:uploadId/chunk", auth.requireScope("full"), async (req: AuthenticatedRequest, res) => {
+    const uploadId = paramStr(req.params.uploadId);
+    const sess = chunkedImports.get(uploadId);
+    if (!sess || sess.userId !== req.user!.id) {
+      res.status(404).json({ error: "Import session not found or expired" });
+      return;
+    }
+    const offset = Number(req.query.offset);
+    if (!Number.isFinite(offset) || offset !== sess.received) {
+      res.status(400).json({ error: `Unexpected chunk offset (expected ${sess.received})` });
+      return;
+    }
+    try {
+      const fh = await fsp.open(sess.tmpPath, "r+");
+      let chunkBytes = 0;
+      try {
+        for await (const chunk of req) {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          chunkBytes += buf.byteLength;
+          if (chunkBytes > IMPORT_MAX_CHUNK) {
+            throw new Error("Chunk too large");
+          }
+          if (sess.received + buf.byteLength > config.maxImportBytes) {
+            throw new Error(`Archive exceeds limit of ${Math.round(config.maxImportBytes / (1024 * 1024))} MiB`);
+          }
+          await fh.write(buf, 0, buf.byteLength, sess.received);
+          sess.received += buf.byteLength;
+        }
+      } finally {
+        await fh.close();
+      }
+      sess.updatedAt = Date.now();
+      res.json({ received: sess.received });
+    } catch (err) {
+      const msg = errorMessage(err);
+      res.status(msg.includes("exceeds limit") || msg.includes("too large") ? 413 : 400).json({ error: msg });
+    }
+  });
+
+  api.post("/instances/import/:uploadId/complete", auth.requireScope("full"), async (req: AuthenticatedRequest, res) => {
+    const uploadId = paramStr(req.params.uploadId);
+    const sess = chunkedImports.get(uploadId);
+    if (!sess || sess.userId !== req.user!.id) {
+      res.status(404).json({ error: "Import session not found or expired" });
+      return;
+    }
+    chunkedImports.delete(uploadId);
+    try {
+      if (sess.received === 0) {
+        res.status(400).json({ error: "Empty archive upload" });
+        return;
+      }
+      const overrideName = typeof req.body?.name === "string" && req.body.name.trim() ? req.body.name.trim() : sess.customName;
+      const instance = await vmManager.importInstance(req.user!.id, sess.tmpPath, { name: overrideName });
+      res.status(201).json({ instance });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    } finally {
+      await fsp.rm(sess.tmpPath, { force: true }).catch(() => {});
+    }
+  });
+
+  api.delete("/instances/import/:uploadId", auth.requireScope("full"), async (req: AuthenticatedRequest, res) => {
+    const uploadId = paramStr(req.params.uploadId);
+    const sess = chunkedImports.get(uploadId);
+    if (sess && sess.userId === req.user!.id) {
+      chunkedImports.delete(uploadId);
+      await fsp.rm(sess.tmpPath, { force: true }).catch(() => {});
+    }
+    res.json({ ok: true });
+  });
+
   api.post("/instances/import", auth.requireScope("full"), async (req: AuthenticatedRequest, res) => {
     const tmpArchive = path.join(os.tmpdir(), `kernbox-upload-${crypto.randomBytes(6).toString("hex")}.tar.gz`);
     try {
@@ -1085,6 +1207,10 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
   const close = async (): Promise<void> => {
     if (closing) return;
     closing = true;
+    for (const sess of chunkedImports.values()) {
+      await fsp.rm(sess.tmpPath, { force: true }).catch(() => {});
+    }
+    chunkedImports.clear();
     for (const client of wss.clients) {
       client.close(1001, "Server shutting down");
     }
