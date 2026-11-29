@@ -3,11 +3,11 @@
 ### Highlights
 
 - **Cloudron SSO & Multi-User Isolation**: Every Cloudron user signs in via OpenID Connect (OIDC) and manages their own private instances.
+- **REST API, `/exec`, OpenAPI 3.1 & Built-in MCP Server (`/mcp`)**: Create scoped Personal Access Tokens (`kbx_...`) to execute commands via `POST /api/instances/:id/exec` or connect AI agents (Antigravity, Claude, Cursor, n8n) directly to your self-hosted Linux sandboxes over MCP.
+- **Instance Export & Import (`.kernbox.tar.gz`)**: Export any Linux playground (sparse OS overlay + `/work` + settings, secrets excluded) as a compact archive and import it on any account or Cloudron server.
+- **Public Preview Share Links (`/share/<token>/`)**: Preview guest loopback HTTP ports privately or publish revocable, time-limited public links isolated in a strict `CSP: sandbox`.
+- **Always-On, Auto-Boot & Startup Commands**: Toggle per-instance **Keep running**, **Auto-start after Cloudron restart**, and an optional **Startup Command** (e.g. `sh /work/boot.sh` or an isolated Gitea `:host` Actions runner) running in a dedicated `⚡ Startup` terminal tab.
+- **Mobile-First PWA (Termius-Style UX)**: Installable Progressive Web App for iOS & Android with a sticky extra-keys bar (`⚡` Snippets, `Paste`, `Copy`, `ESC`, `TAB`, sticky `CTRL`/`ALT`, `^C`, arrow keys, symbols), slide-over instance drawer, bottom-sheet menus, and `visualViewport` virtual-keyboard sizing.
 - **Encrypted Secret Vault (AES-256-GCM)**: Store global and per-instance API keys/tokens encrypted per user with a write-only UI and `.env` import, injected RAM-only as `$ENV_VAR` and live read-only files at `/run/kernbox/secrets/<NAME>`.
-- **Multi-Core SMP & Wasm JIT**: Boot 1–4 vCPU Alpine, Debian, or BusyBox sandboxes in milliseconds over SharedArrayBuffer workers, plus built-in `kernbox-compat` for ARMv8.3 (`LDAPR`) binary compatibility.
-- **Persistent Server-Side Storage & Backups**: Each instance stores its OS overlay (`kwdata.img`) and live-mounted `/work` workspace directly inside Cloudron's `/app/data`, automatically included in Cloudron backups and accessible across devices.
-- **Instant Instance Switching**: Create, start, stop, restart, clone, or reset OS overlays (while optionally keeping `/work`) in one click.
-- **Mobile-First PWA (Termius-Style UX)**: Installable Progressive Web App for iOS & Android with a sticky extra-keys bar (`ESC`, `TAB`, sticky `CTRL`/`ALT`, `^C`, arrow keys, symbols, Paste), 1-tap Quick Snippets, slide-over instance drawer, bottom-sheet menus, and `visualViewport` virtual-keyboard sizing.
-- **Multi-Tab Persistent Terminal**: Powered by `xterm.js` with server-side scrollback replay — close your browser tab or switch devices and resume right where you left off.
-- **Built-in `/work` File Browser & Port Preview**: Upload/download files directly into `/work` and preview HTTP servers running on guest loopback ports over vsock.
-- **No Privileged Container Required**: Runs completely inside Cloudron's standard unprivileged, read-only container with an SSRF-safe outbound network proxy.
+- **Multi-Core SMP & Wasm JIT**: Boot 1–4 vCPU sandboxes in milliseconds over SharedArrayBuffer workers, plus built-in `kernbox-compat` for ARMv8.3 (`LDAPR`) binary compatibility.
+- **No Privileged Container Required**: Runs completely inside Cloudron's standard unprivileged, read-only container with an SSRF-safe outbound network proxy and automatic Cloudron backups of `/app/data`.

@@ -43,25 +43,30 @@
 ## Use Cases
 
 - **Personal Dev & Ops Sandbox on Cloudron:** Standard Cloudron containers run unprivileged with a read-only root filesystem. Kernbox gives you full `root` / `sudo`, `apk add` / `apt-get install`, and real Linux 7.x kernel semantics inside a safe, unprivileged Cloudron app.
-- **Multi-Distro Experimentation & Instant Reset:** Keep separate persistent instances side-by-side (`alpine-lab`, `debian-tools`, `scratch-box`), clone an environment before trying risky upgrades, or wipe the OS overlay (`kwdata.img`) back to a clean distro while preserving all files in `/work`.
-- **Isolated AI Coding Agent & CLI Playgrounds:** Run coding agents, MCP servers, or third-party CLIs safely inside a sandboxed Linux kernel with SSRF-protected internet access and RAM-only API keys (`OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GITHUB_TOKEN`) that are never written to disk images.
-- **Persistent Cloud Shell Across Devices:** Start a long-running task or editor session on your desktop, close the browser tab, and reconnect from your laptop or tablet with 128 KiB server-side scrollback replay.
-- **Web App & API Prototyping with Live Preview:** Spin up a quick Python, Node.js, or Go dev server on `127.0.0.1:<port>` inside your VM and preview it directly in your browser over vsock via **Preview Port** (`/preview/<id>/<port>/`), isolated in a sandboxed CSP origin.
-- **Team Workshops, Onboarding & Labs:** Every Cloudron user gets their own isolated private instances and encrypted secret vault out of the box via Cloudron OIDC SSO — zero shared state between users.
+- **Self-Hosted Code Sandbox for AI Agents & Automations (REST API + MCP):** Mint scoped Personal Access Tokens (`kbx_...`) and connect Claude, Antigravity, Cursor, n8n, or iOS Shortcuts via the built-in Streamable HTTP MCP server (`/mcp`) or `POST /api/instances/:id/exec` to spin up isolated Linux sandboxes on demand.
+- **Always-On Background Services & Isolated CI Runners:** Enable **Keep running** (`∞`), **Auto-start after restart** (`↻`), and a **Startup Command** (e.g. `sh /work/boot.sh` or a Gitea `:host` Actions runner) running inside a dedicated `⚡ Startup` tab with live 128 KiB scrollback.
+- **Multi-Distro Experimentation & Portable Snapshots:** Keep separate persistent instances side-by-side (`alpine-lab`, `debian-tools`, `scratch-box`), clone or reset OS overlays while preserving `/work`, or export/import entire environments as compact sparse `.kernbox.tar.gz` archives (excluding secrets).
+- **Web App Prototyping with Private Preview & Public Share Links:** Spin up a Python, Node.js, or Go dev server on `127.0.0.1:<port>` inside your VM, preview it privately over vsock (`/preview/<id>/<port>/`), or publish a revocable, time-limited public URL (`/share/<token>/`) isolated in a strict `CSP: sandbox`.
+- **Persistent Cloud Shell & Mobile PWA:** Install Kernbox as a Termius-style PWA on iOS & Android or reconnect from desktop with 128 KiB server-side scrollback replay and zero shared state between Cloudron users.
 
 ---
 
 ## Key Features
 
 - **Cloudron SSO & Strict Multi-User Isolation**: Uses Cloudron's native `oidc` addon (OpenID Connect with PKCE + RS256 JWKS verification). Every user has their own isolated directory under `/app/data/users/<user>/instances/`.
+- **REST API, `/exec`, OpenAPI 3.1 & Built-in MCP Server (`/mcp`)**:
+  - Scoped Personal Access Tokens (`kbx_...` with `read`, `exec`, or `full` scopes, stored SHA-256 hashed in `/app/data/tokens.json`, unable to read/modify secrets or mint new tokens).
+  - Synchronous `POST /api/instances/:id/exec` with `shell`, `cwd`, `autoStart`, configurable `timeoutMs`, and output truncation caps.
+  - Built-in JSON-RPC 2.0 Streamable HTTP MCP server at `POST /mcp` exposing 10 scope-filtered sandbox tools, plus OpenAPI 3.1 spec at `GET /api/openapi.json`.
+- **Always-On, Auto-Boot & Startup Commands**: Per-instance **Keep running** (exempt from idle auto-stop), **Auto-start after Cloudron/app restart**, and an optional **Startup Command** (with 1-click `/work/boot.sh` and **Gitea Runner** presets) executed in `/work` inside a dedicated `⚡ Startup` tab.
+- **Sparse Instance Export & Import (`.kernbox.tar.gz`)**: Stream any instance (`manifest.json`, sparse-encoded `kwdata.img` OS overlay, and `/work`, intentionally excluding secrets) as a compact `.kernbox.tar.gz` archive and re-import it on any account or Cloudron server with Zip-Slip and symlink escape protection.
+- **Private Port Preview & Public Share Links (`/share/<token>/`)**: Preview guest loopback HTTP ports privately over vsock or publish revocable, optionally expiring public links with strict `CSP: sandbox` (no `allow-same-origin`), `X-Robots-Tag: noindex`, cookie stripping, and Cloudflare-friendly offline pages.
 - **Multi-Core SMP & Wasm JIT Performance**: Runs each VM in its own `SharedArrayBuffer`-backed worker thread with 1–4 SMP vCPUs, runtime aarch64-to-Wasm JIT compilation, `TCP_NODELAY` zero-latency WebSockets, and Node.js V8 compile cache.
-- **AES-256-GCM Encrypted Secret Vault**: Per-user encrypted secrets (HKDF-SHA256 derived keys + authenticated GCM with user/scope/name AAD). Write-only UI with global secrets, per-instance overrides, and bulk `.env` paste import. Injected RAM-only as `$ENV_VAR` in shells and live read-only files at `/run/kernbox/secrets/<NAME>` — never stored in `kwdata.img` or copied on clone.
+- **AES-256-GCM Encrypted Secret Vault**: Per-user encrypted secrets (HKDF-SHA256 derived keys + authenticated GCM with user/scope/name AAD). Write-only UI with global secrets, per-instance overrides, and bulk `.env` paste import. Injected RAM-only as `$ENV_VAR` in shells and live read-only files at `/run/kernbox/secrets/<NAME>` — never stored in `kwdata.img`, cloned, or exported.
 - **Server-Side Persistent Storage & Backups**:
   - **OS Overlay (`kwdata.img`)**: Sparse 4 GiB `ext4` disk per instance — installed packages and dotfiles survive restarts and are included in Cloudron backups.
   - **Live `/work` Workspace**: Mounted at `/work` over 9p directly onto `/app/data/.../work`, backed up as ordinary files by Cloudron.
-- **Instant Instance Switcher**: Create, start, cleanly power off, restart, clone (sparse-preserving), rename/tune RAM & vCPUs, reset OS (optionally keeping `/work`), and delete instances in one click.
-- **Termius-Style Mobile PWA**: Installable Progressive Web App (`manifest.webmanifest` + Service Worker + iOS/Android icons) with a sticky extra-keys bar (`⚡` Snippets, `ESC`, `TAB`, sticky `CTRL`/`ALT`, `^C`, arrow keys, shell symbols, `Paste`), `visualViewport` virtual-keyboard sizing, swipeable slide-over instance drawer, and native bottom-sheet menus.
-- **Built-in `/work` File Browser & Guest Port Preview**: Drag-and-drop upload/download straight into `/work`, and preview guest loopback HTTP ports over vsock.
+- **Termius-Style Mobile PWA**: Installable Progressive Web App (`manifest.webmanifest` + Service Worker + iOS/Android icons) with a sticky extra-keys bar (`⚡` Snippets, `Paste`, `Copy`, `ESC`, `TAB`, sticky `CTRL`/`ALT`, `^C`, arrow keys, shell symbols), iOS keyboard-aware `visualViewport` sizing, swipeable slide-over instance drawer, and native bottom-sheet menus.
 - **ARMv8.3 Binary Compatibility Helper (`kernbox-compat`)**: Built-in guest command that patches ARMv8.3-A `FEAT_LRCPC` (`ldapr`/`ldaprb`/`ldaprh`) instructions in third-party aarch64 ELF binaries to semantically equivalent ARMv8.0-A (`ldar`/`ldarb`/`ldarh`) instructions in-place with constant ~2 MiB streaming memory.
 - **SSRF-Safe Outbound Networking**: In-process authenticated Wisp v1 relay blocking loopback, RFC1918, link-local/metadata, NAT64, IPv6 ULA, and Cloudron-internal IP ranges by default.
 
@@ -70,19 +75,23 @@
 ## Architecture
 
 ```
-Browser (xterm.js + Instance Switcher + /work Files + Secret Vault)
-        │  HTTPS + WebSocket (Cloudron OIDC Session Cookie, Origin-checked)
+Browser / Mobile PWA (xterm.js + /work Files + Secret Vault + API/MCP UI)
+   OR AI Agents / n8n / curl (Authorization: Bearer kbx_... -> REST API & /mcp)
+        │  HTTPS + WebSocket (Cloudron OIDC Cookie or Scoped Bearer Token)
         ▼
 Kernbox Node.js >= 24 Server (unprivileged cloudron:cloudron)
-  ├── AuthService         → Cloudron OIDC (PKCE + RS256 JWKS) / Local Dev Mode
+  ├── AuthService         → Cloudron OIDC (PKCE + RS256 JWKS) + Scoped API Tokens
   ├── SecretVault         → AES-256-GCM + HKDF-SHA256 per-user vault
-  ├── VmManager           → 1 SMP WorkerKernel thread per running VM
+  ├── PublicShareStore    → Revocable /share/<token>/ vsock HTTP proxies (CSP sandbox)
+  ├── Archive Engine      → Pure-Node streaming sparse .kernbox.tar.gz export/import
+  ├── MCP & OpenAPI       → Streamable HTTP JSON-RPC 2.0 (/mcp) + /api/openapi.json
+  ├── VmManager           → 1 SMP WorkerKernel thread per running VM + auto-boot
   │     ├── Base distro   → Read-only /app/code/distros/alpine.erofs (shared)
   │     ├── OS overlay    → /app/data/users/<uid>/instances/<id>/kwdata.img
   │     ├── 9p /work      → /app/data/users/<uid>/instances/<id>/work/
   │     ├── 9p secrets    → RAM-only read-only MemoryFs at /run/kernbox/secrets
   │     ├── Host commands → kernbox-compat (ARMv8.3 LDAPR -> ARMv8.0 LDAR)
-  │     └── PTY sessions  → vm.spawn({ env }) + 128 KiB scrollback ring buffer
+  │     └── PTY & Exec    → Startup tab + shell tabs (128 KiB scrollback) + /exec
   └── SafeWispServer      → 127.0.0.1 ephemeral Wisp proxy blocking private IPs
 ```
 
@@ -131,7 +140,7 @@ cloudron install --location kernbox.yourdomain.com
 > **Optional: Pre-bundle Debian too**
 > By default, the Docker build pre-bundles Alpine (~4 MB) into `/app/code/distros` so Alpine boots instantly offline, while Debian (~57 MB) downloads on first use into `/app/data/cache/distros`. To bake both into the image:
 > ```bash
-> docker build --build-arg PREFETCH_DISTROS="alpine debian" -t ghcr.io/<your-user>/kernbox:0.3.0 .
+> docker build --build-arg PREFETCH_DISTROS="alpine debian" -t ghcr.io/<your-user>/kernbox:0.8.0 .
 > ```
 
 ### Configuration on Cloudron
@@ -147,10 +156,41 @@ On first boot, `start.sh` creates `/app/data/env.sh`. Edit it via the Cloudron F
 | `MAX_MEMORY_MIB` | `2048` | Maximum selectable guest RAM (MiB) |
 | `DEFAULT_CPUS` | `2` | Default SMP vCPU count for new instances |
 | `MAX_CPUS_PER_INSTANCE` | `4` | Maximum selectable SMP vCPUs per instance (up to host CPU count) |
-| `IDLE_TIMEOUT_MINUTES` | `30` | Auto-stop VMs with no active terminal after N minutes (`0` disables) |
+| `IDLE_TIMEOUT_MINUTES` | `30` | Default idle auto-stop timeout in minutes (`0` disables globally; also overrideable per instance via **Keep running**) |
 | `MAX_UPLOAD_MB` | `50` | Maximum `/work` file upload size (MiB) |
+| `MAX_IMPORT_MB` | `500` | Maximum `.kernbox.tar.gz` instance archive import size (MiB) |
 | `ALLOW_PRIVATE_NETWORK` | `false` | Allow guests to connect to RFC1918/loopback IPs (keep `false` on multi-user servers!) |
 | `SECRETS_MASTER_KEY` | *(auto)* | Optional 64-char hex master key for AES-256-GCM Secret Vault (defaults to `/app/data/.secrets-master-key`) |
+
+---
+
+## REST API & MCP Server (AI Agents, n8n, iOS Shortcuts)
+
+1. Open **API** in the sidebar footer (or **`⋯ → API Tokens & MCP`** on mobile) and generate a scoped Personal Access Token (`kbx_...`):
+   - `read` — list/inspect instances, read `/work` files, export `.kernbox.tar.gz` archives
+   - `exec` — start/stop instances, run `POST /api/instances/:id/exec`, upload/delete `/work` files, create/revoke public share links
+   - `full` — full instance lifecycle (create, update, clone, reset, import, delete)
+2. Run commands over HTTP (with optional `autoStart: true`):
+   ```bash
+   curl -s -X POST "https://kernbox.yourdomain.com/api/instances/<ID>/exec" \
+     -H "Authorization: Bearer kbx_YOUR_TOKEN" \
+     -H "Content-Type: application/json" \
+     -d '{"command":"uname -a && nproc","shell":true,"cwd":"/work","autoStart":true}'
+   ```
+3. Connect any **MCP client** (Antigravity, Claude, Cursor, n8n) directly to `https://kernbox.yourdomain.com/mcp`:
+   ```json
+   {
+     "mcpServers": {
+       "kernbox": {
+         "url": "https://kernbox.yourdomain.com/mcp",
+         "headers": {
+           "Authorization": "Bearer kbx_YOUR_TOKEN"
+         }
+       }
+     }
+   }
+   ```
+4. Full machine-readable API spec is served at `GET /api/openapi.json`.
 
 ---
 
@@ -206,8 +246,8 @@ npm test
 
 - **Read-Only Root Filesystem**: All runtime writes go strictly to `DATA_DIR` (`/app/data`) and `/tmp`.
 - **Non-Root Container Process**: `start.sh` drops privileges via `gosu cloudron:cloudron` before launching Node.js.
-- **Per-User Isolation & Encrypted Secrets**: Every API route, file operation, secret vault entry, port preview, and WebSocket upgrade enforces authentication and strict per-user scoping with symlink-aware path traversal checks.
-- **CSWSH, CSRF & Preview Sandbox Protection**: Strict `Origin` validation on mutating HTTP requests and WebSocket upgrades; guest `/preview/:id/:port/*` responses run in a `Content-Security-Policy: sandbox` opaque origin (without `allow-same-origin`).
+- **Per-User Isolation, Scoped Tokens & Encrypted Secrets**: Every API route, file operation, secret vault entry, port preview, MCP call, and WebSocket upgrade enforces authentication and strict per-user scoping with symlink-aware path traversal checks. API tokens are stored SHA-256 hashed and cannot read/modify secrets or mint new tokens.
+- **CSWSH, CSRF & Preview/Share Sandbox Protection**: Strict `Origin` validation on cookie-authenticated mutating HTTP requests and WebSocket upgrades; guest `/preview/:id/:port/*` and public `/share/:token/*` responses run in a `Content-Security-Policy: sandbox` opaque origin (without `allow-same-origin`) with cookies stripped.
 - **SSRF Protection**: Guest networking uses an internal loopback Wisp v1 relay protected by a per-process 256-bit secret token, numerically blocking IPv4 & IPv6 private, loopback, metadata (`169.254.169.254`), NAT64, 6to4, and Cloudron-internal IP ranges before opening sockets.
 - **Clean Shutdowns**: Stopping an instance or receiving `SIGTERM` (e.g. before a Cloudron backup) calls `vm.sync()` followed by guest `poweroff` so `ext4` overlays flush cleanly.
 
