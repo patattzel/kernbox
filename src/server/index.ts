@@ -13,10 +13,13 @@ nodeModule.enableCompileCache?.();
 import { AuthService, type AuthenticatedRequest } from "./auth.js";
 import { loadConfig, type AppConfig } from "./config.js";
 import { DistroManager, isValidDistroId } from "./distro-manager.js";
+import { createMcpHandler } from "./mcp.js";
+import { buildOpenApiSpec } from "./openapi.js";
 import { SafeWispServer } from "./safe-wisp.js";
 import { SecretVault } from "./secrets.js";
 import { PublicShareStore } from "./shares.js";
 import { InstanceStorage, isValidInstanceId } from "./storage.js";
+import { ApiTokenStore, isValidTokenScope } from "./tokens.js";
 import { VmManager } from "./vm-manager.js";
 
 export interface KernboxServerHandle {
@@ -26,6 +29,7 @@ export interface KernboxServerHandle {
   storage: InstanceStorage;
   secrets: SecretVault;
   shares: PublicShareStore;
+  tokens: ApiTokenStore;
   auth: AuthService;
   vmManager: VmManager;
   wisp: SafeWispServer;
@@ -44,7 +48,8 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
   const storage = new InstanceStorage(config.dataDir);
   const secrets = new SecretVault(config.dataDir);
   const shares = new PublicShareStore(config.dataDir);
-  const auth = new AuthService(config);
+  const tokens = new ApiTokenStore(config.dataDir);
+  const auth = new AuthService(config, tokens);
   const distros = new DistroManager(config);
   const wisp = new SafeWispServer({
     allowPrivateNetwork: config.allowPrivateNetwork,
@@ -62,8 +67,11 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("X-Frame-Options", "SAMEORIGIN");
     res.setHeader("Referrer-Policy", "same-origin");
-    // Enforce Origin check on state-changing authenticated requests (exempt unauthenticated /share/ proxies)
+    // Enforce Origin check on cookie-authenticated state-changing requests
+    // (exempt unauthenticated /share/ proxies and explicit Bearer-token requests)
+    const hasBearer = typeof req.headers.authorization === "string" && req.headers.authorization.startsWith("Bearer ");
     if (
+      !hasBearer &&
       !req.path.startsWith("/share/") &&
       req.method !== "GET" &&
       req.method !== "HEAD" &&
@@ -78,7 +86,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     next();
   });
 
-  // Cloudron health check (unauthenticated)
+  // Cloudron health check & OpenAPI spec (unauthenticated)
   app.get("/health", (_req, res) => {
     res.json({
       status: "ok",
@@ -86,6 +94,19 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       ...vmManager.getRunningSummary()
     });
   });
+
+  app.get("/api/openapi.json", (req, res) => {
+    const origin = req.headers.host ? `${req.protocol}://${req.headers.host}` : config.appOrigin;
+    res.json(buildOpenApiSpec(origin));
+  });
+
+  // Streamable HTTP Model Context Protocol (MCP) server for AI agents (Bearer token auth)
+  app.post(
+    "/mcp",
+    auth.requireAuth,
+    express.json({ limit: "2mb" }),
+    createMcpHandler({ vmManager, storage, shares, appOrigin: config.appOrigin })
+  );
 
   // Auth routes
   app.use("/auth", express.json({ limit: "2mb" }), auth.createRouter());
@@ -115,8 +136,38 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     res.json({ distros: distros.listDistros() });
   });
 
-  // Encrypted per-user secret vault (write-only: plaintext values are NEVER returned over HTTP)
-  api.get("/secrets", async (req: AuthenticatedRequest, res) => {
+  // Personal Access Tokens (browser-session-only management; tokens cannot mint/revoke tokens)
+  api.get("/tokens", auth.requireScope("session"), (req: AuthenticatedRequest, res) => {
+    res.json({ tokens: tokens.listForUser(req.user!.id) });
+  });
+
+  api.post("/tokens", auth.requireScope("session"), async (req: AuthenticatedRequest, res) => {
+    try {
+      const name = typeof req.body?.name === "string" ? req.body.name : "";
+      const scope = isValidTokenScope(req.body?.scope) ? req.body.scope : "exec";
+      const ttlDays =
+        req.body?.ttlDays === null || req.body?.ttlDays === undefined || req.body?.ttlDays === 0
+          ? null
+          : Number(req.body.ttlDays);
+      const created = await tokens.createToken(req.user!, { name, scope, ttlDays });
+      res.status(201).json(created);
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.delete("/tokens/:tokenId", auth.requireScope("session"), async (req: AuthenticatedRequest, res) => {
+    const tokenId = paramStr(req.params.tokenId);
+    const removed = await tokens.revokeToken(req.user!.id, tokenId);
+    if (!removed) {
+      res.status(404).json({ error: "API token not found" });
+      return;
+    }
+    res.json({ ok: true });
+  });
+
+  // Encrypted per-user secret vault (session-only management; write-only: plaintext values are NEVER returned over HTTP)
+  api.get("/secrets", auth.requireScope("session"), async (req: AuthenticatedRequest, res) => {
     try {
       const list = await secrets.listUserSecrets(req.user!.id);
       res.json({ secrets: list });
@@ -125,7 +176,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
   });
 
-  api.put("/secrets/:name", async (req: AuthenticatedRequest, res) => {
+  api.put("/secrets/:name", auth.requireScope("session"), async (req: AuthenticatedRequest, res) => {
     try {
       const name = paramStr(req.params.name);
       const summary = await secrets.setUserSecret(req.user!.id, name, req.body?.value);
@@ -136,7 +187,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
   });
 
-  api.delete("/secrets/:name", async (req: AuthenticatedRequest, res) => {
+  api.delete("/secrets/:name", auth.requireScope("session"), async (req: AuthenticatedRequest, res) => {
     try {
       const name = paramStr(req.params.name);
       await secrets.deleteUserSecret(req.user!.id, name);
@@ -147,7 +198,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
   });
 
-  api.get("/instances/:id/secrets", async (req: AuthenticatedRequest, res) => {
+  api.get("/instances/:id/secrets", auth.requireScope("session"), async (req: AuthenticatedRequest, res) => {
     const id = paramStr(req.params.id);
     if (!isValidInstanceId(id)) {
       res.status(400).json({ error: "Invalid instance ID" });
@@ -166,7 +217,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
   });
 
-  api.put("/instances/:id/secrets/:name", async (req: AuthenticatedRequest, res) => {
+  api.put("/instances/:id/secrets/:name", auth.requireScope("session"), async (req: AuthenticatedRequest, res) => {
     const id = paramStr(req.params.id);
     if (!isValidInstanceId(id)) {
       res.status(400).json({ error: "Invalid instance ID" });
@@ -187,7 +238,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
   });
 
-  api.delete("/instances/:id/secrets/:name", async (req: AuthenticatedRequest, res) => {
+  api.delete("/instances/:id/secrets/:name", auth.requireScope("session"), async (req: AuthenticatedRequest, res) => {
     const id = paramStr(req.params.id);
     if (!isValidInstanceId(id)) {
       res.status(400).json({ error: "Invalid instance ID" });
@@ -208,7 +259,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
   });
 
-  api.get("/instances", async (req: AuthenticatedRequest, res) => {
+  api.get("/instances", auth.requireScope("read"), async (req: AuthenticatedRequest, res) => {
     try {
       const instances = await vmManager.listViews(req.user!.id);
       res.json({ instances });
@@ -217,7 +268,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
   });
 
-  api.post("/instances", async (req: AuthenticatedRequest, res) => {
+  api.post("/instances", auth.requireScope("full"), async (req: AuthenticatedRequest, res) => {
     try {
       const name = typeof req.body?.name === "string" ? req.body.name : "";
       const distro = isValidDistroId(req.body?.distro) ? req.body.distro : "alpine";
@@ -249,7 +300,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
   });
 
-  api.post("/instances/import", async (req: AuthenticatedRequest, res) => {
+  api.post("/instances/import", auth.requireScope("full"), async (req: AuthenticatedRequest, res) => {
     const tmpArchive = path.join(os.tmpdir(), `kernbox-upload-${crypto.randomBytes(6).toString("hex")}.tar.gz`);
     try {
       const fh = await fsp.open(tmpArchive, "w", 0o600);
@@ -296,7 +347,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     res.json({ instance });
   });
 
-  api.patch("/instances/:id", async (req: AuthenticatedRequest, res) => {
+  api.patch("/instances/:id", auth.requireScope("full"), async (req: AuthenticatedRequest, res) => {
     const id = paramStr(req.params.id);
     if (!isValidInstanceId(id)) {
       res.status(400).json({ error: "Invalid instance ID" });
@@ -318,7 +369,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
   });
 
-  api.delete("/instances/:id", async (req: AuthenticatedRequest, res) => {
+  api.delete("/instances/:id", auth.requireScope("full"), async (req: AuthenticatedRequest, res) => {
     const id = paramStr(req.params.id);
     if (!isValidInstanceId(id)) {
       res.status(400).json({ error: "Invalid instance ID" });
@@ -332,7 +383,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
   });
 
-  api.post("/instances/:id/start", async (req: AuthenticatedRequest, res) => {
+  api.post("/instances/:id/start", auth.requireScope("exec"), async (req: AuthenticatedRequest, res) => {
     const id = paramStr(req.params.id);
     if (!isValidInstanceId(id)) {
       res.status(400).json({ error: "Invalid instance ID" });
@@ -346,7 +397,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
   });
 
-  api.post("/instances/:id/stop", async (req: AuthenticatedRequest, res) => {
+  api.post("/instances/:id/stop", auth.requireScope("exec"), async (req: AuthenticatedRequest, res) => {
     const id = paramStr(req.params.id);
     if (!isValidInstanceId(id)) {
       res.status(400).json({ error: "Invalid instance ID" });
@@ -360,7 +411,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
   });
 
-  api.post("/instances/:id/restart", async (req: AuthenticatedRequest, res) => {
+  api.post("/instances/:id/restart", auth.requireScope("exec"), async (req: AuthenticatedRequest, res) => {
     const id = paramStr(req.params.id);
     if (!isValidInstanceId(id)) {
       res.status(400).json({ error: "Invalid instance ID" });
@@ -374,7 +425,43 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
   });
 
-  api.post("/instances/:id/clone", async (req: AuthenticatedRequest, res) => {
+  api.post("/instances/:id/exec", auth.requireScope("exec"), async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    if (!isValidInstanceId(id)) {
+      res.status(400).json({ error: "Invalid instance ID" });
+      return;
+    }
+    const meta = await storage.readMeta(req.user!.id, id);
+    if (!meta) {
+      res.status(404).json({ error: "Instance not found" });
+      return;
+    }
+    const rawCommand = typeof req.body?.command === "string" ? req.body.command : "";
+    if (!rawCommand.trim()) {
+      res.status(400).json({ error: "command is required" });
+      return;
+    }
+    const useShell = req.body?.shell === true;
+    const rawArgs = Array.isArray(req.body?.args) ? req.body.args.map((a: unknown) => String(a)) : [];
+    const cwd = typeof req.body?.cwd === "string" && req.body.cwd.trim() ? req.body.cwd.trim() : undefined;
+    const autoStart = req.body?.autoStart === true;
+    const timeoutMs = typeof req.body?.timeoutMs === "number" ? req.body.timeoutMs : 30_000;
+
+    try {
+      const cmd = useShell ? "/bin/sh" : rawCommand;
+      const args = useShell ? ["-c", rawCommand] : rawArgs;
+      const result = await vmManager.execInInstance(req.user!.id, id, cmd, args, {
+        cwd,
+        autoStart,
+        timeoutMs
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.post("/instances/:id/clone", auth.requireScope("full"), async (req: AuthenticatedRequest, res) => {
     const id = paramStr(req.params.id);
     if (!isValidInstanceId(id)) {
       res.status(400).json({ error: "Invalid instance ID" });
@@ -389,7 +476,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
   });
 
-  api.post("/instances/:id/reset", async (req: AuthenticatedRequest, res) => {
+  api.post("/instances/:id/reset", auth.requireScope("full"), async (req: AuthenticatedRequest, res) => {
     const id = paramStr(req.params.id);
     if (!isValidInstanceId(id)) {
       res.status(400).json({ error: "Invalid instance ID" });
@@ -444,7 +531,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     res.json({ shares: shares.listForInstance(req.user!.id, id) });
   });
 
-  api.post("/instances/:id/shares", async (req: AuthenticatedRequest, res) => {
+  api.post("/instances/:id/shares", auth.requireScope("exec"), async (req: AuthenticatedRequest, res) => {
     const id = paramStr(req.params.id);
     if (!isValidInstanceId(id)) {
       res.status(400).json({ error: "Invalid instance ID" });
@@ -475,7 +562,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
   });
 
-  api.delete("/instances/:id/shares/:token", async (req: AuthenticatedRequest, res) => {
+  api.delete("/instances/:id/shares/:token", auth.requireScope("exec"), async (req: AuthenticatedRequest, res) => {
     const id = paramStr(req.params.id);
     const token = paramStr(req.params.token);
     if (!isValidInstanceId(id) || !token) {
@@ -491,7 +578,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
   });
 
   // Terminal tab management
-  api.post("/instances/:id/terminals", async (req: AuthenticatedRequest, res) => {
+  api.post("/instances/:id/terminals", auth.requireScope("exec"), async (req: AuthenticatedRequest, res) => {
     const id = paramStr(req.params.id);
     if (!isValidInstanceId(id)) {
       res.status(400).json({ error: "Invalid instance ID" });
@@ -507,7 +594,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
   });
 
-  api.delete("/instances/:id/terminals/:tabId", async (req: AuthenticatedRequest, res) => {
+  api.delete("/instances/:id/terminals/:tabId", auth.requireScope("exec"), async (req: AuthenticatedRequest, res) => {
     const id = paramStr(req.params.id);
     const tabId = paramStr(req.params.tabId);
     if (!isValidInstanceId(id)) {
@@ -574,6 +661,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
 
   api.put(
     "/instances/:id/files/upload",
+    auth.requireScope("exec"),
     express.raw({ type: () => true, limit: config.maxUploadBytes }),
     async (req: AuthenticatedRequest, res) => {
       const id = paramStr(req.params.id);
@@ -603,7 +691,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
   );
 
-  api.post("/instances/:id/files/mkdir", async (req: AuthenticatedRequest, res) => {
+  api.post("/instances/:id/files/mkdir", auth.requireScope("exec"), async (req: AuthenticatedRequest, res) => {
     const id = paramStr(req.params.id);
     if (!isValidInstanceId(id)) {
       res.status(400).json({ error: "Invalid instance ID" });
@@ -628,7 +716,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
   });
 
-  api.delete("/instances/:id/files", async (req: AuthenticatedRequest, res) => {
+  api.delete("/instances/:id/files", auth.requireScope("exec"), async (req: AuthenticatedRequest, res) => {
     const id = paramStr(req.params.id);
     if (!isValidInstanceId(id)) {
       res.status(400).json({ error: "Invalid instance ID" });
@@ -866,7 +954,8 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         req.path.startsWith("/auth/") ||
         req.path.startsWith("/ws/") ||
         req.path.startsWith("/preview/") ||
-        req.path.startsWith("/share/")
+        req.path.startsWith("/share/") ||
+        req.path === "/mcp"
       ) {
         next();
         return;
@@ -1005,7 +1094,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     await new Promise<void>((resolve) => server.close(() => resolve()));
   };
 
-  return { server, port: actualPort, config, storage, secrets, shares, auth, vmManager, wisp, close };
+  return { server, port: actualPort, config, storage, secrets, shares, tokens, auth, vmManager, wisp, close };
 }
 
 function escapeHtmlServer(s: string): string {

@@ -4,12 +4,19 @@ import type { NextFunction, Request, Response, Router } from "express";
 import express from "express";
 import { createRemoteJWKSet, jwtVerify, SignJWT } from "jose";
 import type { AppConfig, OidcConfig } from "./config.js";
-import type { AuthUser } from "./types.js";
+import type { ApiTokenStore } from "./tokens.js";
+import type { AuthUser, TokenScope } from "./types.js";
 
 const SESSION_COOKIE = "kernbox_session";
 const OIDC_TX_COOKIE = "kernbox_oidc_tx";
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
 const OIDC_TX_TTL_SECONDS = 60 * 10; // 10 minutes
+
+const SCOPE_RANK: Record<TokenScope, number> = {
+  read: 1,
+  exec: 2,
+  full: 3
+};
 
 interface OidcDiscoveryDoc {
   issuer: string;
@@ -22,6 +29,8 @@ interface OidcDiscoveryDoc {
 
 export interface AuthenticatedRequest extends Request {
   user?: AuthUser;
+  authKind?: "session" | "token";
+  tokenScope?: TokenScope;
 }
 
 export function parseCookies(cookieHeader: string | undefined): Record<string, string> {
@@ -53,11 +62,13 @@ function createPkcePair(): { verifier: string; challenge: string } {
 
 export class AuthService {
   private readonly config: AppConfig;
+  private readonly tokens: ApiTokenStore | null;
   private discoveryCache: OidcDiscoveryDoc | null = null;
   private jwksCache: ReturnType<typeof createRemoteJWKSet> | null = null;
 
-  constructor(config: AppConfig) {
+  constructor(config: AppConfig, tokens?: ApiTokenStore) {
     this.config = config;
+    this.tokens = tokens ?? null;
   }
 
   get isOidcEnabled(): boolean {
@@ -121,21 +132,66 @@ export class AuthService {
     }
   }
 
-  async authenticateRequest(req: IncomingMessage): Promise<AuthUser | null> {
+  async authenticateRequestContext(
+    req: IncomingMessage
+  ): Promise<{ user: AuthUser; authKind: "session" | "token"; tokenScope?: TokenScope } | null> {
+    const authHeader = req.headers.authorization;
+    if (authHeader && authHeader.startsWith("Bearer ") && this.tokens) {
+      const rawToken = authHeader.slice("Bearer ".length).trim();
+      const verified = this.tokens.verifyBearer(rawToken);
+      if (verified) {
+        return {
+          user: verified.user,
+          authKind: "token",
+          tokenScope: verified.scope
+        };
+      }
+      // Explicit invalid Bearer header must not silently fall back to session cookie
+      return null;
+    }
+
     const cookies = parseCookies(req.headers.cookie);
     const token = cookies[SESSION_COOKIE];
     if (!token) return null;
-    return this.verifySessionToken(token);
+    const user = await this.verifySessionToken(token);
+    if (!user) return null;
+    return { user, authKind: "session" };
+  }
+
+  async authenticateRequest(req: IncomingMessage): Promise<AuthUser | null> {
+    const ctx = await this.authenticateRequestContext(req);
+    return ctx?.user ?? null;
   }
 
   requireAuth = async (req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> => {
-    const user = await this.authenticateRequest(req);
-    if (!user) {
+    const ctx = await this.authenticateRequestContext(req);
+    if (!ctx) {
       res.status(401).json({ error: "Authentication required" });
       return;
     }
-    req.user = user;
+    req.user = ctx.user;
+    req.authKind = ctx.authKind;
+    req.tokenScope = ctx.tokenScope;
     next();
+  };
+
+  requireScope = (required: TokenScope | "session") => {
+    return (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
+      if (req.authKind === "session") {
+        next();
+        return;
+      }
+      if (required === "session") {
+        res.status(403).json({ error: "This endpoint requires an interactive browser session" });
+        return;
+      }
+      const have = req.tokenScope ? SCOPE_RANK[req.tokenScope] : 0;
+      if (have >= SCOPE_RANK[required]) {
+        next();
+        return;
+      }
+      res.status(403).json({ error: `API token scope '${req.tokenScope ?? "none"}' cannot perform '${required}' actions` });
+    };
   };
 
   setSessionCookie(res: Response, token: string): void {

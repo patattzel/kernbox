@@ -1,0 +1,375 @@
+import fsp from "node:fs/promises";
+import path from "node:path";
+import type { Response } from "express";
+import type { AuthenticatedRequest } from "./auth.js";
+import { isValidDistroId } from "./distro-manager.js";
+import type { PublicShareStore } from "./shares.js";
+import { isValidInstanceId, type InstanceStorage } from "./storage.js";
+import type { TokenScope } from "./types.js";
+import type { VmManager } from "./vm-manager.js";
+
+const MCP_PROTOCOL_VERSION = "2025-03-26";
+const MAX_MCP_FILE_READ_BYTES = 512 * 1024; // 512 KiB
+
+const SCOPE_RANK: Record<TokenScope, number> = {
+  read: 1,
+  exec: 2,
+  full: 3
+};
+
+interface JsonRpcRequest {
+  jsonrpc?: string;
+  id?: string | number | null;
+  method?: string;
+  params?: Record<string, unknown>;
+}
+
+interface McpToolDef {
+  name: string;
+  description: string;
+  requiredScope: TokenScope;
+  inputSchema: Record<string, unknown>;
+}
+
+const MCP_TOOLS: McpToolDef[] = [
+  {
+    name: "kernbox_list_instances",
+    description: "List all Linux playground instances belonging to the authenticated Kernbox user.",
+    requiredScope: "read",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false }
+  },
+  {
+    name: "kernbox_create_instance",
+    description: "Create a new isolated Linux VM instance (Alpine, Debian, or BusyBox) and optionally boot it immediately.",
+    requiredScope: "full",
+    inputSchema: {
+      type: "object",
+      required: ["name"],
+      properties: {
+        name: { type: "string", description: "Instance name (1-48 chars)" },
+        distro: { type: "string", enum: ["alpine", "debian", "base"], default: "alpine" },
+        memoryMiB: { type: "integer", description: "Guest RAM in MiB (default 512)" },
+        cpus: { type: "integer", description: "Number of vCPUs (1-4)" },
+        network: { type: "boolean", description: "Enable SSRF-safe internet access (default true)" },
+        keepAlive: { type: "boolean", description: "Disable idle auto-stop (default false)" },
+        autoStartOnBoot: { type: "boolean", description: "Auto-start after app restart (default false)" },
+        startupCommand: { type: "string", description: "Optional command run on VM boot" },
+        autoStart: { type: "boolean", description: "Start the instance immediately (default true)" }
+      }
+    }
+  },
+  {
+    name: "kernbox_start_instance",
+    description: "Boot a stopped Linux instance.",
+    requiredScope: "exec",
+    inputSchema: {
+      type: "object",
+      required: ["instanceId"],
+      properties: { instanceId: { type: "string" } }
+    }
+  },
+  {
+    name: "kernbox_stop_instance",
+    description: "Cleanly power off a running Linux instance (persisting OS overlay & /work).",
+    requiredScope: "exec",
+    inputSchema: {
+      type: "object",
+      required: ["instanceId"],
+      properties: { instanceId: { type: "string" } }
+    }
+  },
+  {
+    name: "kernbox_delete_instance",
+    description: "Permanently stop and delete an instance along with its OS overlay and /work files.",
+    requiredScope: "full",
+    inputSchema: {
+      type: "object",
+      required: ["instanceId"],
+      properties: { instanceId: { type: "string" } }
+    }
+  },
+  {
+    name: "kernbox_exec",
+    description: "Run a shell command inside a Kernbox Linux instance and return stdout, stderr, and exitCode. Can auto-start stopped VMs.",
+    requiredScope: "exec",
+    inputSchema: {
+      type: "object",
+      required: ["instanceId", "command"],
+      properties: {
+        instanceId: { type: "string", description: "Target instance ID" },
+        command: { type: "string", description: "Shell command to execute via /bin/sh -c" },
+        cwd: { type: "string", description: "Working directory inside the VM (default /work)" },
+        autoStart: { type: "boolean", description: "Automatically start VM if stopped (default true)" },
+        timeoutMs: { type: "integer", description: "Timeout in milliseconds (default 30000, max 300000)" }
+      }
+    }
+  },
+  {
+    name: "kernbox_list_files",
+    description: "List files and directories inside an instance's persistent /work folder.",
+    requiredScope: "read",
+    inputSchema: {
+      type: "object",
+      required: ["instanceId"],
+      properties: {
+        instanceId: { type: "string" },
+        path: { type: "string", description: "Relative path inside /work (default root)" }
+      }
+    }
+  },
+  {
+    name: "kernbox_read_file",
+    description: "Read a UTF-8 text file from an instance's persistent /work folder (up to 512 KiB).",
+    requiredScope: "read",
+    inputSchema: {
+      type: "object",
+      required: ["instanceId", "path"],
+      properties: {
+        instanceId: { type: "string" },
+        path: { type: "string", description: "Relative file path inside /work" }
+      }
+    }
+  },
+  {
+    name: "kernbox_write_file",
+    description: "Create or overwrite a UTF-8 text file inside an instance's persistent /work folder.",
+    requiredScope: "exec",
+    inputSchema: {
+      type: "object",
+      required: ["instanceId", "path", "content"],
+      properties: {
+        instanceId: { type: "string" },
+        path: { type: "string", description: "Relative file path inside /work" },
+        content: { type: "string", description: "UTF-8 file content" }
+      }
+    }
+  },
+  {
+    name: "kernbox_create_share",
+    description: "Publish a guest loopback HTTP port (127.0.0.1:<port>) via an unguessable public /share/<token>/ URL.",
+    requiredScope: "exec",
+    inputSchema: {
+      type: "object",
+      required: ["instanceId", "port"],
+      properties: {
+        instanceId: { type: "string" },
+        port: { type: "integer", minimum: 1, maximum: 65535 },
+        label: { type: "string" },
+        ttlHours: { type: "number", description: "Optional expiration in hours (omit or 0 for no expiry)" }
+      }
+    }
+  }
+];
+
+function hasScope(req: AuthenticatedRequest, required: TokenScope): boolean {
+  if (req.authKind === "session") return true;
+  if (!req.tokenScope) return false;
+  return SCOPE_RANK[req.tokenScope] >= SCOPE_RANK[required];
+}
+
+function rpcResult(res: Response, id: string | number | null | undefined, result: unknown): void {
+  res.json({ jsonrpc: "2.0", id: id ?? null, result });
+}
+
+function rpcError(res: Response, id: string | number | null | undefined, code: number, message: string): void {
+  res.json({ jsonrpc: "2.0", id: id ?? null, error: { code, message } });
+}
+
+export function createMcpHandler(deps: {
+  vmManager: VmManager;
+  storage: InstanceStorage;
+  shares: PublicShareStore;
+  appOrigin: string;
+}) {
+  return async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+    const body = req.body as JsonRpcRequest | undefined;
+    if (!body || typeof body !== "object" || body.jsonrpc !== "2.0" || typeof body.method !== "string") {
+      rpcError(res, null, -32600, "Invalid JSON-RPC 2.0 request");
+      return;
+    }
+
+    const { id, method, params = {} } = body;
+
+    // Notifications (no id) get 202 Accepted
+    if (method === "notifications/initialized" || method.startsWith("notifications/")) {
+      res.status(202).end();
+      return;
+    }
+
+    if (method === "ping") {
+      rpcResult(res, id, {});
+      return;
+    }
+
+    if (method === "initialize") {
+      rpcResult(res, id, {
+        protocolVersion: MCP_PROTOCOL_VERSION,
+        capabilities: {
+          tools: { listChanged: false }
+        },
+        serverInfo: {
+          name: "kernbox",
+          version: "0.8.0"
+        },
+        instructions:
+          "Kernbox provides isolated personal Linux 7.x sandboxes (Alpine/Debian/BusyBox). Use kernbox_list_instances or kernbox_create_instance, then kernbox_exec and kernbox_read_file/kernbox_write_file."
+      });
+      return;
+    }
+
+    if (method === "tools/list") {
+      const visibleTools = MCP_TOOLS.filter((t) => hasScope(req, t.requiredScope)).map((t) => ({
+        name: t.name,
+        description: t.description,
+        inputSchema: t.inputSchema
+      }));
+      rpcResult(res, id, { tools: visibleTools });
+      return;
+    }
+
+    if (method === "tools/call") {
+      const toolName = typeof params.name === "string" ? params.name : "";
+      const args = (params.arguments && typeof params.arguments === "object" ? params.arguments : {}) as Record<string, unknown>;
+      const def = MCP_TOOLS.find((t) => t.name === toolName);
+      if (!def) {
+        rpcError(res, id, -32602, `Unknown tool: ${toolName}`);
+        return;
+      }
+      if (!hasScope(req, def.requiredScope)) {
+        rpcResult(res, id, {
+          isError: true,
+          content: [{ type: "text", text: `Insufficient API token scope: '${toolName}' requires '${def.requiredScope}' scope.` }]
+        });
+        return;
+      }
+
+      const userId = req.user!.id;
+      try {
+        const resultText = await executeMcpTool(toolName, args, userId, req, deps);
+        rpcResult(res, id, {
+          content: [{ type: "text", text: resultText }]
+        });
+      } catch (err) {
+        rpcResult(res, id, {
+          isError: true,
+          content: [{ type: "text", text: err instanceof Error ? err.message : String(err) }]
+        });
+      }
+      return;
+    }
+
+    rpcError(res, id, -32601, `Method not found: ${method}`);
+  };
+}
+
+async function executeMcpTool(
+  toolName: string,
+  args: Record<string, unknown>,
+  userId: string,
+  req: AuthenticatedRequest,
+  deps: { vmManager: VmManager; storage: InstanceStorage; shares: PublicShareStore; appOrigin: string }
+): Promise<string> {
+  const { vmManager, storage, shares } = deps;
+
+  if (toolName === "kernbox_list_instances") {
+    const instances = await vmManager.listViews(userId);
+    return JSON.stringify({ instances }, null, 2);
+  }
+
+  if (toolName === "kernbox_create_instance") {
+    const name = typeof args.name === "string" ? args.name : "";
+    const distro = isValidDistroId(args.distro) ? args.distro : "alpine";
+    let instance = await vmManager.createInstance({
+      userId,
+      name,
+      distro,
+      memoryMiB: typeof args.memoryMiB === "number" ? args.memoryMiB : undefined,
+      cpus: typeof args.cpus === "number" ? args.cpus : undefined,
+      network: typeof args.network === "boolean" ? args.network : true,
+      keepAlive: args.keepAlive === true,
+      autoStartOnBoot: args.autoStartOnBoot === true,
+      startupCommand: typeof args.startupCommand === "string" ? args.startupCommand : ""
+    });
+    if (args.autoStart !== false) {
+      instance = await vmManager.startInstance(userId, instance.id);
+    }
+    return JSON.stringify({ instance }, null, 2);
+  }
+
+  const instanceId = typeof args.instanceId === "string" ? args.instanceId : "";
+  if (!isValidInstanceId(instanceId)) {
+    throw new Error("Invalid or missing instanceId");
+  }
+  const meta = await storage.readMeta(userId, instanceId);
+  if (!meta) {
+    throw new Error("Instance not found");
+  }
+
+  if (toolName === "kernbox_start_instance") {
+    const instance = await vmManager.startInstance(userId, instanceId);
+    return JSON.stringify({ instance }, null, 2);
+  }
+
+  if (toolName === "kernbox_stop_instance") {
+    const instance = await vmManager.stopInstance(userId, instanceId);
+    return JSON.stringify({ instance }, null, 2);
+  }
+
+  if (toolName === "kernbox_delete_instance") {
+    await vmManager.deleteInstance(userId, instanceId);
+    return JSON.stringify({ deleted: true, instanceId });
+  }
+
+  if (toolName === "kernbox_exec") {
+    const command = typeof args.command === "string" ? args.command : "";
+    if (!command.trim()) throw new Error("command is required");
+    const cwd = typeof args.cwd === "string" && args.cwd.trim() ? args.cwd.trim() : "/work";
+    const autoStart = args.autoStart !== false;
+    const timeoutMs = typeof args.timeoutMs === "number" ? args.timeoutMs : 30_000;
+    const res = await vmManager.execInInstance(userId, instanceId, "/bin/sh", ["-c", command], {
+      cwd,
+      autoStart,
+      timeoutMs
+    });
+    return JSON.stringify(res, null, 2);
+  }
+
+  if (toolName === "kernbox_list_files") {
+    const relPath = typeof args.path === "string" ? args.path : "";
+    const files = await storage.listWorkFiles(userId, instanceId, relPath);
+    return JSON.stringify({ path: relPath, files }, null, 2);
+  }
+
+  if (toolName === "kernbox_read_file") {
+    const relPath = typeof args.path === "string" ? args.path : "";
+    if (!relPath) throw new Error("path is required");
+    const abs = await storage.resolveSafeWorkPath(userId, instanceId, relPath);
+    const st = await fsp.stat(abs);
+    if (!st.isFile()) throw new Error("Target is not a regular file");
+    if (st.size > MAX_MCP_FILE_READ_BYTES) {
+      throw new Error(`File exceeds ${MAX_MCP_FILE_READ_BYTES} byte MCP read limit`);
+    }
+    return fsp.readFile(abs, "utf8");
+  }
+
+  if (toolName === "kernbox_write_file") {
+    const relPath = typeof args.path === "string" ? args.path : "";
+    const content = typeof args.content === "string" ? args.content : "";
+    if (!relPath) throw new Error("path is required");
+    const abs = await storage.resolveSafeWorkPath(userId, instanceId, relPath, { allowMissing: true });
+    await fsp.mkdir(path.dirname(abs), { recursive: true });
+    await fsp.writeFile(abs, content, "utf8");
+    return JSON.stringify({ ok: true, path: relPath, bytes: Buffer.byteLength(content, "utf8") });
+  }
+
+  if (toolName === "kernbox_create_share") {
+    const port = Number(args.port);
+    const label = typeof args.label === "string" ? args.label : "";
+    const ttlHours = typeof args.ttlHours === "number" && args.ttlHours > 0 ? args.ttlHours : null;
+    const share = await shares.createShare({ userId, instanceId, port, label, ttlHours });
+    const origin = req.headers.host ? `${req.protocol}://${req.headers.host}` : deps.appOrigin;
+    return JSON.stringify({ share, url: `${origin}/share/${encodeURIComponent(share.token)}/` }, null, 2);
+  }
+
+  throw new Error(`Unhandled tool: ${toolName}`);
+}

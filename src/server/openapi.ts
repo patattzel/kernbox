@@ -1,0 +1,229 @@
+export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> {
+  return {
+    openapi: "3.1.0",
+    info: {
+      title: "Kernbox API",
+      version: "0.8.0",
+      description:
+        "Self-hosted Linux playground & code-execution sandbox API powered by unkernel on Cloudron. Authenticate using `Authorization: Bearer kbx_...` Personal Access Tokens."
+    },
+    servers: [{ url: serverOrigin }],
+    components: {
+      securitySchemes: {
+        bearerAuth: {
+          type: "http",
+          scheme: "bearer",
+          bearerFormat: "kbx_...",
+          description: "Personal Access Token created in Kernbox UI (scopes: read, exec, full)."
+        }
+      }
+    },
+    security: [{ bearerAuth: [] }],
+    paths: {
+      "/health": {
+        get: {
+          summary: "Health check",
+          security: [],
+          responses: { "200": { description: "Server health and running VM summary" } }
+        }
+      },
+      "/api/me": {
+        get: {
+          summary: "Current authenticated user & quota limits",
+          responses: { "200": { description: "User profile and instance quotas" } }
+        }
+      },
+      "/api/distros": {
+        get: {
+          summary: "List available Linux distributions (alpine, debian, base)",
+          responses: { "200": { description: "Available distros" } }
+        }
+      },
+      "/api/instances": {
+        get: {
+          summary: "List your Linux instances (scope: read)",
+          responses: { "200": { description: "Array of instances" } }
+        },
+        post: {
+          summary: "Create a new Linux instance (scope: full)",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["name"],
+                  properties: {
+                    name: { type: "string" },
+                    distro: { type: "string", enum: ["alpine", "debian", "base"], default: "alpine" },
+                    memoryMiB: { type: "integer", default: 512 },
+                    cpus: { type: "integer", default: 2 },
+                    network: { type: "boolean", default: true },
+                    keepAlive: { type: "boolean", default: false },
+                    autoStartOnBoot: { type: "boolean", default: false },
+                    startupCommand: { type: "string", default: "" },
+                    autoStart: { type: "boolean", default: false }
+                  }
+                }
+              }
+            }
+          },
+          responses: { "201": { description: "Created instance" } }
+        }
+      },
+      "/api/instances/{id}": {
+        get: {
+          summary: "Get instance details (scope: read)",
+          parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+          responses: { "200": { description: "Instance view" } }
+        },
+        patch: {
+          summary: "Update instance settings (scope: full)",
+          parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+          responses: { "200": { description: "Updated instance" } }
+        },
+        delete: {
+          summary: "Delete instance and all data (scope: full)",
+          parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+          responses: { "200": { description: "Deleted" } }
+        }
+      },
+      "/api/instances/{id}/start": {
+        post: {
+          summary: "Boot instance (scope: exec)",
+          parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+          responses: { "200": { description: "Running instance" } }
+        }
+      },
+      "/api/instances/{id}/stop": {
+        post: {
+          summary: "Stop instance cleanly (scope: exec)",
+          parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+          responses: { "200": { description: "Stopped instance" } }
+        }
+      },
+      "/api/instances/{id}/restart": {
+        post: {
+          summary: "Restart instance (scope: exec)",
+          parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+          responses: { "200": { description: "Restarted instance" } }
+        }
+      },
+      "/api/instances/{id}/exec": {
+        post: {
+          summary: "Execute a command inside the VM and return stdout/stderr/exitCode (scope: exec)",
+          parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    command: { type: "string", description: "Executable or shell script when shell=true" },
+                    args: { type: "array", items: { type: "string" } },
+                    shell: { type: "boolean", default: false, description: "Run `command` via `/bin/sh -c`" },
+                    cwd: { type: "string", description: "Optional working directory (e.g. /work)" },
+                    autoStart: { type: "boolean", default: false, description: "Boot instance automatically if stopped" },
+                    timeoutMs: { type: "integer", default: 30000, maximum: 300000 }
+                  },
+                  required: ["command"]
+                }
+              }
+            }
+          },
+          responses: {
+            "200": {
+              description: "Execution result",
+              content: {
+                "application/json": {
+                  schema: {
+                    type: "object",
+                    properties: {
+                      stdout: { type: "string" },
+                      stderr: { type: "string" },
+                      exitCode: { type: ["integer", "null"] },
+                      durationMs: { type: "integer" },
+                      timedOut: { type: "boolean" },
+                      truncated: { type: "boolean" }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      },
+      "/api/instances/{id}/files": {
+        get: {
+          summary: "List files in /work (scope: read)",
+          parameters: [
+            { name: "id", in: "path", required: true, schema: { type: "string" } },
+            { name: "path", in: "query", schema: { type: "string" } }
+          ],
+          responses: { "200": { description: "Directory listing" } }
+        },
+        delete: {
+          summary: "Delete file or directory in /work (scope: exec)",
+          parameters: [
+            { name: "id", in: "path", required: true, schema: { type: "string" } },
+            { name: "path", in: "query", required: true, schema: { type: "string" } }
+          ],
+          responses: { "200": { description: "Deleted" } }
+        }
+      },
+      "/api/instances/{id}/files/upload": {
+        put: {
+          summary: "Upload raw file into /work (scope: exec)",
+          parameters: [
+            { name: "id", in: "path", required: true, schema: { type: "string" } },
+            { name: "path", in: "query", required: true, schema: { type: "string" } }
+          ],
+          responses: { "201": { description: "Uploaded" } }
+        }
+      },
+      "/api/instances/{id}/files/download": {
+        get: {
+          summary: "Download file from /work (scope: read)",
+          parameters: [
+            { name: "id", in: "path", required: true, schema: { type: "string" } },
+            { name: "path", in: "query", required: true, schema: { type: "string" } }
+          ],
+          responses: { "200": { description: "Raw file bytes" } }
+        }
+      },
+      "/api/instances/{id}/export": {
+        get: {
+          summary: "Export instance as sparse .kernbox.tar.gz (scope: read)",
+          parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+          responses: { "200": { description: "Gzip tar archive" } }
+        }
+      },
+      "/api/instances/import": {
+        post: {
+          summary: "Import a .kernbox.tar.gz archive as a new instance (scope: full)",
+          parameters: [{ name: "name", in: "query", schema: { type: "string" } }],
+          responses: { "201": { description: "Imported instance" } }
+        }
+      },
+      "/api/instances/{id}/shares": {
+        get: {
+          summary: "List public preview share links (scope: read)",
+          parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+          responses: { "200": { description: "Active shares" } }
+        },
+        post: {
+          summary: "Create a public preview share link for a guest port (scope: exec)",
+          parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+          responses: { "201": { description: "Created share link" } }
+        }
+      },
+      "/mcp": {
+        post: {
+          summary: "Streamable HTTP Model Context Protocol (MCP) JSON-RPC 2.0 endpoint for AI agents",
+          responses: { "200": { description: "JSON-RPC 2.0 MCP response" } }
+        }
+      }
+    }
+  };
+}

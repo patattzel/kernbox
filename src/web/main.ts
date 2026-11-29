@@ -8,6 +8,7 @@ import { WebLinksAddon } from "@xterm/addon-web-links";
 import { Terminal } from "@xterm/xterm";
 import {
   api,
+  type ApiTokenSummary,
   type AuthStatus,
   type DistroId,
   type DistroOption,
@@ -15,6 +16,7 @@ import {
   type InstanceView,
   type PublicShare,
   type SecretSummary,
+  type TokenScope,
   type UserLimits,
   type WorkFileEntry
 } from "./api";
@@ -96,6 +98,7 @@ interface AppState {
     | "rename"
     | "user-secrets"
     | "instance-secrets"
+    | "api-tokens"
     | "snippets"
     | "mobile-actions"
     | "paste"
@@ -103,6 +106,8 @@ interface AppState {
   userSecrets: SecretSummary[];
   instanceSecrets: EffectiveSecretSummary[];
   instanceShares: PublicShare[];
+  apiTokens: ApiTokenSummary[];
+  newlyCreatedToken: string | null;
   busyAction: string | null;
 }
 
@@ -133,6 +138,8 @@ const state: AppState = {
   userSecrets: [],
   instanceSecrets: [],
   instanceShares: [],
+  apiTokens: [],
+  newlyCreatedToken: null,
   busyAction: null
 };
 
@@ -1511,6 +1518,187 @@ function renderModal(): void {
         toast(`Imported ${imported} secret${imported === 1 ? "" : "s"}`, "success");
       }
     });
+  } else if (state.modal === "api-tokens") {
+    const origin = window.location.origin;
+    const sampleInstId = inst?.id || "<INSTANCE_ID>";
+    const rawToken = state.newlyCreatedToken;
+    const mcpSnippet = JSON.stringify(
+      {
+        mcpServers: {
+          kernbox: {
+            url: `${origin}/mcp`,
+            headers: {
+              Authorization: `Bearer ${rawToken || "kbx_YOUR_TOKEN"}`
+            }
+          }
+        }
+      },
+      null,
+      2
+    );
+    const curlSnippet = `curl -s -X POST "${origin}/api/instances/${sampleInstId}/exec" \\\n  -H "Authorization: Bearer ${rawToken || "kbx_YOUR_TOKEN"}" \\\n  -H "Content-Type: application/json" \\\n  -d '{"command":"uname -a && nproc","shell":true,"autoStart":true}'`;
+
+    const tokensHtml =
+      state.apiTokens.length === 0
+        ? `<div style="padding:12px;color:var(--text-muted);font-size:12.5px;text-align:center;border:1px dashed var(--border);border-radius:8px;">
+             No API tokens yet. Create one below for AI agents (MCP), n8n, iOS Shortcuts, or curl scripts.
+           </div>`
+        : state.apiTokens
+            .map((t) => {
+              const scopeCls = t.scope === "full" ? "badge-debian" : t.scope === "exec" ? "badge-alpine" : "badge-muted";
+              const metaParts = [
+                `${t.prefix}…`,
+                t.lastUsedAt ? `used ${new Date(t.lastUsedAt).toLocaleDateString()}` : "never used",
+                t.expiresAt ? `exp ${new Date(t.expiresAt).toLocaleDateString()}` : "no expiry"
+              ];
+              return `
+                <div class="secret-row">
+                  <div style="min-width:0;flex:1;">
+                    <div class="secret-key" style="display:flex;align-items:center;gap:6px;">
+                      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(t.name)}</span>
+                      <span class="badge ${scopeCls}">${escapeHtml(t.scope)}</span>
+                    </div>
+                    <div class="secret-meta">${escapeHtml(metaParts.join(" · "))}</div>
+                  </div>
+                  <button type="button" class="btn btn-danger btn-sm token-revoke-btn" data-token-id="${escapeHtml(t.id)}">Revoke</button>
+                </div>
+              `;
+            })
+            .join("");
+
+    layer.innerHTML = `
+      <div class="modal-backdrop" id="modal-backdrop">
+        <div class="modal modal-wide">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
+            <h3 style="margin:0;">REST API &amp; MCP Access</h3>
+            <a class="btn btn-sm" href="/api/openapi.json" target="_blank" rel="noopener" style="text-decoration:none;">OpenAPI JSON ↗</a>
+          </div>
+          <p style="color:var(--text-secondary);font-size:12.5px;margin:0 0 12px;">
+            Personal Access Tokens (<code>kbx_…</code>) authenticate REST API calls, <code>/exec</code>, and the built-in MCP server at <code>${escapeHtml(origin)}/mcp</code>. Tokens are stored SHA-256 hashed and cannot read or modify Secrets or mint new tokens.
+          </p>
+
+          ${
+            rawToken
+              ? `<div style="background:#0c221b;border:1px solid rgba(52,211,153,0.45);border-radius:10px;padding:12px;margin-bottom:14px;">
+                   <div style="font-size:12.5px;font-weight:600;color:#bbf7d0;margin-bottom:6px;">Copy your new token now — it won't be shown again:</div>
+                   <div style="display:flex;gap:6px;align-items:center;margin-bottom:8px;">
+                     <input id="new-token-plaintext" class="input" type="text" readonly value="${escapeHtml(rawToken)}" style="font-family:var(--font-mono);font-size:12.5px;" />
+                     <button type="button" class="btn btn-primary btn-sm" id="copy-new-token">Copy</button>
+                   </div>
+                 </div>`
+              : ""
+          }
+
+          <div class="secret-list" style="margin:0 0 14px;">${tokensHtml}</div>
+
+          <form id="token-create-form" style="border-top:1px solid var(--border);padding-top:12px;">
+            <div style="display:grid;grid-template-columns:1.3fr 1fr 0.9fr;gap:8px;margin-bottom:10px;">
+              <div class="field" style="margin:0;">
+                <label for="tok-name">Token Name</label>
+                <input id="tok-name" class="input" type="text" required maxlength="64" placeholder="e.g. Antigravity MCP" />
+              </div>
+              <div class="field" style="margin:0;">
+                <label for="tok-scope">Scope</label>
+                <select id="tok-scope" class="input">
+                  <option value="full">Full (create/exec/delete)</option>
+                  <option value="exec" selected>Exec (run/files/shares)</option>
+                  <option value="read">Read-only (+ export)</option>
+                </select>
+              </div>
+              <div class="field" style="margin:0;">
+                <label for="tok-ttl">Expires</label>
+                <select id="tok-ttl" class="input">
+                  <option value="30" selected>30 days</option>
+                  <option value="90">90 days</option>
+                  <option value="365">1 year</option>
+                  <option value="0">Never</option>
+                </select>
+              </div>
+            </div>
+            <button type="submit" class="btn btn-primary btn-sm" style="width:100%;">+ Generate API Token</button>
+          </form>
+
+          <details style="margin-top:14px;border-top:1px solid var(--border);padding-top:10px;" ${rawToken ? "open" : ""}>
+            <summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--text-secondary);">Quick Examples (MCP Config &amp; curl /exec)</summary>
+            <div style="margin-top:8px;">
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+                <span style="font-size:11.5px;color:var(--text-muted);">MCP Server Config (Claude / Antigravity / Cursor)</span>
+                <button type="button" class="btn btn-sm" id="copy-mcp-snippet">Copy MCP JSON</button>
+              </div>
+              <pre style="margin:0 0 10px;padding:8px 10px;background:var(--bg-root);border:1px solid var(--border);border-radius:8px;font-size:11.5px;overflow-x:auto;color:var(--accent);">${escapeHtml(mcpSnippet)}</pre>
+              <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:4px;">
+                <span style="font-size:11.5px;color:var(--text-muted);">REST API Exec Example</span>
+                <button type="button" class="btn btn-sm" id="copy-curl-snippet">Copy curl</button>
+              </div>
+              <pre style="margin:0;padding:8px 10px;background:var(--bg-root);border:1px solid var(--border);border-radius:8px;font-size:11.5px;overflow-x:auto;color:var(--text-secondary);">${escapeHtml(curlSnippet)}</pre>
+            </div>
+          </details>
+
+          <div class="modal-actions">
+            <button type="button" class="btn" id="modal-cancel">Close</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    layer.querySelector("#modal-cancel")?.addEventListener("click", () => {
+      state.newlyCreatedToken = null;
+      state.modal = null;
+      renderModal();
+    });
+    layer.querySelector("#copy-new-token")?.addEventListener("click", async () => {
+      if (!rawToken) return;
+      try {
+        await navigator.clipboard.writeText(rawToken);
+        toast("API token copied", "success");
+      } catch {
+        (document.getElementById("new-token-plaintext") as HTMLInputElement)?.select();
+      }
+    });
+    layer.querySelector("#copy-mcp-snippet")?.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(mcpSnippet);
+        toast("MCP config copied", "success");
+      } catch {
+        toast("Select and copy the snippet above", "info");
+      }
+    });
+    layer.querySelector("#copy-curl-snippet")?.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(curlSnippet);
+        toast("curl command copied", "success");
+      } catch {
+        toast("Select and copy the snippet above", "info");
+      }
+    });
+    layer.querySelector("#token-create-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const name = (document.getElementById("tok-name") as HTMLInputElement).value.trim();
+      const scope = (document.getElementById("tok-scope") as HTMLSelectElement).value as TokenScope;
+      const ttlVal = Number((document.getElementById("tok-ttl") as HTMLSelectElement).value);
+      try {
+        const res = await api.createToken({ name, scope, ttlDays: ttlVal > 0 ? ttlVal : null });
+        state.newlyCreatedToken = res.token;
+        state.apiTokens = (await api.listTokens()).tokens;
+        renderModal();
+        toast(`Created API token "${name}"`, "success");
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), "error");
+      }
+    });
+    layer.querySelectorAll<HTMLButtonElement>(".token-revoke-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.dataset.tokenId || "";
+        try {
+          await api.revokeToken(id);
+          state.apiTokens = (await api.listTokens()).tokens;
+          renderModal();
+          toast("API token revoked", "success");
+        } catch (err) {
+          toast(err instanceof Error ? err.message : String(err), "error");
+        }
+      });
+    });
   } else if (state.modal === "snippets") {
     const snippetsHtml = state.snippets
       .map(
@@ -1616,6 +1804,7 @@ function renderModal(): void {
             <button class="action-sheet-btn" id="ma-snippets"><span>Quick Snippets</span><span>⚡</span></button>
             <button class="action-sheet-btn" id="ma-clone"><span>Clone Instance</span><span>⧉</span></button>
             <button class="action-sheet-btn" id="ma-export"><span>Export Archive (.tar.gz)</span><span>⬇</span></button>
+            <button class="action-sheet-btn" id="ma-api-tokens"><span>API Tokens &amp; MCP</span><span>🔌</span></button>
             <button class="action-sheet-btn" id="ma-settings"><span>Settings (RAM / Boot / Startup)</span><span>⚙</span></button>
             <button class="action-sheet-btn" id="ma-reset"><span>Reset OS Overlay</span><span>⟲</span></button>
             ${state.installPrompt ? `<button class="action-sheet-btn" id="ma-install"><span>Install Kernbox App (PWA)</span><span>＋</span></button>` : ""}
@@ -1649,6 +1838,16 @@ function renderModal(): void {
       closeSheet();
       window.location.href = api.exportInstanceUrl(inst.id);
       toast("Exporting .kernbox.tar.gz...", "info");
+    });
+    layer.querySelector("#ma-api-tokens")?.addEventListener("click", async () => {
+      try {
+        state.newlyCreatedToken = null;
+        state.apiTokens = (await api.listTokens()).tokens;
+        state.modal = "api-tokens";
+        renderModal();
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), "error");
+      }
     });
     layer.querySelector("#ma-secrets")?.addEventListener("click", async () => {
       state.instanceSecrets = (await api.listInstanceSecrets(inst.id)).secrets;
@@ -2061,9 +2260,21 @@ function renderApp(connectIfRunning: boolean): void {
       <div class="user-name">${escapeHtml(user.name)}</div>
       <div class="user-sub">${escapeHtml(user.authMode === "oidc" ? state.auth.providerName : "Local Dev")} · @${escapeHtml(user.username)}</div>
     </div>
+    <button class="btn-ghost btn-sm" id="btn-api-tokens" title="REST API Tokens & MCP">API</button>
     <button class="btn-ghost btn-sm" id="btn-user-secrets" title="Encrypted Secret Vault">Secrets</button>
     <button class="btn-ghost btn-sm" id="btn-logout" title="Sign out">Out</button>
   `;
+  document.getElementById("btn-api-tokens")!.addEventListener("click", async () => {
+    setSidebarOpen(false);
+    try {
+      state.newlyCreatedToken = null;
+      state.apiTokens = (await api.listTokens()).tokens;
+      state.modal = "api-tokens";
+      renderModal();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), "error");
+    }
+  });
   document.getElementById("btn-user-secrets")!.addEventListener("click", async () => {
     setSidebarOpen(false);
     try {

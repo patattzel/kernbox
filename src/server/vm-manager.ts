@@ -853,23 +853,86 @@ export class VmManager {
     if (rt) rt.lastActivityMs = Date.now();
   }
 
-  async execInInstance(userId: string, instanceId: string, command: string, args: string[] = []): Promise<{
+  async execInInstance(
+    userId: string,
+    instanceId: string,
+    command: string,
+    args: string[] = [],
+    opts?: { autoStart?: boolean; timeoutMs?: number; cwd?: string }
+  ): Promise<{
     stdout: string;
     stderr: string;
     exitCode: number | null;
+    durationMs: number;
+    timedOut: boolean;
+    truncated: boolean;
   }> {
-    const rt = this.runtime.get(this.key(userId, instanceId));
+    let rt = this.runtime.get(this.key(userId, instanceId));
+    if ((!rt || !rt.vm || rt.status !== "running") && opts?.autoStart) {
+      await this.startInstance(userId, instanceId);
+      rt = this.runtime.get(this.key(userId, instanceId));
+    }
     if (!rt || !rt.vm || rt.status !== "running") {
       throw new Error("Instance is not running");
     }
     rt.lastActivityMs = Date.now();
     const secretEnv = await this.secrets.resolveEffectiveSecrets(userId, instanceId);
-    const res = await rt.vm.exec(command, args, { env: secretEnv });
-    return {
-      stdout: typeof res.stdout === "string" ? res.stdout : Buffer.from(res.stdout).toString("utf8"),
-      stderr: typeof res.stderr === "string" ? res.stderr : Buffer.from(res.stderr).toString("utf8"),
-      exitCode: res.exitCode
-    };
+    const timeoutMs = Math.max(1000, Math.min(300_000, Math.floor(opts?.timeoutMs ?? 30_000)));
+    const MAX_OUTPUT_CHARS = 1024 * 1024; // 1 MiB per stream
+    const startedAt = Date.now();
+
+    let execCmd = command;
+    let execArgs = args;
+    if (opts?.cwd) {
+      // Run inside requested working directory via sh wrapper when cwd is provided
+      const safeCwd = opts.cwd.replace(/'/g, "'\\''");
+      execCmd = "/bin/sh";
+      execArgs = ["-c", `cd '${safeCwd}' && exec "$@"`, "--", command, ...args];
+    }
+
+    let timer: NodeJS.Timeout | null = null;
+    const timeoutPromise = new Promise<"__TIMEOUT__">((resolve) => {
+      timer = setTimeout(() => resolve("__TIMEOUT__"), timeoutMs);
+    });
+
+    try {
+      const raced = await Promise.race([
+        rt.vm.exec(execCmd, execArgs, { env: secretEnv }),
+        timeoutPromise
+      ]);
+      const durationMs = Date.now() - startedAt;
+      if (raced === "__TIMEOUT__") {
+        return {
+          stdout: "",
+          stderr: `Command timed out after ${timeoutMs}ms`,
+          exitCode: 124,
+          durationMs,
+          timedOut: true,
+          truncated: false
+        };
+      }
+      let stdout = typeof raced.stdout === "string" ? raced.stdout : Buffer.from(raced.stdout).toString("utf8");
+      let stderr = typeof raced.stderr === "string" ? raced.stderr : Buffer.from(raced.stderr).toString("utf8");
+      let truncated = false;
+      if (stdout.length > MAX_OUTPUT_CHARS) {
+        stdout = stdout.slice(0, MAX_OUTPUT_CHARS);
+        truncated = true;
+      }
+      if (stderr.length > MAX_OUTPUT_CHARS) {
+        stderr = stderr.slice(0, MAX_OUTPUT_CHARS);
+        truncated = true;
+      }
+      return {
+        stdout,
+        stderr,
+        exitCode: raced.exitCode,
+        durationMs,
+        timedOut: false,
+        truncated
+      };
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   }
 
   async fetchFromGuest(userId: string, instanceId: string, port: number, targetPath: string, init: RequestInit): Promise<Response> {

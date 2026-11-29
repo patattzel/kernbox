@@ -867,6 +867,153 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
     assert.equal((await bob.json(`/api/instances/${dstId}`, { method: "DELETE" })).status, 200);
     assert.equal((await alice.json("/api/secrets/DO_NOT_EXPORT", { method: "DELETE" })).status, 200);
   });
+
+  it("enforces scoped Bearer API tokens (kbx_*), runs POST /exec with autoStart, serves OpenAPI 3.1, and runs MCP JSON-RPC tools", async () => {
+    // 1. OpenAPI 3.1 spec is publicly accessible
+    const oapiRes = await fetch(`${baseUrl}/api/openapi.json`);
+    assert.equal(oapiRes.status, 200);
+    const oapi = (await oapiRes.json()) as { openapi: string; paths: Record<string, unknown> };
+    assert.equal(oapi.openapi, "3.1.0");
+    assert.ok(oapi.paths["/api/instances/{id}/exec"]);
+    assert.ok(oapi.paths["/mcp"]);
+
+    // 2. Log in via browser session to mint read, exec, and full tokens
+    const alice = new CookieClient(baseUrl);
+    await alice.json("/auth/dev-login", { method: "POST", body: JSON.stringify({ username: "alice-api" }) });
+
+    const readTokRes = await alice.json<{ token: string; summary: { id: string; scope: string } }>("/api/tokens", {
+      method: "POST",
+      body: JSON.stringify({ name: "Read Bot", scope: "read", ttlDays: 7 })
+    });
+    assert.equal(readTokRes.status, 201);
+    assert.ok(readTokRes.data.token.startsWith("kbx_"));
+
+    const execTokRes = await alice.json<{ token: string; summary: { id: string; scope: string } }>("/api/tokens", {
+      method: "POST",
+      body: JSON.stringify({ name: "n8n Exec", scope: "exec", ttlDays: 30 })
+    });
+    assert.equal(execTokRes.status, 201);
+
+    const fullTokRes = await alice.json<{ token: string; summary: { id: string; scope: string } }>("/api/tokens", {
+      method: "POST",
+      body: JSON.stringify({ name: "Agent Full", scope: "full" })
+    });
+    assert.equal(fullTokRes.status, 201);
+
+    // Verify plaintext tokens are NEVER stored on disk in tokens.json
+    const tokensFile = await fsp.readFile(path.join(handle.config.dataDir, "tokens.json"), "utf8");
+    assert.equal(tokensFile.includes(fullTokRes.data.token), false, "Plaintext API token must never be stored on disk");
+
+    // 3. Scope enforcement: Bearer tokens cannot mint tokens or read secrets
+    const tokHeaders = (tok: string) => ({
+      Authorization: `Bearer ${tok}`,
+      "Content-Type": "application/json"
+    });
+    assert.equal(
+      (await fetch(`${baseUrl}/api/tokens`, { method: "POST", headers: tokHeaders(fullTokRes.data.token), body: JSON.stringify({ name: "esc", scope: "full" }) })).status,
+      403
+    );
+    assert.equal(
+      (await fetch(`${baseUrl}/api/secrets`, { headers: tokHeaders(fullTokRes.data.token) })).status,
+      403
+    );
+
+    // Read token can list instances, cannot create
+    assert.equal((await fetch(`${baseUrl}/api/instances`, { headers: tokHeaders(readTokRes.data.token) })).status, 200);
+    assert.equal(
+      (await fetch(`${baseUrl}/api/instances`, {
+        method: "POST",
+        headers: tokHeaders(readTokRes.data.token),
+        body: JSON.stringify({ name: "nope", distro: "base" })
+      })).status,
+      403
+    );
+
+    // 4. Full token creates a stopped base instance; Exec token runs POST /exec with autoStart: true
+    const createViaApi = await fetch(`${baseUrl}/api/instances`, {
+      method: "POST",
+      headers: tokHeaders(fullTokRes.data.token),
+      body: JSON.stringify({ name: "api-sandbox", distro: "base", memoryMiB: 128, cpus: 1, network: false, autoStart: false })
+    });
+    assert.equal(createViaApi.status, 201);
+    const createdInst = ((await createViaApi.json()) as { instance: { id: string; status: string } }).instance;
+    assert.equal(createdInst.status, "stopped");
+
+    // Read token cannot exec
+    assert.equal(
+      (await fetch(`${baseUrl}/api/instances/${createdInst.id}/exec`, {
+        method: "POST",
+        headers: tokHeaders(readTokRes.data.token),
+        body: JSON.stringify({ command: "echo hi", shell: true })
+      })).status,
+      403
+    );
+
+    // Exec token runs command with autoStart: true & cwd: /work
+    const execRes = await fetch(`${baseUrl}/api/instances/${createdInst.id}/exec`, {
+      method: "POST",
+      headers: tokHeaders(execTokRes.data.token),
+      body: JSON.stringify({ command: "pwd && echo API_EXEC_OK", shell: true, cwd: "/work", autoStart: true, timeoutMs: 15000 })
+    });
+    assert.equal(execRes.status, 200);
+    const execBody = (await execRes.json()) as { exitCode: number; stdout: string; timedOut: boolean; durationMs: number };
+    assert.equal(execBody.exitCode, 0);
+    assert.equal(execBody.timedOut, false);
+    assert.ok(execBody.stdout.includes("/work"));
+    assert.ok(execBody.stdout.includes("API_EXEC_OK"));
+
+    // Exec token cannot delete instance (requires full scope)
+    assert.equal(
+      (await fetch(`${baseUrl}/api/instances/${createdInst.id}`, { method: "DELETE", headers: tokHeaders(execTokRes.data.token) })).status,
+      403
+    );
+
+    // 5. MCP JSON-RPC 2.0 server over POST /mcp
+    const mcpCall = async (token: string, method: string, params?: Record<string, unknown>) => {
+      const r = await fetch(`${baseUrl}/mcp`, {
+        method: "POST",
+        headers: tokHeaders(token),
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params })
+      });
+      assert.equal(r.status, 200);
+      return (await r.json()) as { result?: Record<string, unknown>; error?: { code: number; message: string } };
+    };
+
+    const init = await mcpCall(fullTokRes.data.token, "initialize", {});
+    assert.equal((init.result?.serverInfo as { name: string })?.name, "kernbox");
+
+    // Read token only sees read-scoped MCP tools
+    const readTools = await mcpCall(readTokRes.data.token, "tools/list", {});
+    const readNames = ((readTools.result?.tools as Array<{ name: string }>) || []).map((t) => t.name);
+    assert.ok(readNames.includes("kernbox_list_instances"));
+    assert.equal(readNames.includes("kernbox_exec"), false);
+
+    // Full token writes file & executes command via MCP, then deletes instance via MCP
+    const mcpWrite = await mcpCall(fullTokRes.data.token, "tools/call", {
+      name: "kernbox_write_file",
+      arguments: { instanceId: createdInst.id, path: "mcp-note.txt", content: "MCP_AGENT_HELLO" }
+    });
+    assert.equal(mcpWrite.result?.isError, undefined);
+
+    const mcpExec = await mcpCall(fullTokRes.data.token, "tools/call", {
+      name: "kernbox_exec",
+      arguments: { instanceId: createdInst.id, command: "cat /work/mcp-note.txt" }
+    });
+    const mcpText = ((mcpExec.result?.content as Array<{ text: string }>) || [])[0]?.text || "";
+    assert.ok(mcpText.includes("MCP_AGENT_HELLO"), `Expected MCP_AGENT_HELLO in ${mcpText}`);
+
+    const mcpDel = await mcpCall(fullTokRes.data.token, "tools/call", {
+      name: "kernbox_delete_instance",
+      arguments: { instanceId: createdInst.id }
+    });
+    assert.equal(mcpDel.result?.isError, undefined);
+
+    // 6. Revoking a token immediately invalidates it
+    assert.equal((await alice.json(`/api/tokens/${readTokRes.data.summary.id}`, { method: "DELETE" })).status, 200);
+    assert.equal((await fetch(`${baseUrl}/api/instances`, { headers: tokHeaders(readTokRes.data.token) })).status, 401);
+    assert.equal((await alice.json(`/api/tokens/${execTokRes.data.summary.id}`, { method: "DELETE" })).status, 200);
+    assert.equal((await alice.json(`/api/tokens/${fullTokRes.data.summary.id}`, { method: "DELETE" })).status, 200);
+  });
 });
 
 describe("Cloudron OIDC Authentication Flow", () => {

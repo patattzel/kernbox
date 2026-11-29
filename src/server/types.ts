@@ -2,12 +2,33 @@ export type DistroId = "alpine" | "debian" | "base";
 
 export type InstanceStatus = "stopped" | "starting" | "running" | "stopping" | "error";
 
+export type TokenScope = "read" | "exec" | "full";
+
 export interface AuthUser {
   id: string;
   username: string;
   name: string;
   email?: string;
-  authMode: "oidc" | "dev";
+  authMode: "oidc" | "dev" | "token";
+}
+
+export interface ApiTokenSummary {
+  id: string;
+  name: string;
+  prefix: string;
+  scope: TokenScope;
+  createdAt: string;
+  expiresAt: string | null;
+  lastUsedAt: string | null;
+}
+
+export interface ExecCommandResult {
+  stdout: string;
+  stderr: string;
+  exitCode: number | null;
+  durationMs: number;
+  timedOut: boolean;
+  truncated: boolean;
 }
 
 export interface InstanceMeta {

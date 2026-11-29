@@ -1,12 +1,23 @@
 export type DistroId = "alpine" | "debian" | "base";
 export type InstanceStatus = "stopped" | "starting" | "running" | "stopping" | "error";
+export type TokenScope = "read" | "exec" | "full";
 
 export interface AuthUser {
   id: string;
   username: string;
   name: string;
   email?: string;
-  authMode: "oidc" | "dev";
+  authMode: "oidc" | "dev" | "token";
+}
+
+export interface ApiTokenSummary {
+  id: string;
+  name: string;
+  prefix: string;
+  scope: TokenScope;
+  createdAt: string;
+  expiresAt: string | null;
+  lastUsedAt: string | null;
 }
 
 export interface AuthStatus {
@@ -297,5 +308,14 @@ export const api = {
     requestJson<{ ok: boolean }>(
       `/api/instances/${encodeURIComponent(id)}/secrets/${encodeURIComponent(name)}`,
       { method: "DELETE" }
-    )
+    ),
+
+  listTokens: () => requestJson<{ tokens: ApiTokenSummary[] }>("/api/tokens"),
+  createToken: (payload: { name: string; scope: TokenScope; ttlDays?: number | null }) =>
+    requestJson<{ token: string; summary: ApiTokenSummary }>("/api/tokens", {
+      method: "POST",
+      body: JSON.stringify(payload)
+    }),
+  revokeToken: (tokenId: string) =>
+    requestJson<{ ok: boolean }>(`/api/tokens/${encodeURIComponent(tokenId)}`, { method: "DELETE" })
 };

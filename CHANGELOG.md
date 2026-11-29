@@ -2,6 +2,18 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.8.0] - 2026-11-29
+
+### Added
+- **Scoped Personal Access Tokens (`kbx_...`)**:
+  - Create, inspect, and revoke per-user API tokens via the new **API** modal (sidebar footer & mobile action menu) with granular scopes (`read`, `exec`, `full`), optional expiration, last-used timestamps, and SHA-256 hashed storage (`/app/data/tokens.json`).
+  - Tokens are strictly prevented from minting/revoking tokens or reading/modifying encrypted secrets.
+- **Synchronous Command Execution API (`POST /api/instances/:id/exec`)**:
+  - Execute commands or shell scripts inside any VM (`shell`, `cwd`, `autoStart`, configurable `timeoutMs` up to 300s, 1 MiB output cap) and receive structured `{ exitCode, stdout, stderr, durationMs, timedOut, truncated }` JSON — ideal for n8n, iOS Shortcuts, CI scripts, and AI agents.
+- **Built-in Streamable HTTP MCP Server (`POST /mcp`) & OpenAPI 3.1 (`GET /api/openapi.json`)**:
+  - Exposes 10 scope-filtered MCP tools (`kernbox_list_instances`, `kernbox_create_instance`, `kernbox_start_instance`, `kernbox_stop_instance`, `kernbox_delete_instance`, `kernbox_exec`, `kernbox_list_files`, `kernbox_read_file`, `kernbox_write_file`, `kernbox_create_share`) directly to Claude, Antigravity, Cursor, or any MCP client with copy-ready JSON config and `curl` snippets in the UI.
+  - Bumped Service Worker cache to `kernbox-shell-v9`.
+
 ## [0.7.0] - 2026-11-29
 
 ### Added
