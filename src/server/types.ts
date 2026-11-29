@@ -47,8 +47,21 @@ export interface InstanceView extends InstanceMeta {
   errorMessage?: string;
   diskUsageBytes: number;
   workUsageBytes: number;
+  secretCount: number;
   terminals: TerminalTabSummary[];
   stats?: InstanceStatsView;
+}
+
+export interface SecretSummary {
+  name: string;
+  scope: "user" | "instance";
+  valueLength: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EffectiveSecretSummary extends SecretSummary {
+  source: "inherited" | "instance" | "override";
 }
 
 export interface DistroOption {

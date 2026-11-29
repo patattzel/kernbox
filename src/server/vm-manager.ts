@@ -1,11 +1,13 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
-import { createKernel, nodeFs, type Pty, type WorkerKernel } from "unkernel/node";
+import { createKernel, MemoryFs, nodeFs, type Pty, type WorkerKernel } from "unkernel/node";
 import type { WebSocket } from "ws";
 import type { AppConfig } from "./config.js";
+import { registerKernboxCompatCommand } from "./arm64-compat.js";
 import type { DistroManager } from "./distro-manager.js";
 import type { SafeWispServer } from "./safe-wisp.js";
+import type { SecretVault } from "./secrets.js";
 import type { InstanceStorage } from "./storage.js";
 import type { DistroId, InstanceMeta, InstanceStatus, InstanceView, TerminalTabSummary } from "./types.js";
 
@@ -168,6 +170,7 @@ interface RunningInstance {
   status: InstanceStatus;
   errorMessage?: string;
   vm: WorkerKernel | null;
+  secretsFs: MemoryFs;
   terminals: Map<string, TerminalSession>;
   nextTabNum: number;
   lastActivityMs: number;
@@ -180,14 +183,22 @@ export class VmManager {
   private readonly storage: InstanceStorage;
   private readonly distros: DistroManager;
   private readonly wisp: SafeWispServer;
+  private readonly secrets: SecretVault;
   private readonly runtime = new Map<string, RunningInstance>();
   private idleTimer: NodeJS.Timeout | null = null;
 
-  constructor(config: AppConfig, storage: InstanceStorage, distros: DistroManager, wisp: SafeWispServer) {
+  constructor(
+    config: AppConfig,
+    storage: InstanceStorage,
+    distros: DistroManager,
+    wisp: SafeWispServer,
+    secrets: SecretVault
+  ) {
     this.config = config;
     this.storage = storage;
     this.distros = distros;
     this.wisp = wisp;
+    this.secrets = secrets;
 
     if (this.config.idleTimeoutMs > 0) {
       this.idleTimer = setInterval(() => {
@@ -233,9 +244,10 @@ export class VmManager {
   private async toView(meta: InstanceMeta): Promise<InstanceView> {
     const rt = this.runtime.get(this.key(meta.userId, meta.id));
     const paths = this.storage.instancePaths(meta.userId, meta.id);
-    const [diskUsageBytes, workUsageBytes] = await Promise.all([
+    const [diskUsageBytes, workUsageBytes, secretCount] = await Promise.all([
       this.storage.allocatedFileBytes(paths.dataImgPath),
-      this.storage.dirUsageBytes(paths.workDir)
+      this.storage.dirUsageBytes(paths.workDir),
+      this.secrets.countEffectiveSecrets(meta.userId, meta.id)
     ]);
 
     let statsView: InstanceView["stats"];
@@ -264,6 +276,7 @@ export class VmManager {
       errorMessage: rt?.errorMessage,
       diskUsageBytes,
       workUsageBytes,
+      secretCount,
       terminals: rt ? [...rt.terminals.values()].map((t) => t.summary()) : [],
       stats: statsView
     };
@@ -368,6 +381,7 @@ export class VmManager {
       instanceId,
       status: "starting",
       vm: null,
+      secretsFs: new MemoryFs(),
       terminals: new Map(),
       nextTabNum: 1,
       lastActivityMs: Date.now()
@@ -406,8 +420,11 @@ export class VmManager {
           }
         });
 
-        // Explicitly mount /work over 9p and await completion before marking the VM ready
+        // Explicitly mount /work over 9p, RAM-only read-only /run/kernbox/secrets, and helper commands
         await vm.mount("/work", nodeFs(paths.workDir));
+        await this.populateSecretsFs(rt);
+        await vm.mount("/run/kernbox/secrets", rt.secretsFs, { readOnly: true });
+        await registerKernboxCompatCommand(vm);
 
         rt.vm = vm;
         rt.status = "running";
@@ -588,7 +605,35 @@ export class VmManager {
     const meta = await this.storage.readMeta(userId, instanceId);
     if (!meta) throw new Error("Instance not found");
     await this.stopInstance(userId, instanceId);
+    await this.secrets.deleteAllInstanceSecrets(userId, instanceId);
     await this.storage.deleteInstanceDir(userId, instanceId);
+  }
+
+  private async populateSecretsFs(rt: RunningInstance): Promise<void> {
+    const effective = await this.secrets.resolveEffectiveSecrets(rt.userId, rt.instanceId);
+    const existing = new Set(rt.secretsFs.list("/"));
+    for (const [name, value] of Object.entries(effective)) {
+      if (existing.has(name)) {
+        rt.secretsFs.rm(`/${name}`, { force: true });
+      }
+      rt.secretsFs.writeFile(`/${name}`, value, { mode: 0o400 });
+      existing.delete(name);
+    }
+    for (const stale of existing) {
+      rt.secretsFs.rm(`/${stale}`, { force: true });
+    }
+  }
+
+  /**
+   * Synchronizes updated user or instance secrets live into the RAM-only
+   * /run/kernbox/secrets MemoryFs mount of all matching running VMs.
+   */
+  async syncSecretsForUser(userId: string, instanceId?: string): Promise<void> {
+    for (const rt of this.runtime.values()) {
+      if (rt.userId !== userId || rt.status !== "running") continue;
+      if (instanceId && rt.instanceId !== instanceId) continue;
+      await this.populateSecretsFs(rt);
+    }
   }
 
   async getOrCreateTerminal(
@@ -637,11 +682,12 @@ export class VmManager {
     const meta = await this.storage.readMeta(userId, instanceId);
     const cols = Math.max(20, Math.min(400, size?.cols ?? 100));
     const rows = Math.max(5, Math.min(200, size?.rows ?? 30));
+    const secretEnv = await this.secrets.resolveEffectiveSecrets(userId, instanceId);
 
     const pty =
       meta?.distro === "base"
-        ? await rt.vm.spawn("/bin/sh", [], { cols, rows, term: "xterm-256color" })
-        : await rt.vm.spawn(undefined, undefined, { cols, rows, term: "xterm-256color" });
+        ? await rt.vm.spawn("/bin/sh", [], { cols, rows, term: "xterm-256color", env: secretEnv })
+        : await rt.vm.spawn(undefined, undefined, { cols, rows, term: "xterm-256color", env: secretEnv });
 
     const id = `tab-${crypto.randomBytes(4).toString("hex")}`;
     const title = `Shell ${rt.nextTabNum++}`;
@@ -677,7 +723,8 @@ export class VmManager {
       throw new Error("Instance is not running");
     }
     rt.lastActivityMs = Date.now();
-    const res = await rt.vm.exec(command, args);
+    const secretEnv = await this.secrets.resolveEffectiveSecrets(userId, instanceId);
+    const res = await rt.vm.exec(command, args, { env: secretEnv });
     return {
       stdout: typeof res.stdout === "string" ? res.stdout : Buffer.from(res.stdout).toString("utf8"),
       stderr: typeof res.stderr === "string" ? res.stderr : Buffer.from(res.stderr).toString("utf8"),

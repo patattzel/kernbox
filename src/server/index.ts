@@ -12,6 +12,7 @@ import { AuthService, type AuthenticatedRequest } from "./auth.js";
 import { loadConfig, type AppConfig } from "./config.js";
 import { DistroManager, isValidDistroId } from "./distro-manager.js";
 import { SafeWispServer } from "./safe-wisp.js";
+import { SecretVault } from "./secrets.js";
 import { InstanceStorage, isValidInstanceId } from "./storage.js";
 import { VmManager } from "./vm-manager.js";
 
@@ -20,6 +21,7 @@ export interface KernboxServerHandle {
   port: number;
   config: AppConfig;
   storage: InstanceStorage;
+  secrets: SecretVault;
   auth: AuthService;
   vmManager: VmManager;
   wisp: SafeWispServer;
@@ -36,6 +38,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
 
   const config: AppConfig = { ...loadConfig(), ...overrideConfig };
   const storage = new InstanceStorage(config.dataDir);
+  const secrets = new SecretVault(config.dataDir);
   const auth = new AuthService(config);
   const distros = new DistroManager(config);
   const wisp = new SafeWispServer({
@@ -44,7 +47,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
   });
   await wisp.start();
 
-  const vmManager = new VmManager(config, storage, distros, wisp);
+  const vmManager = new VmManager(config, storage, distros, wisp, secrets);
 
   const app = express();
   app.disable("x-powered-by");
@@ -101,6 +104,99 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
 
   api.get("/distros", (_req, res) => {
     res.json({ distros: distros.listDistros() });
+  });
+
+  // Encrypted per-user secret vault (write-only: plaintext values are NEVER returned over HTTP)
+  api.get("/secrets", async (req: AuthenticatedRequest, res) => {
+    try {
+      const list = await secrets.listUserSecrets(req.user!.id);
+      res.json({ secrets: list });
+    } catch (err) {
+      res.status(500).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.put("/secrets/:name", async (req: AuthenticatedRequest, res) => {
+    try {
+      const name = paramStr(req.params.name);
+      const summary = await secrets.setUserSecret(req.user!.id, name, req.body?.value);
+      await vmManager.syncSecretsForUser(req.user!.id);
+      res.json({ secret: summary });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.delete("/secrets/:name", async (req: AuthenticatedRequest, res) => {
+    try {
+      const name = paramStr(req.params.name);
+      await secrets.deleteUserSecret(req.user!.id, name);
+      await vmManager.syncSecretsForUser(req.user!.id);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.get("/instances/:id/secrets", async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    if (!isValidInstanceId(id)) {
+      res.status(400).json({ error: "Invalid instance ID" });
+      return;
+    }
+    const meta = await storage.readMeta(req.user!.id, id);
+    if (!meta) {
+      res.status(404).json({ error: "Instance not found" });
+      return;
+    }
+    try {
+      const list = await secrets.listInstanceSecrets(req.user!.id, id);
+      res.json({ secrets: list });
+    } catch (err) {
+      res.status(500).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.put("/instances/:id/secrets/:name", async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    if (!isValidInstanceId(id)) {
+      res.status(400).json({ error: "Invalid instance ID" });
+      return;
+    }
+    const meta = await storage.readMeta(req.user!.id, id);
+    if (!meta) {
+      res.status(404).json({ error: "Instance not found" });
+      return;
+    }
+    try {
+      const name = paramStr(req.params.name);
+      const summary = await secrets.setInstanceSecret(req.user!.id, id, name, req.body?.value);
+      await vmManager.syncSecretsForUser(req.user!.id, id);
+      res.json({ secret: summary });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.delete("/instances/:id/secrets/:name", async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    if (!isValidInstanceId(id)) {
+      res.status(400).json({ error: "Invalid instance ID" });
+      return;
+    }
+    const meta = await storage.readMeta(req.user!.id, id);
+    if (!meta) {
+      res.status(404).json({ error: "Instance not found" });
+      return;
+    }
+    try {
+      const name = paramStr(req.params.name);
+      await secrets.deleteInstanceSecret(req.user!.id, id, name);
+      await vmManager.syncSecretsForUser(req.user!.id, id);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
   });
 
   api.get("/instances", async (req: AuthenticatedRequest, res) => {
@@ -341,7 +437,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
 
   api.put(
     "/instances/:id/files/upload",
-    express.raw({ type: "*/*", limit: config.maxUploadBytes }),
+    express.raw({ type: () => true, limit: config.maxUploadBytes }),
     async (req: AuthenticatedRequest, res) => {
       const id = paramStr(req.params.id);
       if (!isValidInstanceId(id)) {
@@ -618,7 +714,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     await new Promise<void>((resolve) => server.close(() => resolve()));
   };
 
-  return { server, port: actualPort, config, storage, auth, vmManager, wisp, close };
+  return { server, port: actualPort, config, storage, secrets, auth, vmManager, wisp, close };
 }
 
 function isAllowedOrigin(origin: string, hostHeader: string | undefined, appOrigin: string): boolean {

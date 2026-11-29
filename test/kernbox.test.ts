@@ -7,6 +7,7 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { WebSocket } from "ws";
+import { patchElf64Buffer } from "../src/server/arm64-compat.js";
 import { createKernboxServer, type KernboxServerHandle } from "../src/server/index.js";
 import { isBlockedIp, SafeWispServer } from "../src/server/safe-wisp.js";
 
@@ -479,6 +480,152 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
 
     const checkOverlay = await handle.vmManager.execInInstance("dev:alice-alpine", instId, "cat", ["/etc/kernbox-marker"]);
     assert.equal(checkOverlay.stdout.trim(), "kernbox-alpine-ok");
+
+    assert.equal((await alice.json(`/api/instances/${instId}`, { method: "DELETE" })).status, 200);
+  });
+
+  it("encrypts per-user & instance secrets with AES-256-GCM, injects RAM-only into VM env + /run/kernbox/secrets, and isolates users", async () => {
+    const alice = new CookieClient(baseUrl);
+    const bob = new CookieClient(baseUrl);
+    await alice.json("/auth/dev-login", { method: "POST", body: JSON.stringify({ username: "alice-sec" }) });
+    await bob.json("/auth/dev-login", { method: "POST", body: JSON.stringify({ username: "bob-sec" }) });
+
+    // 1. Set global user secret for Alice (write-only API must never return plaintext)
+    const setGlobal = await alice.json<{ secret: { name: string; valueLength: number; value?: string } }>("/api/secrets/GLOBAL_TOKEN", {
+      method: "PUT",
+      body: JSON.stringify({ value: "super-secret-global-123" })
+    });
+    assert.equal(setGlobal.status, 200);
+    assert.equal(setGlobal.data.secret.name, "GLOBAL_TOKEN");
+    assert.equal(setGlobal.data.secret.value, undefined);
+
+    // Reserved env names must be rejected
+    const badName = await alice.json("/api/secrets/LD_PRELOAD", {
+      method: "PUT",
+      body: JSON.stringify({ value: "/evil.so" })
+    });
+    assert.equal(badName.status, 400);
+
+    // Verify encrypted vault on disk does NOT contain plaintext
+    const vaultRaw = await fsp.readFile(
+      path.join(handle.config.dataDir, "users", path.basename(path.dirname(handle.storage.userInstancesDir("dev:alice-sec"))), "secrets.enc.json"),
+      "utf8"
+    );
+    assert.equal(vaultRaw.includes("super-secret-global-123"), false, "Plaintext secret must never be stored on disk");
+
+    // Bob must see 0 secrets
+    const bobSecrets = await bob.json<{ secrets: unknown[] }>("/api/secrets");
+    assert.equal(bobSecrets.data.secrets.length, 0);
+
+    // 2. Start an instance for Alice and verify $GLOBAL_TOKEN + /run/kernbox/secrets/GLOBAL_TOKEN
+    const created = await alice.json<{ instance: { id: string; secretCount: number } }>("/api/instances", {
+      method: "POST",
+      body: JSON.stringify({ name: "sec-box", distro: "base", memoryMiB: 128, cpus: 1, network: false, autoStart: true })
+    });
+    assert.equal(created.status, 201);
+    const instId = created.data.instance.id;
+    assert.equal(created.data.instance.secretCount, 1);
+
+    const checkEnv = await handle.vmManager.execInInstance("dev:alice-sec", instId, "sh", [
+      "-c",
+      'printf "%s|%s" "$GLOBAL_TOKEN" "$(cat /run/kernbox/secrets/GLOBAL_TOKEN)"'
+    ]);
+    assert.equal(checkEnv.stdout, "super-secret-global-123|super-secret-global-123");
+
+    // 3. Set instance-level override & live-verify /run/kernbox/secrets updates within 9p's 1s cache TTL
+    const setOverride = await alice.json(`/api/instances/${instId}/secrets/GLOBAL_TOKEN`, {
+      method: "PUT",
+      body: JSON.stringify({ value: "instance-override-999" })
+    });
+    assert.equal(setOverride.status, 200);
+    await new Promise((r) => setTimeout(r, 1100));
+
+    const checkLive = await handle.vmManager.execInInstance("dev:alice-sec", instId, "sh", [
+      "-c",
+      'printf "%s|%s" "$GLOBAL_TOKEN" "$(cat /run/kernbox/secrets/GLOBAL_TOKEN)"'
+    ]);
+    assert.equal(checkLive.stdout, "instance-override-999|instance-override-999");
+
+    // Read-only enforcement: guest cannot modify /run/kernbox/secrets
+    const roAttempt = await handle.vmManager.execInInstance("dev:alice-sec", instId, "sh", [
+      "-c",
+      "echo tampered > /run/kernbox/secrets/GLOBAL_TOKEN 2>&1 || echo READONLY_OK"
+    ]);
+    assert.ok(roAttempt.stdout.includes("READONLY_OK"));
+
+    // Cleanup
+    assert.equal((await alice.json(`/api/instances/${instId}`, { method: "DELETE" })).status, 200);
+    assert.equal((await alice.json("/api/secrets/GLOBAL_TOKEN", { method: "DELETE" })).status, 200);
+  });
+
+  it("rewrites ARMv8.3 LDAPR to ARMv8.0 LDAR via patchElf64Buffer and built-in kernbox-compat guest command", async () => {
+    // Build a minimal valid synthetic ELF64 aarch64 binary with one SHF_EXECINSTR section containing LDAPR
+    // + one non-exec .rodata section containing the same 4 bytes (must NOT be modified!)
+    const elf = Buffer.alloc(64 + 16 + 16 + 3 * 64);
+    elf[0] = 0x7f; elf[1] = 0x45; elf[2] = 0x4c; elf[3] = 0x46; // \x7fELF
+    elf[4] = 2; // ELFCLASS64
+    elf[5] = 1; // ELFDATA2LSB
+    elf.writeUInt16LE(183, 18); // EM_AARCH64
+    const shoff = 64 + 16 + 16;
+    elf.writeBigUInt64LE(BigInt(shoff), 40);
+    elf.writeUInt16LE(64, 58); // e_shentsize
+    elf.writeUInt16LE(3, 60);  // e_shnum
+
+    // .text at offset 64, size 16: ldapr w8, [x0] (0xb8bfc008), ldapr x1, [x2] (0xf8bfc041), nop (0xd503201f)
+    elf.writeUInt32LE(0xb8bfc008, 64);
+    elf.writeUInt32LE(0xf8bfc041, 68);
+    elf.writeUInt32LE(0xd503201f, 72);
+    // .rodata at offset 80, size 16: same bytes 0xb8bfc008 must remain untouched!
+    elf.writeUInt32LE(0xb8bfc008, 80);
+
+    // Section 1 (.text): SHF_EXECINSTR (0x4), offset 64, size 16
+    elf.writeBigUInt64LE(0x6n, shoff + 64 + 8);
+    elf.writeBigUInt64LE(64n, shoff + 64 + 24);
+    elf.writeBigUInt64LE(16n, shoff + 64 + 32);
+    // Section 2 (.rodata): SHF_ALLOC (0x2), offset 80, size 16
+    elf.writeBigUInt64LE(0x2n, shoff + 128 + 8);
+    elf.writeBigUInt64LE(80n, shoff + 128 + 24);
+    elf.writeBigUInt64LE(16n, shoff + 128 + 32);
+
+    const copy = Buffer.from(elf);
+    const summary = patchElf64Buffer(copy);
+    assert.equal(summary.patched, 2);
+    assert.equal(copy.readUInt32LE(64), 0x88dffc08); // ldar w8, [x0]
+    assert.equal(copy.readUInt32LE(68), 0xc8dffc41); // ldar x1, [x2]
+    assert.equal(copy.readUInt32LE(72), 0xd503201f); // nop untouched
+    assert.equal(copy.readUInt32LE(80), 0xb8bfc008); // .rodata untouched
+
+    // Also test live `kernbox-compat` command inside an actual running Alpine VM
+    const alice = new CookieClient(baseUrl);
+    await alice.json("/auth/dev-login", { method: "POST", body: JSON.stringify({ username: "alice-compat" }) });
+    const created = await alice.json<{ instance: { id: string } }>("/api/instances", {
+      method: "POST",
+      body: JSON.stringify({ name: "compat-box", distro: "alpine", memoryMiB: 192, cpus: 1, network: false, autoStart: true })
+    });
+    const instId = created.data.instance.id;
+
+    // Upload the synthetic unpatched ELF into /work/test.elf and run `kernbox-compat /work/test.elf`
+    const up = await alice.fetch(`/api/instances/${instId}/files/upload?path=test.elf`, {
+      method: "PUT",
+      body: elf
+    });
+    assert.equal(up.status, 201);
+
+    const runCompat = await handle.vmManager.execInInstance("dev:alice-compat", instId, "kernbox-compat", ["/work/test.elf"]);
+    assert.equal(runCompat.exitCode, 0, `kernbox-compat failed: ${runCompat.stderr}`);
+    assert.ok(runCompat.stdout.includes("patched 2 ARMv8.3 LDAPR instructions"), runCompat.stdout);
+
+    // Download patched binary and verify exact bytes
+    const dl = await alice.fetch(`/api/instances/${instId}/files/download?path=test.elf`);
+    const patchedBuf = Buffer.from(await dl.arrayBuffer());
+    assert.equal(patchedBuf.readUInt32LE(64), 0x88dffc08);
+    assert.equal(patchedBuf.readUInt32LE(68), 0xc8dffc41);
+    assert.equal(patchedBuf.readUInt32LE(80), 0xb8bfc008);
+
+    // Idempotent second run reports 0 instructions
+    const runAgain = await handle.vmManager.execInInstance("dev:alice-compat", instId, "kernbox-compat", ["/work/test.elf"]);
+    assert.equal(runAgain.exitCode, 0);
+    assert.ok(runAgain.stdout.includes("already ARMv8.0-A compatible"));
 
     assert.equal((await alice.json(`/api/instances/${instId}`, { method: "DELETE" })).status, 200);
   });

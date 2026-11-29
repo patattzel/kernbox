@@ -27,6 +27,10 @@ export MAX_UPLOAD_MB=50
 
 # Block private/loopback/Cloudron-internal IPs from guest outbound networking (recommended: false)
 export ALLOW_PRIVATE_NETWORK=false
+
+# Optional 64-char hex master key for the AES-256-GCM per-user secret vault.
+# If unset, Kernbox generates and persists /app/data/.secrets-master-key (mode 0600).
+# export SECRETS_MASTER_KEY=""
 EOF
 fi
 

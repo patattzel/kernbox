@@ -63,8 +63,21 @@ export interface InstanceView {
   errorMessage?: string;
   diskUsageBytes: number;
   workUsageBytes: number;
+  secretCount: number;
   terminals: TerminalTabSummary[];
   stats?: InstanceStatsView;
+}
+
+export interface SecretSummary {
+  name: string;
+  scope: "user" | "instance";
+  valueLength: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EffectiveSecretSummary extends SecretSummary {
+  source: "inherited" | "instance" | "override";
 }
 
 export interface DistroOption {
@@ -199,5 +212,30 @@ export const api = {
       { method: "DELETE" }
     ),
   downloadUrl: (id: string, relPath: string) =>
-    `/api/instances/${encodeURIComponent(id)}/files/download?path=${encodeURIComponent(relPath)}`
+    `/api/instances/${encodeURIComponent(id)}/files/download?path=${encodeURIComponent(relPath)}`,
+
+  listUserSecrets: () => requestJson<{ secrets: SecretSummary[] }>("/api/secrets"),
+  setUserSecret: (name: string, value: string) =>
+    requestJson<{ secret: SecretSummary }>(`/api/secrets/${encodeURIComponent(name)}`, {
+      method: "PUT",
+      body: JSON.stringify({ value })
+    }),
+  deleteUserSecret: (name: string) =>
+    requestJson<{ ok: boolean }>(`/api/secrets/${encodeURIComponent(name)}`, { method: "DELETE" }),
+
+  listInstanceSecrets: (id: string) =>
+    requestJson<{ secrets: EffectiveSecretSummary[] }>(`/api/instances/${encodeURIComponent(id)}/secrets`),
+  setInstanceSecret: (id: string, name: string, value: string) =>
+    requestJson<{ secret: SecretSummary }>(
+      `/api/instances/${encodeURIComponent(id)}/secrets/${encodeURIComponent(name)}`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ value })
+      }
+    ),
+  deleteInstanceSecret: (id: string, name: string) =>
+    requestJson<{ ok: boolean }>(
+      `/api/instances/${encodeURIComponent(id)}/secrets/${encodeURIComponent(name)}`,
+      { method: "DELETE" }
+    )
 };

@@ -2,6 +2,13 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.3.0] - 2026-11-29
+
+### Added
+- **Encrypted Per-User Secret Vault**: AES-256-GCM encryption with HKDF-SHA256 per-user key derivation and AAD authentication (`/app/data/users/<uid>/secrets.enc.json`), write-only UI with global + per-instance overrides, bulk `.env` paste import, and RAM-only injection into shells (`$ENV_VAR`) and live read-only `/run/kernbox/secrets/<NAME>` (`MemoryFs`).
+- **ARMv8.3 Binary Compatibility Command (`kernbox-compat`)**: Built-in streaming host command inside every VM that rewrites ARMv8.3-A `FEAT_LRCPC` (`ldapr`/`ldaprb`/`ldaprh`) instructions in aarch64 ELF binaries to ARMv8.0-A (`ldar`/`ldarb`/`ldarh`) in-place, enabling prebuilt binaries such as Google's Antigravity CLI (`agy`) to run cleanly on Alpine/Debian inside `unkernel`.
+- **Documentation & Visual Polish**: Expanded `README.md` with Use Cases and live UI screenshots (`docs/screenshot.png`, `docs/screenshot-secrets.png`), plus dark custom scrollbars for `xterm.js`.
+
 ## [0.2.0] - 2026-11-28
 
 ### Added & Improved

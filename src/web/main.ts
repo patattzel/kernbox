@@ -11,7 +11,9 @@ import {
   type AuthStatus,
   type DistroId,
   type DistroOption,
+  type EffectiveSecretSummary,
   type InstanceView,
+  type SecretSummary,
   type UserLimits,
   type WorkFileEntry
 } from "./api";
@@ -37,7 +39,9 @@ interface AppState {
   files: WorkFileEntry[];
   filesLoading: boolean;
   searchOpen: boolean;
-  modal: null | "create" | "reset" | "preview" | "rename";
+  modal: null | "create" | "reset" | "preview" | "rename" | "user-secrets" | "instance-secrets";
+  userSecrets: SecretSummary[];
+  instanceSecrets: EffectiveSecretSummary[];
   busyAction: string | null;
 }
 
@@ -56,6 +60,8 @@ const state: AppState = {
   filesLoading: false,
   searchOpen: false,
   modal: null,
+  userSecrets: [],
+  instanceSecrets: [],
   busyAction: null
 };
 
@@ -984,6 +990,182 @@ function renderModal(): void {
         toast(err instanceof Error ? err.message : String(err), "error");
       }
     });
+  } else if (state.modal === "user-secrets" || (state.modal === "instance-secrets" && inst)) {
+    const isInstanceScope = state.modal === "instance-secrets" && inst !== null;
+    const rowsHtml = isInstanceScope
+      ? state.instanceSecrets.length === 0
+        ? `<div style="padding:14px;color:var(--text-muted);text-align:center;font-size:12.5px;">No secrets configured yet for this instance.</div>`
+        : state.instanceSecrets
+            .map((s) => {
+              const badgeCls =
+                s.source === "inherited" ? "badge-muted" : s.source === "override" ? "badge-debian" : "badge-alpine";
+              return `
+                <div class="secret-row">
+                  <div>
+                    <div class="secret-key">${escapeHtml(s.name)}</div>
+                    <div class="secret-meta">•••••••• (${s.valueLength} B) · <span class="badge ${badgeCls}">${s.source}</span></div>
+                  </div>
+                  <div style="display:flex;gap:6px;">
+                    <button type="button" class="btn btn-sm secret-edit-btn" data-name="${escapeHtml(s.name)}">
+                      ${s.source === "inherited" ? "Override" : "Rotate"}
+                    </button>
+                    ${
+                      s.source !== "inherited"
+                        ? `<button type="button" class="btn btn-danger btn-sm secret-del-btn" data-name="${escapeHtml(s.name)}">Remove</button>`
+                        : ""
+                    }
+                  </div>
+                </div>
+              `;
+            })
+            .join("")
+      : state.userSecrets.length === 0
+        ? `<div style="padding:14px;color:var(--text-muted);text-align:center;font-size:12.5px;">No global user secrets yet. Add API keys or tokens once to share them across all your playgrounds.</div>`
+        : state.userSecrets
+            .map(
+              (s) => `
+              <div class="secret-row">
+                <div>
+                  <div class="secret-key">${escapeHtml(s.name)}</div>
+                  <div class="secret-meta">•••••••• (${s.valueLength} B) · global</div>
+                </div>
+                <div style="display:flex;gap:6px;">
+                  <button type="button" class="btn btn-sm secret-edit-btn" data-name="${escapeHtml(s.name)}">Rotate</button>
+                  <button type="button" class="btn btn-danger btn-sm secret-del-btn" data-name="${escapeHtml(s.name)}">Delete</button>
+                </div>
+              </div>
+            `
+            )
+            .join("");
+
+    layer.innerHTML = `
+      <div class="modal-backdrop" id="modal-backdrop">
+        <div class="modal modal-wide">
+          <h3>${isInstanceScope ? `Secrets — ${escapeHtml(inst!.name)}` : "Encrypted Secret Vault (All Instances)"}</h3>
+          <p style="color:var(--text-secondary);font-size:12.5px;margin:0 0 8px;">
+            Stored encrypted with <strong>AES-256-GCM</strong> per user and never readable back in the UI.
+            Injected RAM-only as <code>$SECRET_NAME</code> (new shells) and live read-only files at <code>/run/kernbox/secrets/&lt;NAME&gt;</code> — never written to <code>kwdata.img</code>.
+          </p>
+          <div class="secret-list">${rowsHtml}</div>
+          <form id="secret-form">
+            <div style="display:grid;grid-template-columns:1fr 1.3fr;gap:10px;">
+              <div class="field" style="margin-bottom:8px;">
+                <label for="secret-name">Secret Name</label>
+                <input id="secret-name" class="input" type="text" required placeholder="OPENAI_API_KEY" style="font-family:var(--font-mono);" />
+              </div>
+              <div class="field" style="margin-bottom:8px;">
+                <label for="secret-value">Secret Value (write-only)</label>
+                <input id="secret-value" class="input" type="password" required placeholder="sk-..." autocomplete="off" />
+              </div>
+            </div>
+            <div style="display:flex;justify-content:flex-end;gap:8px;margin-bottom:14px;">
+              <button type="submit" class="btn btn-primary btn-sm" id="secret-save-btn">Save Secret</button>
+            </div>
+          </form>
+          <details style="border-top:1px solid var(--border);padding-top:10px;">
+            <summary style="cursor:pointer;font-size:12.5px;color:var(--text-secondary);">Bulk import from .env snippet</summary>
+            <div class="field" style="margin-top:8px;">
+              <textarea id="secret-env-paste" class="input" placeholder="GITHUB_TOKEN=ghp_...&#10;OPENAI_API_KEY=sk-..."></textarea>
+            </div>
+            <button type="button" class="btn btn-sm" id="secret-env-import">Import .env Lines</button>
+          </details>
+          <div class="modal-actions">
+            <button type="button" class="btn" id="modal-cancel">Close</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    layer.querySelector("#modal-cancel")?.addEventListener("click", () => {
+      state.modal = null;
+      renderModal();
+    });
+
+    layer.querySelectorAll<HTMLButtonElement>(".secret-edit-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const nameInput = document.getElementById("secret-name") as HTMLInputElement;
+        const valInput = document.getElementById("secret-value") as HTMLInputElement;
+        nameInput.value = btn.dataset.name || "";
+        valInput.value = "";
+        valInput.focus();
+      });
+    });
+
+    layer.querySelectorAll<HTMLButtonElement>(".secret-del-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const name = btn.dataset.name || "";
+        if (!window.confirm(`Remove secret "${name}"?`)) return;
+        try {
+          if (isInstanceScope) {
+            await api.deleteInstanceSecret(inst!.id, name);
+            state.instanceSecrets = (await api.listInstanceSecrets(inst!.id)).secrets;
+          } else {
+            await api.deleteUserSecret(name);
+            state.userSecrets = (await api.listUserSecrets()).secrets;
+          }
+          await refreshInstances(false);
+          renderModal();
+          toast(`Removed ${name}`, "success");
+        } catch (err) {
+          toast(err instanceof Error ? err.message : String(err), "error");
+        }
+      });
+    });
+
+    layer.querySelector("#secret-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const nameInput = document.getElementById("secret-name") as HTMLInputElement;
+      const valInput = document.getElementById("secret-value") as HTMLInputElement;
+      const name = nameInput.value.trim().toUpperCase();
+      const value = valInput.value;
+      try {
+        if (isInstanceScope) {
+          await api.setInstanceSecret(inst!.id, name, value);
+          state.instanceSecrets = (await api.listInstanceSecrets(inst!.id)).secrets;
+        } else {
+          await api.setUserSecret(name, value);
+          state.userSecrets = (await api.listUserSecrets()).secrets;
+        }
+        await refreshInstances(false);
+        renderModal();
+        toast(`Saved ${name} (live in /run/kernbox/secrets/${name})`, "success");
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), "error");
+      }
+    });
+
+    layer.querySelector("#secret-env-import")?.addEventListener("click", async () => {
+      const textarea = document.getElementById("secret-env-paste") as HTMLTextAreaElement;
+      const lines = textarea.value.split(/\r?\n/);
+      let imported = 0;
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        if (!line || line.startsWith("#")) continue;
+        const cleaned = line.startsWith("export ") ? line.slice(7).trim() : line;
+        const eq = cleaned.indexOf("=");
+        if (eq <= 0) continue;
+        const key = cleaned.slice(0, eq).trim().toUpperCase();
+        let val = cleaned.slice(eq + 1).trim();
+        if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+          val = val.slice(1, -1);
+        }
+        if (!key || !val) continue;
+        try {
+          if (isInstanceScope) await api.setInstanceSecret(inst!.id, key, val);
+          else await api.setUserSecret(key, val);
+          imported++;
+        } catch (err) {
+          toast(`${key}: ${err instanceof Error ? err.message : String(err)}`, "error");
+        }
+      }
+      if (imported > 0) {
+        if (isInstanceScope) state.instanceSecrets = (await api.listInstanceSecrets(inst!.id)).secrets;
+        else state.userSecrets = (await api.listUserSecrets()).secrets;
+        await refreshInstances(false);
+        renderModal();
+        toast(`Imported ${imported} secret${imported === 1 ? "" : "s"}`, "success");
+      }
+    });
   }
 
   layer.querySelector("#modal-backdrop")?.addEventListener("click", (e) => {
@@ -1122,8 +1304,18 @@ function renderApp(connectIfRunning: boolean): void {
       <div class="user-name">${escapeHtml(user.name)}</div>
       <div class="user-sub">${escapeHtml(user.authMode === "oidc" ? state.auth.providerName : "Local Dev")} · @${escapeHtml(user.username)}</div>
     </div>
+    <button class="btn-ghost btn-sm" id="btn-user-secrets" title="Encrypted Secret Vault">Secrets</button>
     <button class="btn-ghost btn-sm" id="btn-logout" title="Sign out">Out</button>
   `;
+  document.getElementById("btn-user-secrets")!.addEventListener("click", async () => {
+    try {
+      state.userSecrets = (await api.listUserSecrets()).secrets;
+      state.modal = "user-secrets";
+      renderModal();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), "error");
+    }
+  });
   document.getElementById("btn-logout")!.addEventListener("click", () => void handleLogout());
 
   // Topbar + Tabs + Terminal Stage
@@ -1191,6 +1383,7 @@ function renderApp(connectIfRunning: boolean): void {
           : `<button class="btn btn-primary btn-sm" id="act-start" ${isBusy ? "disabled" : ""}>Start</button>`
       }
       <button class="btn btn-sm" id="act-files">${state.filesOpen ? "Hide /work" : "/work Files"}</button>
+      <button class="btn btn-sm" id="act-secrets">Secrets${inst.secretCount > 0 ? ` (${inst.secretCount})` : ""}</button>
       <button class="btn btn-sm" id="act-clone" ${isBusy ? "disabled" : ""}>Clone</button>
       <button class="btn btn-sm" id="act-rename" ${isBusy ? "disabled" : ""}>Settings</button>
       <button class="btn btn-sm" id="act-reset" ${isBusy ? "disabled" : ""}>Reset OS</button>
@@ -1214,6 +1407,15 @@ function renderApp(connectIfRunning: boolean): void {
   document.getElementById("act-reset")?.addEventListener("click", () => {
     state.modal = "reset";
     renderModal();
+  });
+  document.getElementById("act-secrets")?.addEventListener("click", async () => {
+    try {
+      state.instanceSecrets = (await api.listInstanceSecrets(inst.id)).secrets;
+      state.modal = "instance-secrets";
+      renderModal();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), "error");
+    }
   });
   document.getElementById("act-files")?.addEventListener("click", () => {
     state.filesOpen = !state.filesOpen;
