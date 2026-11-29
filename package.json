@@ -1,6 +1,6 @@
 {
   "name": "kernbox",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "description": "Multi-user personal Linux playgrounds powered by unkernel, packaged as a Cloudron community app.",
   "license": "MIT",
   "type": "module",

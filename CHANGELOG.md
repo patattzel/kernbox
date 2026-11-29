@@ -2,6 +2,13 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.9.0] - 2026-11-29
+
+### Improved
+- **Sleek Single-Row Topbar & Popover Menu**: Consolidated 11 wrapping topbar buttons and 7 multi-row stat pills into a clean, single-row 52px header (`Start/Stop`, `/work`, `Preview`, `⚡`, and a floating `⋯` dropdown popover for Restart, Settings, Secrets, Clone, Export, Reset OS, and Delete) with subtle inline telemetry & compact flag chips (`∞`, `↻`, `⚡`, `🌐`) so instance titles never truncate and the terminal gains ~100px of extra height on tablets and laptops.
+- **Uncluttered Sidebar Header & 2-Row Footer**: Prevented `+ New` from wrapping across two lines, moved `⬆ Import` into the Instances section bar, and redesigned the sidebar footer into a 2-row layout (`🔑 Secrets` + `🔌 API / MCP` toolbar above the full-width user profile row) so usernames are never squashed.
+- **Extra-Keys Toggle (`⌨`) & Responsive Token Form**: Added a `⌨` toggle button in the terminal tabbar so iPad/tablet users with hardware keyboards (or desktop users) can toggle the extra-keys bar anytime, and made the API token creation form responsive on narrow screens. Bumped Service Worker cache to `kernbox-shell-v10`.
+
 ## [0.8.0] - 2026-11-29
 
 ### Added

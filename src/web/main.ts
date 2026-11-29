@@ -84,6 +84,7 @@ interface AppState {
   filesLoading: boolean;
   searchOpen: boolean;
   sidebarOpen: boolean;
+  moreMenuOpen: boolean;
   keybarVisible: boolean;
   ctrlArmed: boolean;
   altArmed: boolean;
@@ -129,6 +130,7 @@ const state: AppState = {
   filesLoading: false,
   searchOpen: false,
   sidebarOpen: false,
+  moreMenuOpen: false,
   keybarVisible: isMobileViewport() || window.matchMedia("(pointer: coarse)").matches,
   ctrlArmed: false,
   altArmed: false,
@@ -1592,7 +1594,7 @@ function renderModal(): void {
           <div class="secret-list" style="margin:0 0 14px;">${tokensHtml}</div>
 
           <form id="token-create-form" style="border-top:1px solid var(--border);padding-top:12px;">
-            <div style="display:grid;grid-template-columns:1.3fr 1fr 0.9fr;gap:8px;margin-bottom:10px;">
+            <div class="token-create-grid">
               <div class="field" style="margin:0;">
                 <label for="tok-name">Token Name</label>
                 <input id="tok-name" class="input" type="text" required maxlength="64" placeholder="e.g. Antigravity MCP" />
@@ -1993,20 +1995,19 @@ function ensureWorkspaceShell(): void {
         <div class="sidebar-header">
           <div class="brand-lockup" style="gap:9px;">
             ${BRAND_SVG}
-            <div>
-              <div class="brand-title" style="font-size:16px;">Kernbox</div>
-              <div class="brand-subtitle" style="font-size:11px;">Linux Playgrounds</div>
-            </div>
+            <div class="brand-title" style="font-size:16px;">Kernbox</div>
           </div>
           <div style="display:flex;gap:5px;align-items:center;">
-            <button class="btn btn-sm" id="btn-import-instance" title="Import .kernbox.tar.gz">Import</button>
             <button class="btn btn-primary btn-sm" id="btn-new-instance">+ New</button>
             <button class="btn-ghost btn-sm mobile-only" id="btn-close-sidebar" title="Close menu">✕</button>
           </div>
         </div>
         <div class="sidebar-section-title">
-          <span>Your Instances</span>
-          <span id="instance-quota"></span>
+          <span>Instances</span>
+          <div class="sidebar-section-actions">
+            <span id="instance-quota"></span>
+            <button class="sidebar-mini-btn" id="btn-import-instance" title="Import .kernbox.tar.gz">⬆ Import</button>
+          </div>
         </div>
         <div class="instance-list" id="instance-list"></div>
         <div class="sidebar-footer" id="sidebar-footer"></div>
@@ -2251,18 +2252,22 @@ function renderApp(connectIfRunning: boolean): void {
     });
   }
 
-  // Sidebar footer
+  // Sidebar footer (2-row layout so full username is never squashed)
   const user = state.auth.user!;
   const footerEl = document.getElementById("sidebar-footer")!;
   footerEl.innerHTML = `
-    <div class="avatar">${escapeHtml(initials(user.name))}</div>
-    <div class="user-info">
-      <div class="user-name">${escapeHtml(user.name)}</div>
-      <div class="user-sub">${escapeHtml(user.authMode === "oidc" ? state.auth.providerName : "Local Dev")} · @${escapeHtml(user.username)}</div>
+    <div class="sidebar-footer-tools">
+      <button class="sidebar-tool-btn" id="btn-user-secrets" title="Encrypted Secret Vault">🔑 Secrets</button>
+      <button class="sidebar-tool-btn" id="btn-api-tokens" title="REST API Tokens & MCP">🔌 API / MCP</button>
     </div>
-    <button class="btn-ghost btn-sm" id="btn-api-tokens" title="REST API Tokens & MCP">API</button>
-    <button class="btn-ghost btn-sm" id="btn-user-secrets" title="Encrypted Secret Vault">Secrets</button>
-    <button class="btn-ghost btn-sm" id="btn-logout" title="Sign out">Out</button>
+    <div class="sidebar-footer-user">
+      <div class="avatar">${escapeHtml(initials(user.name))}</div>
+      <div class="user-info">
+        <div class="user-name">${escapeHtml(user.name)}</div>
+        <div class="user-sub">${escapeHtml(user.authMode === "oidc" ? state.auth.providerName : "Local Dev")} · @${escapeHtml(user.username)}</div>
+      </div>
+      <button class="btn-ghost btn-sm" id="btn-logout" title="Sign out">Out</button>
+    </div>
   `;
   document.getElementById("btn-api-tokens")!.addEventListener("click", async () => {
     setSidebarOpen(false);
@@ -2332,41 +2337,53 @@ function renderApp(connectIfRunning: boolean): void {
 
   const isRunning = inst.status === "running";
   const isBusy = state.busyAction !== null || inst.status === "starting" || inst.status === "stopping";
+  const metaSummaryParts = [
+    `${inst.cpus} vCPU · ${inst.memoryMiB} MiB`,
+    `${formatBytes(inst.diskUsageBytes + inst.workUsageBytes)}`,
+    inst.stats ? `up ${formatUptime(inst.stats.uptimeMs)}` : inst.network ? "net" : "offline"
+  ];
 
   topbarEl.innerHTML = `
     <div class="topbar-left">
       <button class="btn btn-sm mobile-only" id="btn-open-sidebar" title="Switch instance">☰</button>
       <span class="status-dot ${inst.status}"></span>
-      <span class="active-title">${escapeHtml(inst.name)}</span>
+      <span class="active-title" title="${escapeHtml(inst.name)}">${escapeHtml(inst.name)}</span>
       <span class="badge badge-${inst.distro}">${inst.distro}</span>
-      <div class="stat-pills">
-        <span class="stat-pill">${inst.cpus} vCPU · ${inst.memoryMiB} MiB</span>
-        <span class="stat-pill">OS ${formatBytes(inst.diskUsageBytes)}</span>
-        <span class="stat-pill">/work ${formatBytes(inst.workUsageBytes)}</span>
-        ${inst.stats ? `<span class="stat-pill">JIT ${inst.stats.jitCompiled} · up ${formatUptime(inst.stats.uptimeMs)}</span>` : ""}
-        ${inst.network ? `<span class="stat-pill">net on</span>` : `<span class="stat-pill">offline</span>`}
-        ${inst.keepAlive ? `<span class="stat-pill" title="Idle auto-stop disabled">∞ always on</span>` : ""}
-        ${inst.autoStartOnBoot ? `<span class="stat-pill" title="Starts automatically on app restart">↻ auto-boot</span>` : ""}
-        ${inst.startupCommand ? `<span class="stat-pill" title="Startup command: ${escapeHtml(inst.startupCommand)}">⚡ startup</span>` : ""}
-        ${inst.publicShareCount > 0 ? `<span class="stat-pill" style="color:var(--accent);">🌐 ${inst.publicShareCount} public</span>` : ""}
+      <span class="topbar-meta" title="OS ${formatBytes(inst.diskUsageBytes)} · /work ${formatBytes(inst.workUsageBytes)}${inst.stats ? ` · JIT ${inst.stats.jitCompiled}` : ""}">${escapeHtml(metaSummaryParts.join(" · "))}</span>
+      <div class="topbar-flags">
+        ${inst.keepAlive ? `<span class="flag-chip accent" title="Keep running (idle auto-stop disabled)">∞</span>` : ""}
+        ${inst.autoStartOnBoot ? `<span class="flag-chip green" title="Auto-starts on Cloudron/app restart">↻</span>` : ""}
+        ${inst.startupCommand ? `<span class="flag-chip" title="Startup command: ${escapeHtml(inst.startupCommand)}">⚡</span>` : ""}
+        ${inst.publicShareCount > 0 ? `<span class="flag-chip accent" title="${inst.publicShareCount} active public share link(s)">🌐 ${inst.publicShareCount}</span>` : ""}
       </div>
     </div>
     <div class="topbar-actions">
       ${
         isRunning
-          ? `<button class="btn btn-sm" id="act-stop" ${isBusy ? "disabled" : ""}>Stop</button>
-             <button class="btn btn-sm desktop-only" id="act-restart" ${isBusy ? "disabled" : ""}>Restart</button>`
+          ? `<button class="btn btn-sm" id="act-stop" ${isBusy ? "disabled" : ""}>Stop</button>`
           : `<button class="btn btn-primary btn-sm" id="act-start" ${isBusy ? "disabled" : ""}>Start</button>`
       }
-      <button class="btn btn-sm desktop-only" id="act-preview" title="Preview or publicly share a guest HTTP port">Preview / Share${inst.publicShareCount > 0 ? ` (${inst.publicShareCount})` : ""}</button>
-      <button class="btn btn-sm" id="act-files">${state.filesOpen ? "Hide /work" : "/work"}</button>
-      <button class="btn btn-sm desktop-only" id="act-secrets">Secrets${inst.secretCount > 0 ? ` (${inst.secretCount})` : ""}</button>
+      <button class="btn btn-sm ${state.filesOpen ? "is-active" : ""}" id="act-files">/work</button>
+      <button class="btn btn-sm desktop-only" id="act-preview" title="Preview or publicly share a guest HTTP port">Preview${inst.publicShareCount > 0 ? ` · ${inst.publicShareCount}` : ""}</button>
       <button class="btn btn-sm desktop-only" id="act-snippets" title="Quick Snippets">⚡</button>
-      <button class="btn btn-sm desktop-only" id="act-export" title="Export instance as .kernbox.tar.gz">Export</button>
-      <button class="btn btn-sm desktop-only" id="act-clone" ${isBusy ? "disabled" : ""}>Clone</button>
-      <button class="btn btn-sm desktop-only" id="act-rename" ${isBusy ? "disabled" : ""}>Settings</button>
-      <button class="btn btn-sm desktop-only" id="act-reset" ${isBusy ? "disabled" : ""}>Reset OS</button>
-      <button class="btn btn-danger btn-sm desktop-only" id="act-delete" ${isBusy ? "disabled" : ""}>Delete</button>
+      <div class="more-menu-wrap desktop-only">
+        <button class="btn btn-sm ${state.moreMenuOpen ? "is-active" : ""}" id="act-desktop-more" title="Instance actions & settings">⋯</button>
+        ${
+          state.moreMenuOpen
+            ? `<div class="dropdown-menu" id="desktop-more-menu">
+                 ${isRunning ? `<button class="dropdown-item" id="dm-restart" ${isBusy ? "disabled" : ""}><span>↻ Restart Instance</span></button>` : ""}
+                 <button class="dropdown-item" id="dm-settings" ${isBusy ? "disabled" : ""}><span>⚙ Settings</span><span class="dropdown-hint">RAM / Boot</span></button>
+                 <button class="dropdown-item" id="dm-secrets"><span>🔑 Instance Secrets</span>${inst.secretCount > 0 ? `<span class="dropdown-hint">${inst.secretCount}</span>` : ""}</button>
+                 <div class="dropdown-sep"></div>
+                 <button class="dropdown-item" id="dm-clone" ${isBusy ? "disabled" : ""}><span>⧉ Clone Instance</span></button>
+                 <button class="dropdown-item" id="dm-export"><span>⬇ Export Archive</span><span class="dropdown-hint">.tar.gz</span></button>
+                 <div class="dropdown-sep"></div>
+                 <button class="dropdown-item" id="dm-reset" ${isBusy ? "disabled" : ""}><span>⟲ Reset OS Overlay</span></button>
+                 <button class="dropdown-item danger" id="dm-delete" ${isBusy ? "disabled" : ""}><span>✕ Delete Instance</span></button>
+               </div>`
+            : ""
+        }
+      </div>
       <button class="btn btn-sm mobile-only" id="act-mobile-more" title="More actions">⋯</button>
     </div>
   `;
@@ -2376,21 +2393,45 @@ function renderApp(connectIfRunning: boolean): void {
     state.modal = "mobile-actions";
     renderModal();
   });
+  document.getElementById("act-desktop-more")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    state.moreMenuOpen = !state.moreMenuOpen;
+    renderApp(false);
+  });
   document.getElementById("act-snippets")?.addEventListener("click", () => {
+    state.moreMenuOpen = false;
     state.modal = "snippets";
     renderModal();
   });
 
-  document.getElementById("act-start")?.addEventListener("click", () => void handleStart(inst.id));
-  document.getElementById("act-stop")?.addEventListener("click", () => void handleStop(inst.id));
-  document.getElementById("act-restart")?.addEventListener("click", () => void handleRestart(inst.id));
-  document.getElementById("act-clone")?.addEventListener("click", () => void handleClone(inst.id));
-  document.getElementById("act-export")?.addEventListener("click", () => {
+  document.getElementById("act-start")?.addEventListener("click", () => {
+    state.moreMenuOpen = false;
+    void handleStart(inst.id);
+  });
+  document.getElementById("act-stop")?.addEventListener("click", () => {
+    state.moreMenuOpen = false;
+    void handleStop(inst.id);
+  });
+  document.getElementById("dm-restart")?.addEventListener("click", () => {
+    state.moreMenuOpen = false;
+    void handleRestart(inst.id);
+  });
+  document.getElementById("dm-clone")?.addEventListener("click", () => {
+    state.moreMenuOpen = false;
+    void handleClone(inst.id);
+  });
+  document.getElementById("dm-export")?.addEventListener("click", () => {
+    state.moreMenuOpen = false;
+    renderApp(false);
     window.location.href = api.exportInstanceUrl(inst.id);
     toast("Exporting .kernbox.tar.gz...", "info");
   });
-  document.getElementById("act-delete")?.addEventListener("click", () => void handleDelete(inst));
+  document.getElementById("dm-delete")?.addEventListener("click", () => {
+    state.moreMenuOpen = false;
+    void handleDelete(inst);
+  });
   document.getElementById("act-preview")?.addEventListener("click", async () => {
+    state.moreMenuOpen = false;
     try {
       state.instanceShares = (await api.listShares(inst.id)).shares;
     } catch {
@@ -2399,24 +2440,31 @@ function renderApp(connectIfRunning: boolean): void {
     state.modal = "preview";
     renderModal();
   });
-  document.getElementById("act-rename")?.addEventListener("click", () => {
+  document.getElementById("dm-settings")?.addEventListener("click", () => {
+    state.moreMenuOpen = false;
     state.modal = "rename";
+    renderApp(false);
     renderModal();
   });
-  document.getElementById("act-reset")?.addEventListener("click", () => {
+  document.getElementById("dm-reset")?.addEventListener("click", () => {
+    state.moreMenuOpen = false;
     state.modal = "reset";
+    renderApp(false);
     renderModal();
   });
-  document.getElementById("act-secrets")?.addEventListener("click", async () => {
+  document.getElementById("dm-secrets")?.addEventListener("click", async () => {
+    state.moreMenuOpen = false;
     try {
       state.instanceSecrets = (await api.listInstanceSecrets(inst.id)).secrets;
       state.modal = "instance-secrets";
+      renderApp(false);
       renderModal();
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), "error");
     }
   });
   document.getElementById("act-files")?.addEventListener("click", () => {
+    state.moreMenuOpen = false;
     state.filesOpen = !state.filesOpen;
     localStorage.setItem("kernbox:filesOpen", state.filesOpen ? "1" : "0");
     renderApp(false);
@@ -2453,6 +2501,7 @@ function renderApp(connectIfRunning: boolean): void {
         <button class="btn-ghost btn-sm" id="btn-add-tab" title="New shell tab">+ Shell</button>
       </div>
       <div class="tabbar-tools">
+        <button class="btn-ghost btn-sm" id="btn-keybar-toggle" title="Toggle extra keys bar">⌨</button>
         <button class="btn-ghost btn-sm" id="btn-search-toggle" title="Find in terminal">Find</button>
         <button class="btn-ghost btn-sm" id="btn-font-dec" title="Smaller font">A-</button>
         <button class="btn-ghost btn-sm" id="btn-font-inc" title="Larger font">A+</button>
@@ -2475,6 +2524,11 @@ function renderApp(connectIfRunning: boolean): void {
     });
 
     document.getElementById("btn-add-tab")?.addEventListener("click", () => void handleNewTab(inst.id));
+    document.getElementById("btn-keybar-toggle")?.addEventListener("click", () => {
+      state.keybarVisible = !state.keybarVisible;
+      document.getElementById("term-keybar")?.classList.toggle("visible", state.keybarVisible);
+      window.setTimeout(() => fitAddon?.fit(), 40);
+    });
     document.getElementById("btn-reconnect")?.addEventListener("click", () => {
       connectTerminalWs(inst.id, state.activeTabId || "default", true);
     });
@@ -2492,8 +2546,7 @@ function renderApp(connectIfRunning: boolean): void {
     });
 
     overlayEl.innerHTML = "";
-    const showKeybar = state.keybarVisible || isMobileViewport();
-    document.getElementById("term-keybar")?.classList.toggle("visible", showKeybar);
+    document.getElementById("term-keybar")?.classList.toggle("visible", state.keybarVisible);
     mountTerminal(xtermHostEl);
     if (connectIfRunning) {
       connectTerminalWs(inst.id, state.activeTabId || "default");
@@ -2565,7 +2618,7 @@ function setupMobileViewportAndPwa(): void {
     document.documentElement.style.setProperty("--vvt", `${Math.round(top)}px`);
     const kb = document.getElementById("term-keybar");
     if (kb && selectedInstance()?.status === "running") {
-      kb.classList.toggle("visible", state.keybarVisible || isMobileViewport());
+      kb.classList.toggle("visible", state.keybarVisible);
     }
     if (fitAddon && term) {
       try {
@@ -2621,6 +2674,18 @@ function setupMobileViewportAndPwa(): void {
 
 async function init(): Promise<void> {
   setupMobileViewportAndPwa();
+  document.addEventListener("click", (e) => {
+    if (state.moreMenuOpen && !(e.target as HTMLElement | null)?.closest(".more-menu-wrap")) {
+      state.moreMenuOpen = false;
+      renderApp(false);
+    }
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && state.moreMenuOpen) {
+      state.moreMenuOpen = false;
+      renderApp(false);
+    }
+  });
   try {
     await bootstrapAuthenticated();
   } catch (err) {
