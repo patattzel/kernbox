@@ -2,6 +2,11 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.4.2] - 2026-11-29
+
+### Fixed & Added
+- **iOS Safari / PWA Copy & Paste**: Fixed the `Paste` keybar button to use a standard `click` user gesture (required by iOS Safari for `navigator.clipboard.readText()`), moved `Paste` and a new `Copy` button to the front of the mobile extra-keys bar, and added native-textarea **Paste into Terminal** (with optional auto-Enter) and **Copy Terminal Output** bottom sheets as guaranteed fallbacks on iPhone/iPad. Bumped Service Worker cache to `kernbox-shell-v3`.
+
 ## [0.4.1] - 2026-11-29
 
 ### Fixed

@@ -86,7 +86,7 @@ interface AppState {
   altArmed: boolean;
   snippets: SnippetItem[];
   installPrompt: BeforeInstallPromptEvent | null;
-  modal: null | "create" | "reset" | "preview" | "rename" | "user-secrets" | "instance-secrets" | "snippets" | "mobile-actions";
+  modal: null | "create" | "reset" | "preview" | "rename" | "user-secrets" | "instance-secrets" | "snippets" | "mobile-actions" | "paste" | "copy";
   userSecrets: SecretSummary[];
   instanceSecrets: EffectiveSecretSummary[];
   busyAction: string | null;
@@ -1430,6 +1430,102 @@ function renderModal(): void {
       closeSheet();
       void handleDelete(inst);
     });
+  } else if (state.modal === "paste") {
+    layer.innerHTML = `
+      <div class="modal-backdrop" id="modal-backdrop">
+        <div class="modal">
+          <h3>Paste into Terminal</h3>
+          <p style="color:var(--text-secondary);font-size:12.5px;margin:0 0 10px;">
+            Tap the box below and use iOS/Android native <strong>Paste</strong>. Text is sent straight to your active shell.
+          </p>
+          <div class="field">
+            <textarea id="paste-box" class="input" rows="4" placeholder="Tap here → Paste..." autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false"></textarea>
+          </div>
+          <label class="checkbox-row">
+            <input type="checkbox" id="paste-enter" />
+            <span>Press Enter after pasting</span>
+          </label>
+          <div class="modal-actions">
+            <button type="button" class="btn" id="modal-cancel">Cancel</button>
+            <button type="button" class="btn btn-primary" id="paste-send">Send to Terminal</button>
+          </div>
+        </div>
+      </div>
+    `;
+    const box = document.getElementById("paste-box") as HTMLTextAreaElement;
+    const enterCb = document.getElementById("paste-enter") as HTMLInputElement;
+    const sendAndClose = (text: string) => {
+      if (!text) return;
+      const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+      sendTerminalBytes(enterCb.checked ? `${normalized}\n` : normalized);
+      state.modal = null;
+      renderModal();
+      term?.focus();
+    };
+    window.setTimeout(() => box.focus(), 40);
+    layer.querySelector("#modal-cancel")?.addEventListener("click", () => {
+      state.modal = null;
+      renderModal();
+      term?.focus();
+    });
+    layer.querySelector("#paste-send")?.addEventListener("click", () => sendAndClose(box.value));
+    box.addEventListener("paste", (ev) => {
+      const pasted = ev.clipboardData?.getData("text");
+      if (pasted && !box.value) {
+        // Populate briefly so user sees it, or let them hit Send / press Enter
+        window.setTimeout(() => box.focus(), 10);
+      }
+    });
+  } else if (state.modal === "copy") {
+    const lines: string[] = [];
+    if (term) {
+      const buf = term.buffer.active;
+      const start = Math.max(0, buf.length - 120);
+      for (let i = start; i < buf.length; i++) {
+        const line = buf.getLine(i)?.translateToString(true) ?? "";
+        lines.push(line);
+      }
+      while (lines.length > 0 && lines[lines.length - 1] === "") lines.pop();
+    }
+    const text = lines.join("\n");
+    layer.innerHTML = `
+      <div class="modal-backdrop" id="modal-backdrop">
+        <div class="modal modal-wide">
+          <h3>Copy Terminal Output</h3>
+          <p style="color:var(--text-secondary);font-size:12.5px;margin:0 0 10px;">
+            Select any lines below or tap <strong>Copy All</strong>.
+          </p>
+          <div class="field">
+            <textarea id="copy-box" class="input" rows="10" readonly style="font-size:11.5px;line-height:1.35;">${escapeHtml(text)}</textarea>
+          </div>
+          <div class="modal-actions">
+            <button type="button" class="btn" id="modal-cancel">Close</button>
+            <button type="button" class="btn btn-primary" id="copy-all-btn">Copy All</button>
+          </div>
+        </div>
+      </div>
+    `;
+    const copyBox = document.getElementById("copy-box") as HTMLTextAreaElement;
+    copyBox.scrollTop = copyBox.scrollHeight;
+    layer.querySelector("#modal-cancel")?.addEventListener("click", () => {
+      state.modal = null;
+      renderModal();
+      term?.focus();
+    });
+    layer.querySelector("#copy-all-btn")?.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(copyBox.value);
+        toast("Copied terminal output", "success");
+      } catch {
+        copyBox.focus();
+        copyBox.select();
+        document.execCommand("copy");
+        toast("Copied selection", "success");
+      }
+      state.modal = null;
+      renderModal();
+      term?.focus();
+    });
   }
 
   layer.querySelector("#modal-backdrop")?.addEventListener("click", (e) => {
@@ -1480,6 +1576,9 @@ function ensureWorkspaceShell(): void {
             <div class="xterm-host" id="xterm-host"></div>
             <div class="term-keybar" id="term-keybar" aria-label="Terminal extra keys">
               <button type="button" class="key-pill key-accent" id="key-snippets" title="Quick Snippets">⚡</button>
+              <button type="button" class="key-pill" id="key-paste" title="Paste into terminal">Paste</button>
+              <button type="button" class="key-pill" id="key-copy" title="Copy from terminal">Copy</button>
+              <span class="key-sep"></span>
               <button type="button" class="key-pill" data-key="esc">ESC</button>
               <button type="button" class="key-pill" data-key="tab">TAB</button>
               <button type="button" class="key-pill" id="key-ctrl">CTRL</button>
@@ -1498,8 +1597,6 @@ function ensureWorkspaceShell(): void {
               <button type="button" class="key-pill" data-key="_">_</button>
               <button type="button" class="key-pill" data-key="$">$</button>
               <button type="button" class="key-pill" data-key=">">&gt;</button>
-              <span class="key-sep"></span>
-              <button type="button" class="key-pill" id="key-paste">Paste</button>
             </div>
             <div id="stage-overlay"></div>
           </div>
@@ -1553,16 +1650,39 @@ function ensureWorkspaceShell(): void {
     term?.focus();
   });
 
-  document.getElementById("key-paste")!.addEventListener("pointerdown", async (e) => {
-    e.preventDefault();
+  // Use a real click event (required by iOS Safari for navigator.clipboard.readText);
+  // if iOS denies/blocks Clipboard API, open the native-textarea Paste sheet automatically.
+  document.getElementById("key-paste")!.addEventListener("click", async () => {
     try {
-      const text = await navigator.clipboard.readText();
-      if (text) sendTerminalBytes(text);
-      else toast("Clipboard is empty", "info");
+      if (navigator.clipboard && typeof navigator.clipboard.readText === "function") {
+        const text = await navigator.clipboard.readText();
+        if (text) {
+          sendTerminalBytes(text.replace(/\r\n/g, "\n").replace(/\r/g, "\n"));
+          term?.focus();
+          return;
+        }
+      }
     } catch {
-      toast("Tap terminal and use system Paste", "info");
+      // Fall through to native Paste sheet below
     }
-    term?.focus();
+    state.modal = "paste";
+    renderModal();
+  });
+
+  document.getElementById("key-copy")!.addEventListener("click", async () => {
+    const sel = term?.getSelection();
+    if (sel) {
+      try {
+        await navigator.clipboard.writeText(sel);
+        toast("Copied selection", "success");
+        term?.focus();
+        return;
+      } catch {
+        // Fall through to Copy sheet
+      }
+    }
+    state.modal = "copy";
+    renderModal();
   });
 
   document.getElementById("key-snippets")!.addEventListener("click", () => {
