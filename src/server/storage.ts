@@ -89,13 +89,58 @@ export class InstanceStorage {
     return metas;
   }
 
+  async listAllInstances(): Promise<InstanceMeta[]> {
+    const usersRoot = path.join(this.dataDir, "users");
+    let userDirs: fs.Dirent[];
+    try {
+      userDirs = await fsp.readdir(usersRoot, { withFileTypes: true });
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") return [];
+      throw err;
+    }
+
+    const metas: InstanceMeta[] = [];
+    for (const userEntry of userDirs) {
+      if (!userEntry.isDirectory()) continue;
+      const instRoot = path.join(usersRoot, userEntry.name, "instances");
+      let instDirs: fs.Dirent[];
+      try {
+        instDirs = await fsp.readdir(instRoot, { withFileTypes: true });
+      } catch {
+        continue;
+      }
+      for (const instEntry of instDirs) {
+        if (!instEntry.isDirectory() || !isValidInstanceId(instEntry.name)) continue;
+        try {
+          const raw = await fsp.readFile(path.join(instRoot, instEntry.name, "meta.json"), "utf8");
+          const parsed = JSON.parse(raw) as Partial<InstanceMeta>;
+          if (!parsed.userId || parsed.id !== instEntry.name) continue;
+          if (safeUserDirName(parsed.userId) !== userEntry.name) continue;
+          metas.push({
+            ...(parsed as InstanceMeta),
+            keepAlive: Boolean(parsed.keepAlive),
+            autoStartOnBoot: Boolean(parsed.autoStartOnBoot)
+          });
+        } catch {
+          // ignore unreadable or partial metadata
+        }
+      }
+    }
+    metas.sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    return metas;
+  }
+
   async readMeta(userId: string, instanceId: string): Promise<InstanceMeta | null> {
     const { metaPath } = this.instancePaths(userId, instanceId);
     try {
       const raw = await fsp.readFile(metaPath, "utf8");
-      const parsed = JSON.parse(raw) as InstanceMeta;
+      const parsed = JSON.parse(raw) as Partial<InstanceMeta>;
       if (parsed.userId !== userId || parsed.id !== instanceId) return null;
-      return parsed;
+      return {
+        ...(parsed as InstanceMeta),
+        keepAlive: Boolean(parsed.keepAlive),
+        autoStartOnBoot: Boolean(parsed.autoStartOnBoot)
+      };
     } catch (err: unknown) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
       throw err;
@@ -118,6 +163,8 @@ export class InstanceStorage {
     memoryMiB: number;
     cpus: number;
     network: boolean;
+    keepAlive?: boolean;
+    autoStartOnBoot?: boolean;
   }): Promise<InstanceMeta> {
     const now = new Date().toISOString();
     const id = generateInstanceId(params.name);
@@ -129,6 +176,8 @@ export class InstanceStorage {
       memoryMiB: params.memoryMiB,
       cpus: params.cpus,
       network: params.network,
+      keepAlive: Boolean(params.keepAlive),
+      autoStartOnBoot: Boolean(params.autoStartOnBoot),
       createdAt: now,
       updatedAt: now,
       lastStartedAt: null

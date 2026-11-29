@@ -634,6 +634,82 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
 
     assert.equal((await alice.json(`/api/instances/${instId}`, { method: "DELETE" })).status, 200);
   });
+
+  it("supports per-instance keepAlive (exempt from idle reaper) and autoStartOnBoot", async () => {
+    const alice = new CookieClient(baseUrl);
+    await alice.json("/auth/dev-login", { method: "POST", body: JSON.stringify({ username: "alice-keep" }) });
+
+    // Create two base instances: one with keepAlive + autoStartOnBoot, one default
+    const keepRes = await alice.json<{
+      instance: { id: string; status: string; keepAlive: boolean; autoStartOnBoot: boolean };
+    }>("/api/instances", {
+      method: "POST",
+      body: JSON.stringify({
+        name: "always-on",
+        distro: "base",
+        memoryMiB: 128,
+        cpus: 1,
+        network: false,
+        keepAlive: true,
+        autoStartOnBoot: true,
+        autoStart: true
+      })
+    });
+    assert.equal(keepRes.status, 201);
+    assert.equal(keepRes.data.instance.keepAlive, true);
+    assert.equal(keepRes.data.instance.autoStartOnBoot, true);
+    assert.equal(keepRes.data.instance.status, "running");
+
+    const normalRes = await alice.json<{
+      instance: { id: string; status: string; keepAlive: boolean; autoStartOnBoot: boolean };
+    }>("/api/instances", {
+      method: "POST",
+      body: JSON.stringify({
+        name: "ephemeral-box",
+        distro: "base",
+        memoryMiB: 128,
+        cpus: 1,
+        network: false,
+        autoStart: true
+      })
+    });
+    assert.equal(normalRes.status, 201);
+    assert.equal(normalRes.data.instance.keepAlive, false);
+    assert.equal(normalRes.data.instance.autoStartOnBoot, false);
+
+    // Run idle reaper as if 2 hours elapsed with a 30-min timeout: normal instance stops, keepAlive instance stays running
+    const futureMs = Date.now() + 2 * 60 * 60 * 1000;
+    const reaped = await handle.vmManager.reapIdleInstances(futureMs, 30 * 60_000);
+    assert.ok(reaped.includes(normalRes.data.instance.id), `Expected normal instance to be reaped: ${reaped}`);
+    assert.equal(reaped.includes(keepRes.data.instance.id), false, "keepAlive instance must not be reaped");
+
+    const keepView = await alice.json<{ instance: { status: string } }>(`/api/instances/${keepRes.data.instance.id}`);
+    assert.equal(keepView.data.instance.status, "running");
+    const normalView = await alice.json<{ instance: { status: string } }>(`/api/instances/${normalRes.data.instance.id}`);
+    assert.equal(normalView.data.instance.status, "stopped");
+
+    // Stop keepAlive instance and verify bootAutoStartInstances() brings only autoStartOnBoot back up
+    await alice.json(`/api/instances/${keepRes.data.instance.id}/stop`, { method: "POST" });
+    const bootedCount = await handle.vmManager.bootAutoStartInstances();
+    assert.equal(bootedCount, 1);
+
+    const keepAfterBoot = await alice.json<{ instance: { status: string } }>(`/api/instances/${keepRes.data.instance.id}`);
+    assert.equal(keepAfterBoot.data.instance.status, "running");
+    const normalAfterBoot = await alice.json<{ instance: { status: string } }>(`/api/instances/${normalRes.data.instance.id}`);
+    assert.equal(normalAfterBoot.data.instance.status, "stopped");
+
+    // PATCH can toggle keepAlive / autoStartOnBoot off cleanly
+    const patched = await alice.json<{ instance: { keepAlive: boolean; autoStartOnBoot: boolean } }>(
+      `/api/instances/${keepRes.data.instance.id}`,
+      { method: "PATCH", body: JSON.stringify({ keepAlive: false, autoStartOnBoot: false }) }
+    );
+    assert.equal(patched.status, 200);
+    assert.equal(patched.data.instance.keepAlive, false);
+    assert.equal(patched.data.instance.autoStartOnBoot, false);
+
+    assert.equal((await alice.json(`/api/instances/${keepRes.data.instance.id}`, { method: "DELETE" })).status, 200);
+    assert.equal((await alice.json(`/api/instances/${normalRes.data.instance.id}`, { method: "DELETE" })).status, 200);
+  });
 });
 
 describe("Cloudron OIDC Authentication Flow", () => {

@@ -56,6 +56,8 @@ export interface InstanceView {
   memoryMiB: number;
   cpus: number;
   network: boolean;
+  keepAlive: boolean;
+  autoStartOnBoot: boolean;
   createdAt: string;
   updatedAt: string;
   lastStartedAt: string | null;
@@ -142,13 +144,25 @@ export const api = {
     memoryMiB: number;
     cpus: number;
     network: boolean;
+    keepAlive?: boolean;
+    autoStartOnBoot?: boolean;
     autoStart: boolean;
   }) =>
     requestJson<{ instance: InstanceView }>("/api/instances", {
       method: "POST",
       body: JSON.stringify(payload)
     }),
-  updateInstance: (id: string, patch: { name?: string; memoryMiB?: number; cpus?: number; network?: boolean }) =>
+  updateInstance: (
+    id: string,
+    patch: {
+      name?: string;
+      memoryMiB?: number;
+      cpus?: number;
+      network?: boolean;
+      keepAlive?: boolean;
+      autoStartOnBoot?: boolean;
+    }
+  ) =>
     requestJson<{ instance: InstanceView }>(`/api/instances/${encodeURIComponent(id)}`, {
       method: "PATCH",
       body: JSON.stringify(patch)

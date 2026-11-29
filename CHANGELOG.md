@@ -2,6 +2,14 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.5.0] - 2026-11-29
+
+### Added
+- **Per-Instance Always-On (`keepAlive`) & Auto-Start on Boot (`autoStartOnBoot`)**:
+  - Toggle **Keep running (never auto-stop while idle)** per instance when creating or editing Instance Settings — takes effect immediately on running VMs so background servers, bots, or mobile sessions stay alive even when iOS disconnects background WebSockets.
+  - Toggle **Auto-start after app / Cloudron restart** per instance so chosen VMs automatically boot back up whenever Kernbox restarts (updates, backups, or server reboots).
+  - Added subtle `∞` (always on) and `↻` (auto-boot) badges in the sidebar and topbar, plus full end-to-end tests. Bumped Service Worker cache to `kernbox-shell-v6`.
+
 ## [0.4.4] - 2026-11-29
 
 ### Fixed

@@ -904,6 +904,14 @@ function renderModal(): void {
               <span>Enable internet access (via SSRF-safe proxy)</span>
             </label>
             <label class="checkbox-row">
+              <input type="checkbox" id="new-keepalive" />
+              <span>Keep running (never auto-stop while idle)</span>
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="new-autostart-boot" />
+              <span>Auto-start after app / Cloudron restart</span>
+            </label>
+            <label class="checkbox-row">
               <input type="checkbox" id="new-autostart" checked />
               <span>Start instance immediately</span>
             </label>
@@ -936,12 +944,23 @@ function renderModal(): void {
       const memoryMiB = Number((document.getElementById("new-mem") as HTMLSelectElement).value);
       const cpus = Number((document.getElementById("new-cpus") as HTMLSelectElement).value);
       const network = (document.getElementById("new-net") as HTMLInputElement).checked;
+      const keepAlive = (document.getElementById("new-keepalive") as HTMLInputElement).checked;
+      const autoStartOnBoot = (document.getElementById("new-autostart-boot") as HTMLInputElement).checked;
       const autoStart = (document.getElementById("new-autostart") as HTMLInputElement).checked;
 
       submitBtn.disabled = true;
       submitBtn.textContent = autoStart ? "Creating & booting..." : "Creating...";
       try {
-        const { instance } = await api.createInstance({ name, distro: chosenDistro, memoryMiB, cpus, network, autoStart });
+        const { instance } = await api.createInstance({
+          name,
+          distro: chosenDistro,
+          memoryMiB,
+          cpus,
+          network,
+          keepAlive,
+          autoStartOnBoot,
+          autoStart
+        });
         state.modal = null;
         renderModal();
         state.selectedId = instance.id;
@@ -1066,6 +1085,14 @@ function renderModal(): void {
               <input type="checkbox" id="edit-net" ${inst.network ? "checked" : ""} />
               <span>Enable internet access (RAM/CPU/net changes apply on next start)</span>
             </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="edit-keepalive" ${inst.keepAlive ? "checked" : ""} />
+              <span>Keep running — never auto-stop while idle${limits.idleTimeoutMinutes > 0 ? ` (default: ${limits.idleTimeoutMinutes}m)` : ""}</span>
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="edit-autostart-boot" ${inst.autoStartOnBoot ? "checked" : ""} />
+              <span>Auto-start automatically after app / Cloudron restart</span>
+            </label>
             <div class="modal-actions">
               <button type="button" class="btn" id="modal-cancel">Cancel</button>
               <button type="submit" class="btn btn-primary">Save</button>
@@ -1084,10 +1111,12 @@ function renderModal(): void {
       const memoryMiB = Number((document.getElementById("edit-mem") as HTMLSelectElement).value);
       const cpus = Number((document.getElementById("edit-cpus") as HTMLSelectElement).value);
       const network = (document.getElementById("edit-net") as HTMLInputElement).checked;
+      const keepAlive = (document.getElementById("edit-keepalive") as HTMLInputElement).checked;
+      const autoStartOnBoot = (document.getElementById("edit-autostart-boot") as HTMLInputElement).checked;
       state.modal = null;
       renderModal();
       try {
-        await api.updateInstance(inst.id, { name, memoryMiB, cpus, network });
+        await api.updateInstance(inst.id, { name, memoryMiB, cpus, network, keepAlive, autoStartOnBoot });
         await refreshInstances(false);
         toast("Settings saved", "success");
       } catch (err) {
@@ -1777,6 +1806,8 @@ function renderApp(connectIfRunning: boolean): void {
               <span>·</span>
               <span>${totalDisk}</span>
               ${inst.stats ? `<span>·</span><span>${formatUptime(inst.stats.uptimeMs)}</span>` : ""}
+              ${inst.keepAlive ? `<span>·</span><span title="Keep running (idle auto-stop disabled)" style="color:var(--accent);">∞</span>` : ""}
+              ${inst.autoStartOnBoot ? `<span title="Auto-starts on app restart" style="color:var(--success);">↻</span>` : ""}
             </div>
           </button>
         `;
@@ -1873,6 +1904,8 @@ function renderApp(connectIfRunning: boolean): void {
         <span class="stat-pill">/work ${formatBytes(inst.workUsageBytes)}</span>
         ${inst.stats ? `<span class="stat-pill">JIT ${inst.stats.jitCompiled} · up ${formatUptime(inst.stats.uptimeMs)}</span>` : ""}
         ${inst.network ? `<span class="stat-pill">net on</span>` : `<span class="stat-pill">offline</span>`}
+        ${inst.keepAlive ? `<span class="stat-pill" title="Idle auto-stop disabled">∞ always on</span>` : ""}
+        ${inst.autoStartOnBoot ? `<span class="stat-pill" title="Starts automatically on app restart">↻ auto-boot</span>` : ""}
       </div>
     </div>
     <div class="topbar-actions">

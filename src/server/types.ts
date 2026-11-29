@@ -18,6 +18,8 @@ export interface InstanceMeta {
   memoryMiB: number;
   cpus: number;
   network: boolean;
+  keepAlive: boolean;
+  autoStartOnBoot: boolean;
   createdAt: string;
   updatedAt: string;
   lastStartedAt: string | null;

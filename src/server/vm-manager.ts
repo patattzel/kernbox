@@ -186,6 +186,7 @@ export class VmManager {
   private readonly secrets: SecretVault;
   private readonly runtime = new Map<string, RunningInstance>();
   private idleTimer: NodeJS.Timeout | null = null;
+  private shuttingDown = false;
 
   constructor(
     config: AppConfig,
@@ -289,6 +290,8 @@ export class VmManager {
     memoryMiB?: number;
     cpus?: number;
     network?: boolean;
+    keepAlive?: boolean;
+    autoStartOnBoot?: boolean;
   }): Promise<InstanceView> {
     const existing = await this.storage.listInstances(params.userId);
     if (existing.length >= this.config.maxInstancesPerUser) {
@@ -306,6 +309,8 @@ export class VmManager {
     );
     const cpus = Math.max(1, Math.min(this.config.maxCpusPerInstance, Math.floor(params.cpus ?? this.config.defaultCpus)));
     const network = params.network ?? true;
+    const keepAlive = Boolean(params.keepAlive);
+    const autoStartOnBoot = Boolean(params.autoStartOnBoot);
 
     const meta = await this.storage.createInstanceRecord({
       userId: params.userId,
@@ -313,7 +318,9 @@ export class VmManager {
       distro: params.distro,
       memoryMiB,
       cpus,
-      network
+      network,
+      keepAlive,
+      autoStartOnBoot
     });
 
     const paths = this.storage.instancePaths(params.userId, meta.id);
@@ -324,7 +331,14 @@ export class VmManager {
   async updateInstance(
     userId: string,
     instanceId: string,
-    patch: { name?: string; memoryMiB?: number; cpus?: number; network?: boolean }
+    patch: {
+      name?: string;
+      memoryMiB?: number;
+      cpus?: number;
+      network?: boolean;
+      keepAlive?: boolean;
+      autoStartOnBoot?: boolean;
+    }
   ): Promise<InstanceView> {
     const meta = await this.storage.readMeta(userId, instanceId);
     if (!meta) throw new Error("Instance not found");
@@ -345,6 +359,12 @@ export class VmManager {
     }
     if (typeof patch.network === "boolean") {
       meta.network = patch.network;
+    }
+    if (typeof patch.keepAlive === "boolean") {
+      meta.keepAlive = patch.keepAlive;
+    }
+    if (typeof patch.autoStartOnBoot === "boolean") {
+      meta.autoStartOnBoot = patch.autoStartOnBoot;
     }
     meta.updatedAt = new Date().toISOString();
     await this.storage.writeMeta(meta);
@@ -565,7 +585,9 @@ export class VmManager {
       distro: source.distro,
       memoryMiB: source.memoryMiB,
       cpus: source.cpus,
-      network: source.network
+      network: source.network,
+      keepAlive: source.keepAlive,
+      autoStartOnBoot: false
     });
 
     const srcPaths = this.storage.instancePaths(userId, sourceId);
@@ -742,8 +764,26 @@ export class VmManager {
     return rt.vm.fetch(`http://127.0.0.1:${port}${normalizedPath}`, init);
   }
 
-  private async reapIdleInstances(): Promise<void> {
-    const now = Date.now();
+  async bootAutoStartInstances(): Promise<number> {
+    const all = await this.storage.listAllInstances();
+    const candidates = all.filter((m) => m.autoStartOnBoot);
+    let started = 0;
+    for (const meta of candidates) {
+      if (this.shuttingDown) break;
+      try {
+        console.log(`[vm] Auto-starting instance ${meta.id} (${meta.name}) for user ${meta.userId}`);
+        await this.startInstance(meta.userId, meta.id);
+        started += 1;
+      } catch (err) {
+        console.warn(`[vm] Auto-start failed for ${meta.id}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
+    return started;
+  }
+
+  async reapIdleInstances(now = Date.now(), timeoutMs = this.config.idleTimeoutMs): Promise<string[]> {
+    if (timeoutMs <= 0) return [];
+    const stopped: string[] = [];
     for (const rt of [...this.runtime.values()]) {
       if (rt.status !== "running") continue;
       let activeClients = 0;
@@ -754,14 +794,22 @@ export class VmManager {
         rt.lastActivityMs = now;
         continue;
       }
-      if (now - rt.lastActivityMs >= this.config.idleTimeoutMs) {
+      const meta = await this.storage.readMeta(rt.userId, rt.instanceId).catch(() => null);
+      if (meta?.keepAlive) {
+        rt.lastActivityMs = now;
+        continue;
+      }
+      if (now - rt.lastActivityMs >= timeoutMs) {
         console.log(`[vm] Auto-stopping idle instance ${rt.instanceId} for user ${rt.userId}`);
         await this.stopInstance(rt.userId, rt.instanceId).catch(() => {});
+        stopped.push(rt.instanceId);
       }
     }
+    return stopped;
   }
 
   async shutdownAll(): Promise<void> {
+    this.shuttingDown = true;
     if (this.idleTimer) {
       clearInterval(this.idleTimer);
       this.idleTimer = null;

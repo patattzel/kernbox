@@ -215,6 +215,8 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       const memoryMiB = typeof req.body?.memoryMiB === "number" ? req.body.memoryMiB : undefined;
       const cpus = typeof req.body?.cpus === "number" ? req.body.cpus : undefined;
       const network = typeof req.body?.network === "boolean" ? req.body.network : true;
+      const keepAlive = req.body?.keepAlive === true;
+      const autoStartOnBoot = req.body?.autoStartOnBoot === true;
       const autoStart = req.body?.autoStart === true;
 
       let instance = await vmManager.createInstance({
@@ -223,7 +225,9 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         distro,
         memoryMiB,
         cpus,
-        network
+        network,
+        keepAlive,
+        autoStartOnBoot
       });
       if (autoStart) {
         instance = await vmManager.startInstance(req.user!.id, instance.id);
@@ -259,7 +263,9 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         name: typeof req.body?.name === "string" ? req.body.name : undefined,
         memoryMiB: typeof req.body?.memoryMiB === "number" ? req.body.memoryMiB : undefined,
         cpus: typeof req.body?.cpus === "number" ? req.body.cpus : undefined,
-        network: typeof req.body?.network === "boolean" ? req.body.network : undefined
+        network: typeof req.body?.network === "boolean" ? req.body.network : undefined,
+        keepAlive: typeof req.body?.keepAlive === "boolean" ? req.body.keepAlive : undefined,
+        autoStartOnBoot: typeof req.body?.autoStartOnBoot === "boolean" ? req.body.autoStartOnBoot : undefined
       });
       res.json({ instance });
     } catch (err) {
@@ -734,6 +740,9 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     server.once("error", reject);
     server.listen(config.port, config.host, () => resolve());
   });
+
+  // Auto-boot any instances configured with autoStartOnBoot in the background
+  void vmManager.bootAutoStartInstances();
 
   const addr = server.address();
   const actualPort = addr && typeof addr === "object" ? addr.port : config.port;
