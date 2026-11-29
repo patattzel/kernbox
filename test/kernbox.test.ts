@@ -773,5 +773,12 @@ describe("Cloudron Community App package integrity", () => {
     assert.ok(fs.existsSync(path.join(root, "DESCRIPTION.md")));
     assert.ok(fs.existsSync(path.join(root, "POSTINSTALL.md")));
     assert.ok(fs.existsSync(path.join(root, "logo.png")));
+    // Verify PWA manifest, service worker, and icons exist in web public/dist
+    const pwaManifest = JSON.parse(fs.readFileSync(path.join(root, "src/web/public/manifest.webmanifest"), "utf8"));
+    assert.equal(pwaManifest.display, "standalone");
+    assert.ok(fs.existsSync(path.join(root, "src/web/public/sw.js")));
+    assert.ok(fs.existsSync(path.join(root, "src/web/public/icons/icon-192.png")));
+    assert.ok(fs.existsSync(path.join(root, "src/web/public/icons/icon-512.png")));
+    assert.ok(fs.existsSync(path.join(root, "src/web/public/icons/apple-touch-icon.png")));
   });
 });

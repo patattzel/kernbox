@@ -25,6 +25,47 @@ const BRAND_SVG = `<svg class="brand-icon" xmlns="http://www.w3.org/2000/svg" vi
   <line x1="33" y1="41" x2="46" y2="41" stroke="#34d399" stroke-width="4.5" stroke-linecap="round"/>
 </svg>`;
 
+interface SnippetItem {
+  id: string;
+  title: string;
+  command: string;
+}
+
+const DEFAULT_SNIPPETS: SnippetItem[] = [
+  { id: "sys", title: "System & vCPUs", command: 'uname -a && echo "vCPUs: $(nproc)"' },
+  { id: "work", title: "List /work files", command: "ls -la /work" },
+  { id: "sec", title: "List Secrets (RAM)", command: "ls -la /run/kernbox/secrets" },
+  { id: "tools", title: "Install git, curl & jq (Alpine)", command: "sudo apk add --no-cache git curl jq" },
+  { id: "agy", title: "Patch & install Antigravity CLI", command: "kernbox-compat ~/.local/bin/agy && ~/.local/bin/agy install" },
+  { id: "clear", title: "Clear screen", command: "clear" }
+];
+
+function loadSnippets(): SnippetItem[] {
+  try {
+    const raw = localStorage.getItem("kernbox:snippets");
+    if (raw) {
+      const parsed = JSON.parse(raw) as SnippetItem[];
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    }
+  } catch {
+    // fallback to defaults
+  }
+  return [...DEFAULT_SNIPPETS];
+}
+
+function saveSnippets(list: SnippetItem[]): void {
+  localStorage.setItem("kernbox:snippets", JSON.stringify(list));
+}
+
+function isMobileViewport(): boolean {
+  return window.matchMedia("(max-width: 860px)").matches;
+}
+
+interface BeforeInstallPromptEvent extends Event {
+  prompt(): Promise<void>;
+  userChoice: Promise<{ outcome: "accepted" | "dismissed" }>;
+}
+
 interface AppState {
   auth: AuthStatus | null;
   limits: UserLimits | null;
@@ -39,11 +80,20 @@ interface AppState {
   files: WorkFileEntry[];
   filesLoading: boolean;
   searchOpen: boolean;
-  modal: null | "create" | "reset" | "preview" | "rename" | "user-secrets" | "instance-secrets";
+  sidebarOpen: boolean;
+  keybarVisible: boolean;
+  ctrlArmed: boolean;
+  altArmed: boolean;
+  snippets: SnippetItem[];
+  installPrompt: BeforeInstallPromptEvent | null;
+  modal: null | "create" | "reset" | "preview" | "rename" | "user-secrets" | "instance-secrets" | "snippets" | "mobile-actions";
   userSecrets: SecretSummary[];
   instanceSecrets: EffectiveSecretSummary[];
   busyAction: string | null;
 }
+
+const storedFont = Number(localStorage.getItem("kernbox:fontSize"));
+const defaultFont = storedFont || (window.innerWidth <= 520 ? 12 : 14);
 
 const state: AppState = {
   auth: null,
@@ -53,12 +103,18 @@ const state: AppState = {
   selectedId: localStorage.getItem("kernbox:selectedId"),
   activeTabId: null,
   connState: "disconnected",
-  fontSize: Number(localStorage.getItem("kernbox:fontSize")) || 14,
-  filesOpen: localStorage.getItem("kernbox:filesOpen") === "1",
+  fontSize: defaultFont,
+  filesOpen: localStorage.getItem("kernbox:filesOpen") === "1" && !isMobileViewport(),
   filesPath: "",
   files: [],
   filesLoading: false,
   searchOpen: false,
+  sidebarOpen: false,
+  keybarVisible: isMobileViewport() || window.matchMedia("(pointer: coarse)").matches,
+  ctrlArmed: false,
+  altArmed: false,
+  snippets: loadSnippets(),
+  installPrompt: null,
   modal: null,
   userSecrets: [],
   instanceSecrets: [],
@@ -152,6 +208,46 @@ function disposeTerminal(): void {
   }
 }
 
+function sendTerminalBytes(text: string): void {
+  if (activeWs && activeWs.readyState === WebSocket.OPEN) {
+    activeWs.send(new TextEncoder().encode(text));
+  }
+}
+
+function applyStickyModifiers(data: string): string {
+  if (!state.ctrlArmed && !state.altArmed) return data;
+  let out = data;
+  if (state.ctrlArmed && data.length === 1) {
+    const ch = data.toUpperCase().charCodeAt(0);
+    if (ch >= 64 && ch <= 95) {
+      out = String.fromCharCode(ch - 64);
+    } else if (data === "?") {
+      out = "\x7f";
+    }
+    state.ctrlArmed = false;
+    updateKeybarModifiers();
+  }
+  if (state.altArmed && out.length > 0) {
+    out = `\x1b${out}`;
+    state.altArmed = false;
+    updateKeybarModifiers();
+  }
+  return out;
+}
+
+function updateKeybarModifiers(): void {
+  const ctrlBtn = document.getElementById("key-ctrl");
+  const altBtn = document.getElementById("key-alt");
+  ctrlBtn?.classList.toggle("armed", state.ctrlArmed);
+  altBtn?.classList.toggle("armed", state.altArmed);
+}
+
+function setSidebarOpen(open: boolean): void {
+  state.sidebarOpen = open;
+  document.getElementById("sidebar")?.classList.toggle("open", open);
+  document.getElementById("mobile-drawer-backdrop")?.classList.toggle("open", open);
+}
+
 function mountTerminal(hostEl: HTMLElement): void {
   if (term && term.element && term.element.parentElement === hostEl) {
     fitAddon?.fit();
@@ -210,9 +306,7 @@ function mountTerminal(hostEl: HTMLElement): void {
   fitAddon.fit();
 
   term.onData((data) => {
-    if (activeWs && activeWs.readyState === WebSocket.OPEN) {
-      activeWs.send(new TextEncoder().encode(data));
-    }
+    sendTerminalBytes(applyStickyModifiers(data));
   });
 
   term.onResize(({ cols, rows }) => {
@@ -630,6 +724,7 @@ function renderFilesDrawer(): void {
         <button class="btn btn-sm" id="btn-mkdir" title="New folder">+ Dir</button>
         <button class="btn btn-sm" id="btn-upload" title="Upload file">Upload</button>
         <button class="btn-ghost btn-sm" id="btn-files-refresh" title="Refresh">↻</button>
+        <button class="btn-ghost btn-sm mobile-only" id="btn-files-close" title="Close">✕</button>
       </div>
       <input type="file" id="file-upload-input" multiple style="display:none;" />
     </div>
@@ -674,6 +769,12 @@ function renderFilesDrawer(): void {
   });
 
   drawer.querySelector("#btn-files-refresh")?.addEventListener("click", () => void refreshFiles());
+  drawer.querySelector("#btn-files-close")?.addEventListener("click", () => {
+    state.filesOpen = false;
+    localStorage.setItem("kernbox:filesOpen", "0");
+    renderApp(false);
+    window.setTimeout(() => fitAddon?.fit(), 50);
+  });
 
   drawer.querySelector("#btn-mkdir")?.addEventListener("click", async () => {
     const folder = window.prompt("New folder name:");
@@ -1166,6 +1267,166 @@ function renderModal(): void {
         toast(`Imported ${imported} secret${imported === 1 ? "" : "s"}`, "success");
       }
     });
+  } else if (state.modal === "snippets") {
+    const snippetsHtml = state.snippets
+      .map(
+        (sn) => `
+        <div class="snippet-card">
+          <button type="button" class="snippet-main" data-run-snippet="${escapeHtml(sn.id)}">
+            <div class="snippet-title">${escapeHtml(sn.title)}</div>
+            <div class="snippet-cmd">${escapeHtml(sn.command)}</div>
+          </button>
+          <button type="button" class="btn btn-sm" data-paste-snippet="${escapeHtml(sn.id)}" title="Paste without Enter">Paste</button>
+          <button type="button" class="btn-ghost btn-sm" data-del-snippet="${escapeHtml(sn.id)}" title="Delete">✕</button>
+        </div>`
+      )
+      .join("");
+
+    layer.innerHTML = `
+      <div class="modal-backdrop" id="modal-backdrop">
+        <div class="modal modal-wide">
+          <h3>⚡ Quick Snippets</h3>
+          <p style="color:var(--text-secondary);font-size:12.5px;margin:0 0 8px;">
+            Tap a snippet to run it directly in the active shell, or tap <strong>Paste</strong> to edit before running.
+          </p>
+          <div class="snippet-list">${snippetsHtml}</div>
+          <form id="snippet-add-form" style="border-top:1px solid var(--border);padding-top:12px;">
+            <div style="display:grid;grid-template-columns:1fr 1.5fr;gap:8px;">
+              <div class="field" style="margin-bottom:8px;">
+                <label for="snip-title">Label</label>
+                <input id="snip-title" class="input" type="text" required maxlength="32" placeholder="Git status" />
+              </div>
+              <div class="field" style="margin-bottom:8px;">
+                <label for="snip-cmd">Command</label>
+                <input id="snip-cmd" class="input" type="text" required maxlength="256" placeholder="git status -sb" style="font-family:var(--font-mono);" />
+              </div>
+            </div>
+            <div style="display:flex;justify-content:space-between;align-items:center;">
+              <button type="button" class="btn btn-sm" id="modal-cancel">Close</button>
+              <button type="submit" class="btn btn-primary btn-sm">+ Add Snippet</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    `;
+
+    layer.querySelector("#modal-cancel")?.addEventListener("click", () => {
+      state.modal = null;
+      renderModal();
+      term?.focus();
+    });
+
+    layer.querySelectorAll<HTMLButtonElement>("[data-run-snippet]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const sn = state.snippets.find((s) => s.id === btn.dataset.runSnippet);
+        if (!sn) return;
+        state.modal = null;
+        renderModal();
+        sendTerminalBytes(`${sn.command}\n`);
+        term?.focus();
+      });
+    });
+
+    layer.querySelectorAll<HTMLButtonElement>("[data-paste-snippet]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const sn = state.snippets.find((s) => s.id === btn.dataset.pasteSnippet);
+        if (!sn) return;
+        state.modal = null;
+        renderModal();
+        sendTerminalBytes(sn.command);
+        term?.focus();
+      });
+    });
+
+    layer.querySelectorAll<HTMLButtonElement>("[data-del-snippet]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.snippets = state.snippets.filter((s) => s.id !== btn.dataset.delSnippet);
+        saveSnippets(state.snippets);
+        renderModal();
+      });
+    });
+
+    layer.querySelector("#snippet-add-form")?.addEventListener("submit", (e) => {
+      e.preventDefault();
+      const title = (document.getElementById("snip-title") as HTMLInputElement).value.trim();
+      const command = (document.getElementById("snip-cmd") as HTMLInputElement).value.trim();
+      if (!title || !command) return;
+      state.snippets.push({ id: `s-${Date.now()}`, title, command });
+      saveSnippets(state.snippets);
+      renderModal();
+      toast(`Saved snippet "${title}"`, "success");
+    });
+  } else if (state.modal === "mobile-actions" && inst) {
+    const isRunning = inst.status === "running";
+    layer.innerHTML = `
+      <div class="modal-backdrop" id="modal-backdrop">
+        <div class="modal">
+          <h3 style="margin-bottom:4px;">${escapeHtml(inst.name)}</h3>
+          <div style="font-size:12px;color:var(--text-secondary);font-family:var(--font-mono);margin-bottom:10px;">
+            ${inst.distro} · ${inst.cpus} vCPU · ${inst.memoryMiB} MiB · OS ${formatBytes(inst.diskUsageBytes)} · /work ${formatBytes(inst.workUsageBytes)}
+          </div>
+          <div class="action-sheet-list">
+            ${isRunning ? `<button class="action-sheet-btn" id="ma-restart"><span>Restart Instance</span><span>↻</span></button>` : ""}
+            ${isRunning ? `<button class="action-sheet-btn" id="ma-preview"><span>Preview Guest HTTP Port</span><span>↗</span></button>` : ""}
+            <button class="action-sheet-btn" id="ma-secrets"><span>Secrets Vault${inst.secretCount > 0 ? ` (${inst.secretCount})` : ""}</span><span>🔑</span></button>
+            <button class="action-sheet-btn" id="ma-snippets"><span>Quick Snippets</span><span>⚡</span></button>
+            <button class="action-sheet-btn" id="ma-clone"><span>Clone Instance</span><span>⧉</span></button>
+            <button class="action-sheet-btn" id="ma-settings"><span>Settings (RAM / vCPU / Net)</span><span>⚙</span></button>
+            <button class="action-sheet-btn" id="ma-reset"><span>Reset OS Overlay</span><span>⟲</span></button>
+            ${state.installPrompt ? `<button class="action-sheet-btn" id="ma-install"><span>Install Kernbox App (PWA)</span><span>＋</span></button>` : ""}
+            <button class="action-sheet-btn danger" id="ma-delete"><span>Delete Instance</span><span>✕</span></button>
+          </div>
+          <div class="modal-actions">
+            <button type="button" class="btn" id="modal-cancel" style="width:100%;">Close</button>
+          </div>
+        </div>
+      </div>
+    `;
+    const closeSheet = () => {
+      state.modal = null;
+      renderModal();
+    };
+    layer.querySelector("#modal-cancel")?.addEventListener("click", closeSheet);
+    layer.querySelector("#ma-restart")?.addEventListener("click", () => {
+      closeSheet();
+      void handleRestart(inst.id);
+    });
+    layer.querySelector("#ma-preview")?.addEventListener("click", () => {
+      state.modal = "preview";
+      renderModal();
+    });
+    layer.querySelector("#ma-secrets")?.addEventListener("click", async () => {
+      state.instanceSecrets = (await api.listInstanceSecrets(inst.id)).secrets;
+      state.modal = "instance-secrets";
+      renderModal();
+    });
+    layer.querySelector("#ma-snippets")?.addEventListener("click", () => {
+      state.modal = "snippets";
+      renderModal();
+    });
+    layer.querySelector("#ma-clone")?.addEventListener("click", () => {
+      closeSheet();
+      void handleClone(inst.id);
+    });
+    layer.querySelector("#ma-settings")?.addEventListener("click", () => {
+      state.modal = "rename";
+      renderModal();
+    });
+    layer.querySelector("#ma-reset")?.addEventListener("click", () => {
+      state.modal = "reset";
+      renderModal();
+    });
+    layer.querySelector("#ma-install")?.addEventListener("click", async () => {
+      closeSheet();
+      if (state.installPrompt) {
+        await state.installPrompt.prompt();
+        state.installPrompt = null;
+      }
+    });
+    layer.querySelector("#ma-delete")?.addEventListener("click", () => {
+      closeSheet();
+      void handleDelete(inst);
+    });
   }
 
   layer.querySelector("#modal-backdrop")?.addEventListener("click", (e) => {
@@ -1180,7 +1441,8 @@ function ensureWorkspaceShell(): void {
   if (document.getElementById("workspace-root")) return;
   rootEl.innerHTML = `
     <div class="workspace" id="workspace-root">
-      <aside class="sidebar">
+      <div class="mobile-drawer-backdrop" id="mobile-drawer-backdrop"></div>
+      <aside class="sidebar" id="sidebar">
         <div class="sidebar-header">
           <div class="brand-lockup" style="gap:9px;">
             ${BRAND_SVG}
@@ -1189,7 +1451,10 @@ function ensureWorkspaceShell(): void {
               <div class="brand-subtitle" style="font-size:11px;">Linux Playgrounds</div>
             </div>
           </div>
-          <button class="btn btn-primary btn-sm" id="btn-new-instance">+ New</button>
+          <div style="display:flex;gap:6px;align-items:center;">
+            <button class="btn btn-primary btn-sm" id="btn-new-instance">+ New</button>
+            <button class="btn-ghost btn-sm mobile-only" id="btn-close-sidebar" title="Close menu">✕</button>
+          </div>
         </div>
         <div class="sidebar-section-title">
           <span>Your Instances</span>
@@ -1210,6 +1475,29 @@ function ensureWorkspaceShell(): void {
               <button class="btn-ghost btn-sm" id="search-close">✕</button>
             </div>
             <div class="xterm-host" id="xterm-host"></div>
+            <div class="term-keybar" id="term-keybar" aria-label="Terminal extra keys">
+              <button type="button" class="key-pill key-accent" id="key-snippets" title="Quick Snippets">⚡</button>
+              <button type="button" class="key-pill" data-key="esc">ESC</button>
+              <button type="button" class="key-pill" data-key="tab">TAB</button>
+              <button type="button" class="key-pill" id="key-ctrl">CTRL</button>
+              <button type="button" class="key-pill" id="key-alt">ALT</button>
+              <button type="button" class="key-pill key-danger" data-key="ctrl-c">^C</button>
+              <span class="key-sep"></span>
+              <button type="button" class="key-pill" data-key="up">↑</button>
+              <button type="button" class="key-pill" data-key="down">↓</button>
+              <button type="button" class="key-pill" data-key="left">←</button>
+              <button type="button" class="key-pill" data-key="right">→</button>
+              <span class="key-sep"></span>
+              <button type="button" class="key-pill" data-key="|">|</button>
+              <button type="button" class="key-pill" data-key="/">/</button>
+              <button type="button" class="key-pill" data-key="~">~</button>
+              <button type="button" class="key-pill" data-key="-">-</button>
+              <button type="button" class="key-pill" data-key="_">_</button>
+              <button type="button" class="key-pill" data-key="$">$</button>
+              <button type="button" class="key-pill" data-key=">">&gt;</button>
+              <span class="key-sep"></span>
+              <button type="button" class="key-pill" id="key-paste">Paste</button>
+            </div>
             <div id="stage-overlay"></div>
           </div>
           <aside class="files-drawer" id="files-drawer" style="display:none;"></aside>
@@ -1219,9 +1507,94 @@ function ensureWorkspaceShell(): void {
   `;
 
   document.getElementById("btn-new-instance")!.addEventListener("click", () => {
+    setSidebarOpen(false);
     state.modal = "create";
     renderModal();
   });
+
+  document.getElementById("btn-close-sidebar")!.addEventListener("click", () => setSidebarOpen(false));
+  document.getElementById("mobile-drawer-backdrop")!.addEventListener("click", () => setSidebarOpen(false));
+
+  // Termius-style extra-keys bar: preventDefault on pointerdown keeps the mobile keyboard open!
+  const KEY_SEQUENCES: Record<string, string> = {
+    esc: "\x1b",
+    tab: "\t",
+    "ctrl-c": "\x03",
+    up: "\x1b[A",
+    down: "\x1b[B",
+    left: "\x1b[D",
+    right: "\x1b[C"
+  };
+  const keybar = document.getElementById("term-keybar")!;
+  keybar.querySelectorAll<HTMLButtonElement>("[data-key]").forEach((btn) => {
+    btn.addEventListener("pointerdown", (e) => {
+      e.preventDefault();
+      const k = btn.dataset.key || "";
+      const seq = KEY_SEQUENCES[k] ?? k;
+      sendTerminalBytes(applyStickyModifiers(seq));
+      term?.focus();
+    });
+  });
+
+  document.getElementById("key-ctrl")!.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    state.ctrlArmed = !state.ctrlArmed;
+    updateKeybarModifiers();
+    term?.focus();
+  });
+
+  document.getElementById("key-alt")!.addEventListener("pointerdown", (e) => {
+    e.preventDefault();
+    state.altArmed = !state.altArmed;
+    updateKeybarModifiers();
+    term?.focus();
+  });
+
+  document.getElementById("key-paste")!.addEventListener("pointerdown", async (e) => {
+    e.preventDefault();
+    try {
+      const text = await navigator.clipboard.readText();
+      if (text) sendTerminalBytes(text);
+      else toast("Clipboard is empty", "info");
+    } catch {
+      toast("Tap terminal and use system Paste", "info");
+    }
+    term?.focus();
+  });
+
+  document.getElementById("key-snippets")!.addEventListener("click", () => {
+    state.modal = "snippets";
+    renderModal();
+  });
+
+  // Left-edge swipe to open / swipe left to close mobile sidebar
+  let touchStartX = 0;
+  let touchStartY = 0;
+  const workspaceEl = document.getElementById("workspace-root")!;
+  workspaceEl.addEventListener(
+    "touchstart",
+    (e) => {
+      if (e.touches.length !== 1) return;
+      touchStartX = e.touches[0].clientX;
+      touchStartY = e.touches[0].clientY;
+    },
+    { passive: true }
+  );
+  workspaceEl.addEventListener(
+    "touchend",
+    (e) => {
+      if (!isMobileViewport() || e.changedTouches.length !== 1) return;
+      const dx = e.changedTouches[0].clientX - touchStartX;
+      const dy = Math.abs(e.changedTouches[0].clientY - touchStartY);
+      if (dy > 60) return;
+      if (!state.sidebarOpen && touchStartX < 32 && dx > 55) {
+        setSidebarOpen(true);
+      } else if (state.sidebarOpen && dx < -55) {
+        setSidebarOpen(false);
+      }
+    },
+    { passive: true }
+  );
 
   const searchInput = document.getElementById("search-input") as HTMLInputElement;
   searchInput.addEventListener("input", () => {
@@ -1291,7 +1664,10 @@ function renderApp(connectIfRunning: boolean): void {
       .join("");
 
     listEl.querySelectorAll<HTMLButtonElement>("[data-select-id]").forEach((btn) => {
-      btn.addEventListener("click", () => void selectInstance(btn.dataset.selectId!));
+      btn.addEventListener("click", () => {
+        setSidebarOpen(false);
+        void selectInstance(btn.dataset.selectId!);
+      });
     });
   }
 
@@ -1308,6 +1684,7 @@ function renderApp(connectIfRunning: boolean): void {
     <button class="btn-ghost btn-sm" id="btn-logout" title="Sign out">Out</button>
   `;
   document.getElementById("btn-user-secrets")!.addEventListener("click", async () => {
+    setSidebarOpen(false);
     try {
       state.userSecrets = (await api.listUserSecrets()).secrets;
       state.modal = "user-secrets";
@@ -1329,17 +1706,20 @@ function renderApp(connectIfRunning: boolean): void {
   if (!inst) {
     topbarEl.innerHTML = `
       <div class="topbar-left">
+        <button class="btn btn-sm mobile-only" id="btn-open-sidebar" title="Instances">☰</button>
         <span class="active-title">Welcome to Kernbox</span>
       </div>
       <div class="topbar-actions">
         <button class="btn btn-primary btn-sm" id="empty-create-btn">+ Create Playground</button>
       </div>
     `;
+    document.getElementById("btn-open-sidebar")?.addEventListener("click", () => setSidebarOpen(true));
     document.getElementById("empty-create-btn")?.addEventListener("click", () => {
       state.modal = "create";
       renderModal();
     });
     tabbarEl.style.display = "none";
+    document.getElementById("term-keybar")?.classList.remove("visible");
     filesDrawerEl.style.display = "none";
     overlayEl.innerHTML = `
       <div class="stopped-overlay">
@@ -1363,6 +1743,7 @@ function renderApp(connectIfRunning: boolean): void {
 
   topbarEl.innerHTML = `
     <div class="topbar-left">
+      <button class="btn btn-sm mobile-only" id="btn-open-sidebar" title="Switch instance">☰</button>
       <span class="status-dot ${inst.status}"></span>
       <span class="active-title">${escapeHtml(inst.name)}</span>
       <span class="badge badge-${inst.distro}">${inst.distro}</span>
@@ -1378,18 +1759,30 @@ function renderApp(connectIfRunning: boolean): void {
       ${
         isRunning
           ? `<button class="btn btn-sm" id="act-stop" ${isBusy ? "disabled" : ""}>Stop</button>
-             <button class="btn btn-sm" id="act-restart" ${isBusy ? "disabled" : ""}>Restart</button>
-             <button class="btn btn-sm" id="act-preview" title="Open guest localhost HTTP port">Preview Port</button>`
+             <button class="btn btn-sm desktop-only" id="act-restart" ${isBusy ? "disabled" : ""}>Restart</button>
+             <button class="btn btn-sm desktop-only" id="act-preview" title="Open guest localhost HTTP port">Preview Port</button>`
           : `<button class="btn btn-primary btn-sm" id="act-start" ${isBusy ? "disabled" : ""}>Start</button>`
       }
-      <button class="btn btn-sm" id="act-files">${state.filesOpen ? "Hide /work" : "/work Files"}</button>
-      <button class="btn btn-sm" id="act-secrets">Secrets${inst.secretCount > 0 ? ` (${inst.secretCount})` : ""}</button>
-      <button class="btn btn-sm" id="act-clone" ${isBusy ? "disabled" : ""}>Clone</button>
-      <button class="btn btn-sm" id="act-rename" ${isBusy ? "disabled" : ""}>Settings</button>
-      <button class="btn btn-sm" id="act-reset" ${isBusy ? "disabled" : ""}>Reset OS</button>
-      <button class="btn btn-danger btn-sm" id="act-delete" ${isBusy ? "disabled" : ""}>Delete</button>
+      <button class="btn btn-sm" id="act-files">${state.filesOpen ? "Hide /work" : "/work"}</button>
+      <button class="btn btn-sm desktop-only" id="act-secrets">Secrets${inst.secretCount > 0 ? ` (${inst.secretCount})` : ""}</button>
+      <button class="btn btn-sm desktop-only" id="act-snippets" title="Quick Snippets">⚡</button>
+      <button class="btn btn-sm desktop-only" id="act-clone" ${isBusy ? "disabled" : ""}>Clone</button>
+      <button class="btn btn-sm desktop-only" id="act-rename" ${isBusy ? "disabled" : ""}>Settings</button>
+      <button class="btn btn-sm desktop-only" id="act-reset" ${isBusy ? "disabled" : ""}>Reset OS</button>
+      <button class="btn btn-danger btn-sm desktop-only" id="act-delete" ${isBusy ? "disabled" : ""}>Delete</button>
+      <button class="btn btn-sm mobile-only" id="act-mobile-more" title="More actions">⋯</button>
     </div>
   `;
+
+  document.getElementById("btn-open-sidebar")?.addEventListener("click", () => setSidebarOpen(true));
+  document.getElementById("act-mobile-more")?.addEventListener("click", () => {
+    state.modal = "mobile-actions";
+    renderModal();
+  });
+  document.getElementById("act-snippets")?.addEventListener("click", () => {
+    state.modal = "snippets";
+    renderModal();
+  });
 
   document.getElementById("act-start")?.addEventListener("click", () => void handleStart(inst.id));
   document.getElementById("act-stop")?.addEventListener("click", () => void handleStop(inst.id));
@@ -1493,12 +1886,15 @@ function renderApp(connectIfRunning: boolean): void {
     });
 
     overlayEl.innerHTML = "";
+    const showKeybar = state.keybarVisible || isMobileViewport();
+    document.getElementById("term-keybar")?.classList.toggle("visible", showKeybar);
     mountTerminal(xtermHostEl);
     if (connectIfRunning) {
       connectTerminalWs(inst.id, state.activeTabId || "default");
     }
   } else {
     tabbarEl.style.display = "none";
+    document.getElementById("term-keybar")?.classList.remove("visible");
     const statusLabel =
       inst.status === "starting"
         ? "Booting Linux kernel..."
@@ -1550,7 +1946,50 @@ async function bootstrapAuthenticated(): Promise<void> {
   }, 5000);
 }
 
+function setupMobileViewportAndPwa(): void {
+  // Keep terminal sized cleanly above the virtual keyboard on iOS & Android
+  const syncViewportHeight = () => {
+    const vv = window.visualViewport;
+    const h = vv ? vv.height : window.innerHeight;
+    document.documentElement.style.setProperty("--vvh", `${Math.round(h)}px`);
+    if (vv && vv.offsetTop > 0) {
+      window.scrollTo(0, 0);
+    }
+    const kb = document.getElementById("term-keybar");
+    if (kb && selectedInstance()?.status === "running") {
+      kb.classList.toggle("visible", state.keybarVisible || isMobileViewport());
+    }
+    if (fitAddon && term) {
+      try {
+        fitAddon.fit();
+        term.scrollToBottom();
+      } catch {
+        // ignore while hidden
+      }
+    }
+  };
+
+  window.visualViewport?.addEventListener("resize", syncViewportHeight);
+  window.visualViewport?.addEventListener("scroll", syncViewportHeight);
+  window.addEventListener("resize", syncViewportHeight);
+  syncViewportHeight();
+
+  // Capture PWA install prompt (Chrome / Android / Edge)
+  window.addEventListener("beforeinstallprompt", (e) => {
+    e.preventDefault();
+    state.installPrompt = e as BeforeInstallPromptEvent;
+  });
+
+  // Register offline-shell Service Worker for PWA installability
+  if ("serviceWorker" in navigator) {
+    window.addEventListener("load", () => {
+      navigator.serviceWorker.register("/sw.js").catch(() => {});
+    });
+  }
+}
+
 async function init(): Promise<void> {
+  setupMobileViewportAndPwa();
   try {
     await bootstrapAuthenticated();
   } catch (err) {

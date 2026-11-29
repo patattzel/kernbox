@@ -14,17 +14,29 @@
 
 ---
 
-## Screenshots & Video Showcase
+## Screenshots & Video Showcases
 
-- **Video Showcase (31s, 1280×800 MP4):** [`docs/showcase.mp4`](docs/showcase.mp4)
+- **Desktop Video Showcase (31s, 1280×800 MP4):** [`docs/showcase.mp4`](docs/showcase.mp4)
+- **Mobile PWA Video Showcase (30s, Termius-Style Portrait MP4):** [`docs/showcase-mobile.mp4`](docs/showcase-mobile.mp4)
 
 ### Multi-Instance Linux Playground, Live Terminal & `/work` Files
 
 ![Kernbox Workspace with 2-vCPU Alpine Linux terminal, sidebar instance switcher, and /work Files drawer](docs/screenshot.png)
 
-### AES-256-GCM Encrypted Secret Vault (Global & Per-Instance Overrides)
+### Termius-Style Mobile PWA & Encrypted Secret Vault
 
-![Kernbox Encrypted Secret Vault modal showing write-only instance and inherited secrets](docs/screenshot-secrets.png)
+<table>
+  <tr>
+    <td width="34%" align="center">
+      <img src="docs/screenshot-mobile.png" alt="Kernbox Mobile PWA with Termius-style extra-keys bar" width="260" /><br/>
+      <sub>Installable Mobile PWA (iOS &amp; Android)</sub>
+    </td>
+    <td width="66%" align="center">
+      <img src="docs/screenshot-secrets.png" alt="Kernbox Encrypted Secret Vault modal" /><br/>
+      <sub>AES-256-GCM Secret Vault (Write-Only, Global &amp; Instance Overrides)</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
@@ -48,6 +60,7 @@
   - **OS Overlay (`kwdata.img`)**: Sparse 4 GiB `ext4` disk per instance — installed packages and dotfiles survive restarts and are included in Cloudron backups.
   - **Live `/work` Workspace**: Mounted at `/work` over 9p directly onto `/app/data/.../work`, backed up as ordinary files by Cloudron.
 - **Instant Instance Switcher**: Create, start, cleanly power off, restart, clone (sparse-preserving), rename/tune RAM & vCPUs, reset OS (optionally keeping `/work`), and delete instances in one click.
+- **Termius-Style Mobile PWA**: Installable Progressive Web App (`manifest.webmanifest` + Service Worker + iOS/Android icons) with a sticky extra-keys bar (`⚡` Snippets, `ESC`, `TAB`, sticky `CTRL`/`ALT`, `^C`, arrow keys, shell symbols, `Paste`), `visualViewport` virtual-keyboard sizing, swipeable slide-over instance drawer, and native bottom-sheet menus.
 - **Built-in `/work` File Browser & Guest Port Preview**: Drag-and-drop upload/download straight into `/work`, and preview guest loopback HTTP ports over vsock.
 - **ARMv8.3 Binary Compatibility Helper (`kernbox-compat`)**: Built-in guest command that patches ARMv8.3-A `FEAT_LRCPC` (`ldapr`/`ldaprb`/`ldaprh`) instructions in third-party aarch64 ELF binaries to semantically equivalent ARMv8.0-A (`ldar`/`ldarb`/`ldarh`) instructions in-place with constant ~2 MiB streaming memory.
 - **SSRF-Safe Outbound Networking**: In-process authenticated Wisp v1 relay blocking loopback, RFC1918, link-local/metadata, NAT64, IPv6 ULA, and Cloudron-internal IP ranges by default.

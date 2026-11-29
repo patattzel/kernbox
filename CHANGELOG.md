@@ -2,6 +2,17 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.4.0] - 2026-11-29
+
+### Added
+- **Installable Mobile PWA**: Added `manifest.webmanifest`, offline-shell Service Worker (`sw.js`), Apple/Android home-screen icons (`180`, `192`, `512` maskable), `viewport-fit=cover` safe-area support, and native `beforeinstallprompt` install button.
+- **Termius-Style Mobile Terminal Experience**:
+  - Sticky extra-keys accessory bar (`⚡` Snippets, `ESC`, `TAB`, sticky `CTRL` & `ALT` modifiers, 1-tap `^C`, `↑ ↓ ← →`, shell symbols `| / ~ - _ $ >`, `Paste`) using `pointerdown` prevention so tapping extra keys never dismisses the mobile keyboard.
+  - **⚡ Quick Snippets** bottom sheet with built-in presets and user-editable custom commands stored in `localStorage`.
+  - Dynamic `visualViewport` keyboard tracking so the shell prompt always stays visible above iOS/Android virtual keyboards.
+  - Off-canvas slide-over instance drawer with left-edge swipe gesture, compact mobile topbar, full-screen `/work Files` mobile sheet, and native bottom-sheet modals & action menu.
+- **Mobile Showcase Media**: Added portrait mobile showcase video (`docs/showcase-mobile.mp4`) and screenshot (`docs/screenshot-mobile.png`).
+
 ## [0.3.0] - 2026-11-29
 
 ### Added
