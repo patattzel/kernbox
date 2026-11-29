@@ -647,7 +647,7 @@ button:disabled {
 .stopped-overlay {
   position: absolute;
   inset: 0;
-  background: rgba(8, 11, 16, 0.92);
+  background: #080b10;
   display: flex;
   flex-direction: column;
   align-items: center;

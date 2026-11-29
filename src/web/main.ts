@@ -1001,6 +1001,9 @@ function renderModal(): void {
           <p style="color:var(--text-secondary);margin:0 0 12px;">
             Open a web server listening on <code>127.0.0.1:&lt;port&gt;</code> inside <strong>${escapeHtml(inst.name)}</strong> (proxied securely over vsock for your account only).
           </p>
+          <p style="color:var(--text-muted);font-size:12px;margin:0 0 12px;">
+            Make sure a server is running in your shell first, e.g. <code>python3 -m http.server 8000</code>.
+          </p>
           <form id="preview-form">
             <div class="field">
               <label for="preview-port">Guest Port</label>

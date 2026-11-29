@@ -474,6 +474,11 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
     assert.ok(csp.includes("sandbox") && !csp.includes("allow-same-origin"), `Expected sandboxed CSP without allow-same-origin, got: ${csp}`);
     assert.equal(await previewRes.text(), "<h1>Hello from Kernbox Guest</h1>");
 
+    // Unreachable guest port must return HTTP 404 helper page (never 502 which Cloudflare intercepts)
+    const closedPortRes = await alice.fetch(`/preview/${instId}/59999/`);
+    assert.equal(closedPortRes.status, 404);
+    assert.ok((await closedPortRes.text()).includes("Nothing listening on port 59999"));
+
     // Stop cleanly, restart, and verify /etc/kernbox-marker survived in Alpine overlay
     await alice.json(`/api/instances/${instId}/stop`, { method: "POST" });
     await alice.json(`/api/instances/${instId}/start`, { method: "POST" });

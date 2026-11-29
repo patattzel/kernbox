@@ -566,12 +566,49 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         ) {
           return;
         }
+        if (lower === "location" && v.startsWith("/")) {
+          res.setHeader(k, `/preview/${encodeURIComponent(id)}/${port}${v}`);
+          return;
+        }
         res.setHeader(k, v);
       });
       const buf = Buffer.from(await guestRes.arrayBuffer());
       res.send(buf);
     } catch (err) {
-      res.status(502).send(`Guest port ${port} unreachable: ${errorMessage(err)}`);
+      // Return HTTP 404 (not 502) so reverse proxies like Cloudflare show Kernbox's helpful page instead of a generic 502 error
+      const detail = escapeHtmlServer(errorMessage(err));
+      const safeName = escapeHtmlServer(meta.name);
+      res.status(404).type("html").send(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Port ${port} not listening — Kernbox</title>
+  <style>
+    body { margin:0; min-height:100dvh; display:flex; align-items:center; justify-content:center; padding:24px; background:#0a0e14; color:#e6edf6; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
+    .card { max-width:440px; width:100%; background:#111722; border:1px solid #222e42; border-radius:14px; padding:24px; }
+    h1 { margin:0 0 8px; font-size:18px; }
+    p { margin:0 0 12px; color:#94a3b8; font-size:14px; line-height:1.5; }
+    pre { margin:0 0 14px; padding:10px 12px; background:#080b10; border:1px solid #222e42; border-radius:8px; color:#38bdf8; font-size:12.5px; overflow-x:auto; }
+    .err { font-size:12px; color:#64748b; font-family:ui-monospace,monospace; margin-bottom:16px; }
+    .row { display:flex; gap:8px; }
+    a, button { flex:1; text-align:center; padding:10px 12px; border-radius:8px; font-size:13.5px; font-weight:600; text-decoration:none; cursor:pointer; border:1px solid #32435e; background:#182030; color:#e6edf6; }
+    .primary { background:#0ea5e9; border-color:#0ea5e9; color:#04131c; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Nothing listening on port ${port}</h1>
+    <p>Instance <strong>${safeName}</strong> is not accepting HTTP connections on <code>127.0.0.1:${port}</code> yet. Start a web server inside your VM first, for example:</p>
+    <pre>python3 -m http.server ${port} --directory /work</pre>
+    <div class="err">${detail}</div>
+    <div class="row">
+      <a href="/">← Kernbox</a>
+      <button class="primary" onclick="location.reload()">↻ Retry</button>
+    </div>
+  </div>
+</body>
+</html>`);
     }
   });
 
@@ -715,6 +752,10 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
   };
 
   return { server, port: actualPort, config, storage, secrets, auth, vmManager, wisp, close };
+}
+
+function escapeHtmlServer(s: string): string {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
 function isAllowedOrigin(origin: string, hostHeader: string | undefined, appOrigin: string): boolean {

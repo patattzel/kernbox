@@ -2,6 +2,12 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.4.1] - 2026-11-29
+
+### Fixed
+- **iOS PWA Top-Bar Blur**: Switched `apple-mobile-web-app-status-bar-style` from `black-translucent` to `black` (preventing iOS's status-bar blur gradient from bleeding over the Kernbox topbar) and made the stopped-instance overlay fully opaque (`#080b10`). Bumped Service Worker cache to `kernbox-shell-v2`.
+- **Cloudflare 502 on Preview Port**: When nothing is listening on a guest port yet, `/preview/:id/:port` now returns a clean dark-themed `HTTP 404` status page (with example server command, Retry, and Back to Kernbox buttons) instead of `HTTP 502`, preventing Cloudflare from replacing it with a generic 502 Bad Gateway page. Also rewrites root-relative `Location` redirects inside guest web previews.
+
 ## [0.4.0] - 2026-11-29
 
 ### Added
