@@ -2109,6 +2109,29 @@ function setupMobileViewportAndPwa(): void {
       navigator.serviceWorker.register("/sw.js").catch(() => {});
     });
   }
+
+  // Workaround for iOS 26/27 standalone PWA WebKit progressive-blur overlay bleeding onto top headers
+  const isIos = /iPhone|iPad|iPod/.test(navigator.userAgent);
+  const isStandalone =
+    window.matchMedia("(display-mode: standalone)").matches ||
+    (navigator as Navigator & { standalone?: boolean }).standalone === true;
+  if (isIos && isStandalone) {
+    const triggerRepaint = () => {
+      const fixer = document.createElement("div");
+      fixer.style.cssText =
+        "position:fixed;inset:0;z-index:2147483647;background:rgba(17,23,34,0.01);pointer-events:none;display:none;";
+      document.body.appendChild(fixer);
+      requestAnimationFrame(() => {
+        fixer.style.display = "block";
+        void fixer.offsetWidth;
+        window.setTimeout(() => fixer.remove(), 250);
+      });
+    };
+    window.addEventListener("load", triggerRepaint, { once: true });
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible") triggerRepaint();
+    });
+  }
 }
 
 async function init(): Promise<void> {

@@ -944,6 +944,31 @@ textarea.input {
   background: #102620;
 }
 
+.ios-status-plate {
+  display: none;
+}
+
+@media (display-mode: standalone) {
+  .ios-status-plate {
+    display: block;
+    position: fixed;
+    top: 0;
+    left: 0;
+    right: 0;
+    height: env(safe-area-inset-top, 0px);
+    background: #111722;
+    z-index: 9999;
+    pointer-events: none;
+  }
+
+  .topbar {
+    position: sticky;
+    top: 0;
+    z-index: 30;
+    background: #111722;
+  }
+}
+
 /* Mobile-first utilities & Termius-style Extra-Keys Bar */
 .mobile-only {
   display: none !important;

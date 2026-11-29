@@ -2,6 +2,11 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.4.3] - 2026-11-29
+
+### Fixed
+- **iOS 26/27 Standalone PWA Liquid Glass Top-Bar Blur**: Added a physical opaque status-bar backing plate (`.ios-status-plate`), anchored `.topbar` as an opaque `position: sticky; top: 0` header matching `theme_color: "#111722"`, switched status-bar meta to `default`, and added an iOS standalone compositor repaint workaround on load/resume. Bumped Service Worker cache to `kernbox-shell-v4`.
+
 ## [0.4.2] - 2026-11-29
 
 ### Fixed & Added
