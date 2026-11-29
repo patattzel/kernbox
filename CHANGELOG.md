@@ -2,6 +2,17 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.7.0] - 2026-11-29
+
+### Added
+- **Instance Export & Import (`.kernbox.tar.gz`)**:
+  - Export any instance (`Export` button on desktop or `⋯ → Export Archive` on mobile) as a compact, sparse-preserving `.kernbox.tar.gz` archive containing `manifest.json`, sparse-encoded `kwdata.img` OS overlay, and `/work` files — intentionally excluding encrypted secrets so API keys never leak.
+  - Import `.kernbox.tar.gz` archives (`Import` button in the sidebar) with full Zip-Slip/symlink validation, cross-filesystem (`EXDEV`) sparse reconstruction, and configurable `MAX_IMPORT_MB` limit (default 500 MiB).
+- **Public Preview Port Share Links (`/share/<token>/*`)**:
+  - Publish any guest HTTP port directly from the **Preview & Public Share** modal with optional labels and expiry (`1h`, `24h`, `7d`, `Never`), 1-click Copy URL, and instant revoke.
+  - Serves sandboxed HTTP (`CSP: sandbox` without `allow-same-origin`, `X-Robots-Tag: noindex`, cookie stripping, root-relative `Location` rewriting, and Cloudflare-friendly HTTP 404 offline page) without requiring Cloudron login.
+  - Automatically revokes share links when an instance is deleted and displays `🌐` badges in the sidebar and topbar. Bumped Service Worker cache to `kernbox-shell-v8`.
+
 ## [0.6.0] - 2026-11-29
 
 ### Added

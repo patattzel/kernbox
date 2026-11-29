@@ -13,6 +13,7 @@ import {
   type DistroOption,
   type EffectiveSecretSummary,
   type InstanceView,
+  type PublicShare,
   type SecretSummary,
   type UserLimits,
   type WorkFileEntry
@@ -86,9 +87,22 @@ interface AppState {
   altArmed: boolean;
   snippets: SnippetItem[];
   installPrompt: BeforeInstallPromptEvent | null;
-  modal: null | "create" | "reset" | "preview" | "rename" | "user-secrets" | "instance-secrets" | "snippets" | "mobile-actions" | "paste" | "copy";
+  modal:
+    | null
+    | "create"
+    | "import"
+    | "reset"
+    | "preview"
+    | "rename"
+    | "user-secrets"
+    | "instance-secrets"
+    | "snippets"
+    | "mobile-actions"
+    | "paste"
+    | "copy";
   userSecrets: SecretSummary[];
   instanceSecrets: EffectiveSecretSummary[];
+  instanceShares: PublicShare[];
   busyAction: string | null;
 }
 
@@ -118,6 +132,7 @@ const state: AppState = {
   modal: null,
   userSecrets: [],
   instanceSecrets: [],
+  instanceShares: [],
   busyAction: null
 };
 
@@ -1033,27 +1048,134 @@ function renderModal(): void {
         toast(err instanceof Error ? err.message : String(err), "error");
       }
     });
-  } else if (state.modal === "preview" && inst) {
+  } else if (state.modal === "import") {
     layer.innerHTML = `
       <div class="modal-backdrop" id="modal-backdrop">
         <div class="modal">
-          <h3>Preview Guest HTTP Port</h3>
-          <p style="color:var(--text-secondary);margin:0 0 12px;">
-            Open a web server listening on <code>127.0.0.1:&lt;port&gt;</code> inside <strong>${escapeHtml(inst.name)}</strong> (proxied securely over vsock for your account only).
+          <h3>Import Linux Playground</h3>
+          <p style="color:var(--text-secondary);font-size:13px;margin:0 0 12px;">
+            Upload a previously exported <code>.kernbox.tar.gz</code> archive to restore its OS overlay, <code>/work</code> files, and startup settings as a new instance.
           </p>
-          <p style="color:var(--text-muted);font-size:12px;margin:0 0 12px;">
-            Make sure a server is running in your shell first, e.g. <code>python3 -m http.server 8000</code>.
-          </p>
-          <form id="preview-form">
+          <form id="import-form">
             <div class="field">
-              <label for="preview-port">Guest Port</label>
-              <input id="preview-port" class="input" type="number" min="1" max="65535" value="8000" required />
+              <label for="import-file">Kernbox Archive (.kernbox.tar.gz)</label>
+              <input id="import-file" class="input" type="file" accept=".gz,.tar.gz,application/gzip,application/x-gzip" required />
+            </div>
+            <div class="field">
+              <label for="import-name">Custom Instance Name (optional)</label>
+              <input id="import-name" class="input" type="text" maxlength="48" placeholder="Leave blank to use name from archive" />
             </div>
             <div class="modal-actions">
               <button type="button" class="btn" id="modal-cancel">Cancel</button>
-              <button type="submit" class="btn btn-primary">Open Preview</button>
+              <button type="submit" class="btn btn-primary" id="import-submit">Import Archive</button>
             </div>
           </form>
+        </div>
+      </div>
+    `;
+    layer.querySelector("#modal-cancel")?.addEventListener("click", () => {
+      state.modal = null;
+      renderModal();
+    });
+    layer.querySelector("#import-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const fileInput = document.getElementById("import-file") as HTMLInputElement;
+      const nameInput = document.getElementById("import-name") as HTMLInputElement;
+      const submitBtn = document.getElementById("import-submit") as HTMLButtonElement;
+      const file = fileInput.files?.[0];
+      if (!file) return;
+      submitBtn.disabled = true;
+      submitBtn.textContent = "Importing...";
+      try {
+        const { instance } = await api.importInstance(file, nameInput.value);
+        state.modal = null;
+        renderModal();
+        state.selectedId = instance.id;
+        localStorage.setItem("kernbox:selectedId", instance.id);
+        state.activeTabId = null;
+        disconnectWs();
+        await refreshInstances(false);
+        toast(`Imported "${instance.name}" cleanly`, "success");
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), "error");
+        submitBtn.disabled = false;
+        submitBtn.textContent = "Import Archive";
+      }
+    });
+  } else if (state.modal === "preview" && inst) {
+    const sharesHtml =
+      state.instanceShares.length === 0
+        ? `<div style="padding:10px;color:var(--text-muted);font-size:12.5px;text-align:center;border:1px dashed var(--border);border-radius:8px;">
+             No public links active. Create one below to share a guest port without login.
+           </div>`
+        : state.instanceShares
+            .map((s) => {
+              const shareUrl = `${window.location.origin}/share/${encodeURIComponent(s.token)}/`;
+              const expText = s.expiresAt
+                ? `expires ${new Date(s.expiresAt).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}`
+                : "no expiry";
+              return `
+                <div class="secret-row" style="flex-wrap:wrap;gap:8px;">
+                  <div style="min-width:0;flex:1;">
+                    <div class="secret-key" style="display:flex;align-items:center;gap:6px;">
+                      <span class="badge badge-alpine">:${s.port}</span>
+                      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(s.label || `/share/${s.token.slice(0, 8)}…`)}</span>
+                    </div>
+                    <div class="secret-meta" style="margin-top:2px;">${escapeHtml(expText)}</div>
+                  </div>
+                  <div style="display:flex;gap:6px;flex-shrink:0;">
+                    <button type="button" class="btn btn-sm share-copy-btn" data-url="${escapeHtml(shareUrl)}">Copy</button>
+                    <a class="btn btn-sm" href="${escapeHtml(shareUrl)}" target="_blank" rel="noopener" style="text-decoration:none;">Open</a>
+                    <button type="button" class="btn btn-danger btn-sm share-revoke-btn" data-token="${escapeHtml(s.token)}">Revoke</button>
+                  </div>
+                </div>
+              `;
+            })
+            .join("");
+
+    layer.innerHTML = `
+      <div class="modal-backdrop" id="modal-backdrop">
+        <div class="modal modal-wide">
+          <h3>Preview &amp; Public Share Port</h3>
+          <p style="color:var(--text-secondary);font-size:13px;margin:0 0 10px;">
+            Connect to a web server listening on <code>127.0.0.1:&lt;port&gt;</code> inside <strong>${escapeHtml(inst.name)}</strong> over vsock.
+            ${inst.status !== "running" ? `<strong style="color:var(--warning);">Instance is currently stopped.</strong>` : ""}
+          </p>
+          <form id="preview-form" style="display:flex;gap:8px;align-items:flex-end;margin-bottom:14px;">
+            <div class="field" style="flex:1;margin:0;">
+              <label for="preview-port">Guest Port</label>
+              <input id="preview-port" class="input" type="number" min="1" max="65535" value="8000" required />
+            </div>
+            <button type="submit" class="btn btn-primary" ${inst.status !== "running" ? "disabled" : ""}>Private Preview ↗</button>
+          </form>
+
+          <div style="border-top:1px solid var(--border);padding-top:14px;">
+            <div style="font-size:13px;font-weight:600;margin-bottom:4px;">🌐 Public Share Links (No Login)</div>
+            <p style="color:var(--text-muted);font-size:12px;margin:0 0 10px;">
+              Anyone with the link can access the sandboxed web app while this VM is running. Revoke anytime.
+            </p>
+            <div class="secret-list" style="margin:0 0 12px;">${sharesHtml}</div>
+            <form id="share-create-form" class="share-create-grid">
+              <div class="field" style="margin:0;">
+                <label for="share-label">Label (optional)</label>
+                <input id="share-label" class="input" type="text" maxlength="64" placeholder="e.g. Demo App" />
+              </div>
+              <div class="field" style="margin:0;">
+                <label for="share-ttl">Expires</label>
+                <select id="share-ttl" class="input">
+                  <option value="1">1 hour</option>
+                  <option value="24" selected>24 hours</option>
+                  <option value="168">7 days</option>
+                  <option value="0">Never</option>
+                </select>
+              </div>
+              <button type="submit" class="btn btn-primary">Create Link</button>
+            </form>
+          </div>
+
+          <div class="modal-actions">
+            <button type="button" class="btn" id="modal-cancel">Close</button>
+          </div>
         </div>
       </div>
     `;
@@ -1069,6 +1191,53 @@ function renderModal(): void {
         state.modal = null;
         renderModal();
       }
+    });
+    layer.querySelector("#share-create-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const port = Number((document.getElementById("preview-port") as HTMLInputElement).value);
+      const label = (document.getElementById("share-label") as HTMLInputElement).value.trim();
+      const ttlVal = Number((document.getElementById("share-ttl") as HTMLSelectElement).value);
+      if (!port || port < 1 || port > 65535) return;
+      try {
+        const { share } = await api.createShare(inst.id, {
+          port,
+          label,
+          ttlHours: ttlVal > 0 ? ttlVal : null
+        });
+        state.instanceShares = (await api.listShares(inst.id)).shares;
+        await refreshInstances(false);
+        renderModal();
+        const fullUrl = `${window.location.origin}/share/${encodeURIComponent(share.token)}/`;
+        navigator.clipboard?.writeText(fullUrl).catch(() => {});
+        toast(`Public link created for port ${port} (copied!)`, "success");
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), "error");
+      }
+    });
+    layer.querySelectorAll<HTMLButtonElement>(".share-copy-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const url = btn.dataset.url || "";
+        try {
+          await navigator.clipboard.writeText(url);
+          toast("Share URL copied", "success");
+        } catch {
+          window.prompt("Copy public share URL:", url);
+        }
+      });
+    });
+    layer.querySelectorAll<HTMLButtonElement>(".share-revoke-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const token = btn.dataset.token || "";
+        try {
+          await api.revokeShare(inst.id, token);
+          state.instanceShares = (await api.listShares(inst.id)).shares;
+          await refreshInstances(false);
+          renderModal();
+          toast("Public link revoked", "success");
+        } catch (err) {
+          toast(err instanceof Error ? err.message : String(err), "error");
+        }
+      });
     });
   } else if (state.modal === "rename" && inst) {
     const limits = state.limits!;
@@ -1442,11 +1611,12 @@ function renderModal(): void {
           </div>
           <div class="action-sheet-list">
             ${isRunning ? `<button class="action-sheet-btn" id="ma-restart"><span>Restart Instance</span><span>↻</span></button>` : ""}
-            ${isRunning ? `<button class="action-sheet-btn" id="ma-preview"><span>Preview Guest HTTP Port</span><span>↗</span></button>` : ""}
+            <button class="action-sheet-btn" id="ma-preview"><span>Preview &amp; Public Share${inst.publicShareCount > 0 ? ` (${inst.publicShareCount})` : ""}</span><span>🌐</span></button>
             <button class="action-sheet-btn" id="ma-secrets"><span>Secrets Vault${inst.secretCount > 0 ? ` (${inst.secretCount})` : ""}</span><span>🔑</span></button>
             <button class="action-sheet-btn" id="ma-snippets"><span>Quick Snippets</span><span>⚡</span></button>
             <button class="action-sheet-btn" id="ma-clone"><span>Clone Instance</span><span>⧉</span></button>
-            <button class="action-sheet-btn" id="ma-settings"><span>Settings (RAM / vCPU / Net)</span><span>⚙</span></button>
+            <button class="action-sheet-btn" id="ma-export"><span>Export Archive (.tar.gz)</span><span>⬇</span></button>
+            <button class="action-sheet-btn" id="ma-settings"><span>Settings (RAM / Boot / Startup)</span><span>⚙</span></button>
             <button class="action-sheet-btn" id="ma-reset"><span>Reset OS Overlay</span><span>⟲</span></button>
             ${state.installPrompt ? `<button class="action-sheet-btn" id="ma-install"><span>Install Kernbox App (PWA)</span><span>＋</span></button>` : ""}
             <button class="action-sheet-btn danger" id="ma-delete"><span>Delete Instance</span><span>✕</span></button>
@@ -1466,9 +1636,19 @@ function renderModal(): void {
       closeSheet();
       void handleRestart(inst.id);
     });
-    layer.querySelector("#ma-preview")?.addEventListener("click", () => {
+    layer.querySelector("#ma-preview")?.addEventListener("click", async () => {
+      try {
+        state.instanceShares = (await api.listShares(inst.id)).shares;
+      } catch {
+        state.instanceShares = [];
+      }
       state.modal = "preview";
       renderModal();
+    });
+    layer.querySelector("#ma-export")?.addEventListener("click", () => {
+      closeSheet();
+      window.location.href = api.exportInstanceUrl(inst.id);
+      toast("Exporting .kernbox.tar.gz...", "info");
     });
     layer.querySelector("#ma-secrets")?.addEventListener("click", async () => {
       state.instanceSecrets = (await api.listInstanceSecrets(inst.id)).secrets;
@@ -1619,7 +1799,8 @@ function ensureWorkspaceShell(): void {
               <div class="brand-subtitle" style="font-size:11px;">Linux Playgrounds</div>
             </div>
           </div>
-          <div style="display:flex;gap:6px;align-items:center;">
+          <div style="display:flex;gap:5px;align-items:center;">
+            <button class="btn btn-sm" id="btn-import-instance" title="Import .kernbox.tar.gz">Import</button>
             <button class="btn btn-primary btn-sm" id="btn-new-instance">+ New</button>
             <button class="btn-ghost btn-sm mobile-only" id="btn-close-sidebar" title="Close menu">✕</button>
           </div>
@@ -1678,6 +1859,11 @@ function ensureWorkspaceShell(): void {
   document.getElementById("btn-new-instance")!.addEventListener("click", () => {
     setSidebarOpen(false);
     state.modal = "create";
+    renderModal();
+  });
+  document.getElementById("btn-import-instance")!.addEventListener("click", () => {
+    setSidebarOpen(false);
+    state.modal = "import";
     renderModal();
   });
 
@@ -1851,6 +2037,7 @@ function renderApp(connectIfRunning: boolean): void {
               ${inst.stats ? `<span>·</span><span>${formatUptime(inst.stats.uptimeMs)}</span>` : ""}
               ${inst.keepAlive ? `<span>·</span><span title="Keep running (idle auto-stop disabled)" style="color:var(--accent);">∞</span>` : ""}
               ${inst.autoStartOnBoot ? `<span title="Auto-starts on app restart" style="color:var(--success);">↻</span>` : ""}
+              ${inst.publicShareCount > 0 ? `<span title="${inst.publicShareCount} public share link(s)">🌐</span>` : ""}
             </div>
           </button>
         `;
@@ -1950,19 +2137,21 @@ function renderApp(connectIfRunning: boolean): void {
         ${inst.keepAlive ? `<span class="stat-pill" title="Idle auto-stop disabled">∞ always on</span>` : ""}
         ${inst.autoStartOnBoot ? `<span class="stat-pill" title="Starts automatically on app restart">↻ auto-boot</span>` : ""}
         ${inst.startupCommand ? `<span class="stat-pill" title="Startup command: ${escapeHtml(inst.startupCommand)}">⚡ startup</span>` : ""}
+        ${inst.publicShareCount > 0 ? `<span class="stat-pill" style="color:var(--accent);">🌐 ${inst.publicShareCount} public</span>` : ""}
       </div>
     </div>
     <div class="topbar-actions">
       ${
         isRunning
           ? `<button class="btn btn-sm" id="act-stop" ${isBusy ? "disabled" : ""}>Stop</button>
-             <button class="btn btn-sm desktop-only" id="act-restart" ${isBusy ? "disabled" : ""}>Restart</button>
-             <button class="btn btn-sm desktop-only" id="act-preview" title="Open guest localhost HTTP port">Preview Port</button>`
+             <button class="btn btn-sm desktop-only" id="act-restart" ${isBusy ? "disabled" : ""}>Restart</button>`
           : `<button class="btn btn-primary btn-sm" id="act-start" ${isBusy ? "disabled" : ""}>Start</button>`
       }
+      <button class="btn btn-sm desktop-only" id="act-preview" title="Preview or publicly share a guest HTTP port">Preview / Share${inst.publicShareCount > 0 ? ` (${inst.publicShareCount})` : ""}</button>
       <button class="btn btn-sm" id="act-files">${state.filesOpen ? "Hide /work" : "/work"}</button>
       <button class="btn btn-sm desktop-only" id="act-secrets">Secrets${inst.secretCount > 0 ? ` (${inst.secretCount})` : ""}</button>
       <button class="btn btn-sm desktop-only" id="act-snippets" title="Quick Snippets">⚡</button>
+      <button class="btn btn-sm desktop-only" id="act-export" title="Export instance as .kernbox.tar.gz">Export</button>
       <button class="btn btn-sm desktop-only" id="act-clone" ${isBusy ? "disabled" : ""}>Clone</button>
       <button class="btn btn-sm desktop-only" id="act-rename" ${isBusy ? "disabled" : ""}>Settings</button>
       <button class="btn btn-sm desktop-only" id="act-reset" ${isBusy ? "disabled" : ""}>Reset OS</button>
@@ -1985,8 +2174,17 @@ function renderApp(connectIfRunning: boolean): void {
   document.getElementById("act-stop")?.addEventListener("click", () => void handleStop(inst.id));
   document.getElementById("act-restart")?.addEventListener("click", () => void handleRestart(inst.id));
   document.getElementById("act-clone")?.addEventListener("click", () => void handleClone(inst.id));
+  document.getElementById("act-export")?.addEventListener("click", () => {
+    window.location.href = api.exportInstanceUrl(inst.id);
+    toast("Exporting .kernbox.tar.gz...", "info");
+  });
   document.getElementById("act-delete")?.addEventListener("click", () => void handleDelete(inst));
-  document.getElementById("act-preview")?.addEventListener("click", () => {
+  document.getElementById("act-preview")?.addEventListener("click", async () => {
+    try {
+      state.instanceShares = (await api.listShares(inst.id)).shares;
+    } catch {
+      state.instanceShares = [];
+    }
     state.modal = "preview";
     renderModal();
   });

@@ -1,7 +1,9 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import http from "node:http";
 import * as nodeModule from "node:module";
+import os from "node:os";
 import path from "node:path";
 import express from "express";
 import { checkSupport } from "unkernel/node";
@@ -13,6 +15,7 @@ import { loadConfig, type AppConfig } from "./config.js";
 import { DistroManager, isValidDistroId } from "./distro-manager.js";
 import { SafeWispServer } from "./safe-wisp.js";
 import { SecretVault } from "./secrets.js";
+import { PublicShareStore } from "./shares.js";
 import { InstanceStorage, isValidInstanceId } from "./storage.js";
 import { VmManager } from "./vm-manager.js";
 
@@ -22,6 +25,7 @@ export interface KernboxServerHandle {
   config: AppConfig;
   storage: InstanceStorage;
   secrets: SecretVault;
+  shares: PublicShareStore;
   auth: AuthService;
   vmManager: VmManager;
   wisp: SafeWispServer;
@@ -39,6 +43,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
   const config: AppConfig = { ...loadConfig(), ...overrideConfig };
   const storage = new InstanceStorage(config.dataDir);
   const secrets = new SecretVault(config.dataDir);
+  const shares = new PublicShareStore(config.dataDir);
   const auth = new AuthService(config);
   const distros = new DistroManager(config);
   const wisp = new SafeWispServer({
@@ -47,7 +52,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
   });
   await wisp.start();
 
-  const vmManager = new VmManager(config, storage, distros, wisp, secrets);
+  const vmManager = new VmManager(config, storage, distros, wisp, secrets, shares);
 
   const app = express();
   app.disable("x-powered-by");
@@ -57,8 +62,13 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("X-Frame-Options", "SAMEORIGIN");
     res.setHeader("Referrer-Policy", "same-origin");
-    // Enforce Origin check on state-changing requests (defense-in-depth alongside SameSite=Lax)
-    if (req.method !== "GET" && req.method !== "HEAD" && req.method !== "OPTIONS") {
+    // Enforce Origin check on state-changing authenticated requests (exempt unauthenticated /share/ proxies)
+    if (
+      !req.path.startsWith("/share/") &&
+      req.method !== "GET" &&
+      req.method !== "HEAD" &&
+      req.method !== "OPTIONS"
+    ) {
       const origin = req.headers.origin;
       if (origin && !isAllowedOrigin(origin, req.headers.host, config.appOrigin)) {
         res.status(403).json({ error: "Cross-origin request rejected" });
@@ -67,8 +77,6 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
     next();
   });
-
-  app.use(express.json({ limit: "2mb" }));
 
   // Cloudron health check (unauthenticated)
   app.get("/health", (_req, res) => {
@@ -80,11 +88,12 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
   });
 
   // Auth routes
-  app.use("/auth", auth.createRouter());
+  app.use("/auth", express.json({ limit: "2mb" }), auth.createRouter());
 
   // Protected API routes
   const api = express.Router();
   api.use(auth.requireAuth);
+  api.use(express.json({ limit: "2mb" }));
 
   api.get("/me", (req: AuthenticatedRequest, res) => {
     res.json({
@@ -240,6 +249,39 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
   });
 
+  api.post("/instances/import", async (req: AuthenticatedRequest, res) => {
+    const tmpArchive = path.join(os.tmpdir(), `kernbox-upload-${crypto.randomBytes(6).toString("hex")}.tar.gz`);
+    try {
+      const fh = await fsp.open(tmpArchive, "w", 0o600);
+      let received = 0;
+      try {
+        for await (const chunk of req) {
+          const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          received += buf.byteLength;
+          if (received > config.maxImportBytes) {
+            throw new Error(`Archive exceeds limit of ${Math.round(config.maxImportBytes / (1024 * 1024))} MiB`);
+          }
+          await fh.write(buf);
+        }
+      } finally {
+        await fh.close();
+      }
+      if (received === 0) {
+        res.status(400).json({ error: "Empty archive upload" });
+        return;
+      }
+      const customName = typeof req.query.name === "string" ? req.query.name.trim() : undefined;
+      const instance = await vmManager.importInstance(req.user!.id, tmpArchive, { name: customName });
+      res.status(201).json({ instance });
+    } catch (err) {
+      const msg = errorMessage(err);
+      const status = msg.includes("exceeds limit") ? 413 : statusForError(err);
+      res.status(status).json({ error: msg });
+    } finally {
+      await fsp.rm(tmpArchive, { force: true }).catch(() => {});
+    }
+  });
+
   api.get("/instances/:id", async (req: AuthenticatedRequest, res) => {
     const id = paramStr(req.params.id);
     if (!isValidInstanceId(id)) {
@@ -360,6 +402,92 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     } catch (err) {
       res.status(statusForError(err)).json({ error: errorMessage(err) });
     }
+  });
+
+  api.get("/instances/:id/export", async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    if (!isValidInstanceId(id)) {
+      res.status(400).json({ error: "Invalid instance ID" });
+      return;
+    }
+    const meta = await storage.readMeta(req.user!.id, id);
+    if (!meta) {
+      res.status(404).json({ error: "Instance not found" });
+      return;
+    }
+    const slug = meta.name.toLowerCase().replace(/[^a-z0-9_-]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40) || id;
+    res.setHeader("Content-Type", "application/gzip");
+    res.setHeader("Content-Disposition", `attachment; filename="${slug}.kernbox.tar.gz"`);
+    res.setHeader("Cache-Control", "no-store");
+    try {
+      await vmManager.exportInstance(req.user!.id, id, res);
+    } catch (err) {
+      if (!res.headersSent) {
+        res.status(statusForError(err)).json({ error: errorMessage(err) });
+      } else {
+        res.destroy();
+      }
+    }
+  });
+
+  api.get("/instances/:id/shares", async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    if (!isValidInstanceId(id)) {
+      res.status(400).json({ error: "Invalid instance ID" });
+      return;
+    }
+    const meta = await storage.readMeta(req.user!.id, id);
+    if (!meta) {
+      res.status(404).json({ error: "Instance not found" });
+      return;
+    }
+    res.json({ shares: shares.listForInstance(req.user!.id, id) });
+  });
+
+  api.post("/instances/:id/shares", async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    if (!isValidInstanceId(id)) {
+      res.status(400).json({ error: "Invalid instance ID" });
+      return;
+    }
+    const meta = await storage.readMeta(req.user!.id, id);
+    if (!meta) {
+      res.status(404).json({ error: "Instance not found" });
+      return;
+    }
+    try {
+      const port = Number(req.body?.port);
+      const label = typeof req.body?.label === "string" ? req.body.label : "";
+      const ttlHours =
+        req.body?.ttlHours === null || req.body?.ttlHours === undefined || req.body?.ttlHours === 0
+          ? null
+          : Number(req.body.ttlHours);
+      const share = await shares.createShare({
+        userId: req.user!.id,
+        instanceId: id,
+        port,
+        label,
+        ttlHours
+      });
+      res.status(201).json({ share });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.delete("/instances/:id/shares/:token", async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    const token = paramStr(req.params.token);
+    if (!isValidInstanceId(id) || !token) {
+      res.status(400).json({ error: "Invalid instance ID or token" });
+      return;
+    }
+    const removed = await shares.revokeShare(req.user!.id, id, token);
+    if (!removed) {
+      res.status(404).json({ error: "Share link not found" });
+      return;
+    }
+    res.json({ ok: true });
   });
 
   // Terminal tab management
@@ -621,11 +749,125 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
   });
 
+  // Public unauthenticated share proxy over vsock (/share/:token/*)
+  app.use("/share/:token", async (req, res) => {
+    const token = paramStr(req.params.token);
+    const share = shares.getActiveByToken(token);
+    if (!share) {
+      res.setHeader("X-Robots-Tag", "noindex, nofollow");
+      res.status(404).type("html").send(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Share Link Unavailable — Kernbox</title>
+  <style>
+    body { margin:0; min-height:100dvh; display:flex; align-items:center; justify-content:center; padding:24px; background:#0a0e14; color:#e6edf6; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
+    .card { max-width:420px; width:100%; background:#111722; border:1px solid #222e42; border-radius:14px; padding:24px; }
+    h1 { margin:0 0 8px; font-size:18px; }
+    p { margin:0; color:#94a3b8; font-size:14px; line-height:1.5; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Share link unavailable</h1>
+    <p>This public Kernbox preview link does not exist, was revoked, or has expired.</p>
+  </div>
+</body>
+</html>`);
+      return;
+    }
+
+    // Redirect /share/:token (no trailing slash) -> /share/:token/ so relative assets resolve properly
+    const rawPath = req.originalUrl.split("?")[0];
+    const basePrefix = `/share/${encodeURIComponent(token)}`;
+    if (rawPath === basePrefix) {
+      const qs = req.originalUrl.includes("?") ? req.originalUrl.slice(req.originalUrl.indexOf("?")) : "";
+      res.redirect(302, `${basePrefix}/${qs}`);
+      return;
+    }
+
+    try {
+      const subPath = req.url || "/";
+      const forwardHeaders = new Headers();
+      for (const [k, v] of Object.entries(req.headers)) {
+        const lower = k.toLowerCase();
+        if (lower === "host" || lower === "cookie" || lower === "authorization" || lower === "connection") continue;
+        if (typeof v === "string") forwardHeaders.set(k, v);
+      }
+      const method = req.method.toUpperCase();
+      let body: Uint8Array | undefined;
+      if (method !== "GET" && method !== "HEAD") {
+        const chunks: Buffer[] = [];
+        for await (const chunk of req) {
+          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+        }
+        if (chunks.length > 0) body = Buffer.concat(chunks);
+      }
+      const guestRes = await vmManager.fetchFromGuest(share.userId, share.instanceId, share.port, subPath, {
+        method,
+        headers: forwardHeaders,
+        body: body as BodyInit | undefined
+      });
+      res.status(guestRes.status);
+      res.setHeader("Content-Security-Policy", "sandbox allow-scripts allow-forms allow-popups allow-downloads");
+      res.setHeader("X-Robots-Tag", "noindex, nofollow");
+      guestRes.headers.forEach((v, k) => {
+        const lower = k.toLowerCase();
+        if (
+          lower === "transfer-encoding" ||
+          lower === "connection" ||
+          lower === "set-cookie" ||
+          lower === "content-security-policy"
+        ) {
+          return;
+        }
+        if (lower === "location" && v.startsWith("/")) {
+          res.setHeader(k, `${basePrefix}${v}`);
+          return;
+        }
+        res.setHeader(k, v);
+      });
+      const buf = Buffer.from(await guestRes.arrayBuffer());
+      res.send(buf);
+    } catch {
+      res.setHeader("X-Robots-Tag", "noindex, nofollow");
+      res.status(404).type("html").send(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>App Offline — Kernbox</title>
+  <style>
+    body { margin:0; min-height:100dvh; display:flex; align-items:center; justify-content:center; padding:24px; background:#0a0e14; color:#e6edf6; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
+    .card { max-width:420px; width:100%; background:#111722; border:1px solid #222e42; border-radius:14px; padding:24px; }
+    h1 { margin:0 0 8px; font-size:18px; }
+    p { margin:0 0 16px; color:#94a3b8; font-size:14px; line-height:1.5; }
+    button { width:100%; padding:10px 12px; border-radius:8px; font-size:13.5px; font-weight:600; cursor:pointer; border:1px solid #0ea5e9; background:#0ea5e9; color:#04131c; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Shared app is offline</h1>
+    <p>The Linux playground or web server behind this link is currently stopped. Try again in a moment.</p>
+    <button onclick="location.reload()">↻ Retry</button>
+  </div>
+</body>
+</html>`);
+    }
+  });
+
   // Static web frontend + SPA fallback
   if (fs.existsSync(config.webDistDir)) {
     app.use(express.static(config.webDistDir, { index: "index.html" }));
     app.get("/{*splat}", (req, res, next) => {
-      if (req.path.startsWith("/api/") || req.path.startsWith("/auth/") || req.path.startsWith("/ws/")) {
+      if (
+        req.path.startsWith("/api/") ||
+        req.path.startsWith("/auth/") ||
+        req.path.startsWith("/ws/") ||
+        req.path.startsWith("/preview/") ||
+        req.path.startsWith("/share/")
+      ) {
         next();
         return;
       }
@@ -763,7 +1005,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     await new Promise<void>((resolve) => server.close(() => resolve()));
   };
 
-  return { server, port: actualPort, config, storage, secrets, auth, vmManager, wisp, close };
+  return { server, port: actualPort, config, storage, secrets, shares, auth, vmManager, wisp, close };
 }
 
 function escapeHtmlServer(s: string): string {

@@ -846,6 +846,13 @@ button:disabled {
   font-family: var(--font-mono);
 }
 
+.share-create-grid {
+  display: grid;
+  grid-template-columns: 1fr 1fr auto;
+  gap: 8px;
+  align-items: end;
+}
+
 textarea.input {
   resize: vertical;
   min-height: 76px;
@@ -1248,6 +1255,14 @@ textarea.input {
   select.input,
   textarea.input {
     font-size: 16px;
+  }
+
+  .share-create-grid {
+    grid-template-columns: 1fr 1fr;
+  }
+
+  .share-create-grid button[type="submit"] {
+    grid-column: 1 / -1;
   }
 
   .toast-stack {

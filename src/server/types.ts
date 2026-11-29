@@ -51,8 +51,19 @@ export interface InstanceView extends InstanceMeta {
   diskUsageBytes: number;
   workUsageBytes: number;
   secretCount: number;
+  publicShareCount: number;
   terminals: TerminalTabSummary[];
   stats?: InstanceStatsView;
+}
+
+export interface PublicShare {
+  token: string;
+  userId: string;
+  instanceId: string;
+  port: number;
+  label: string;
+  createdAt: string;
+  expiresAt: string | null;
 }
 
 export interface SecretSummary {

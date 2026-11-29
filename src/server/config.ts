@@ -38,6 +38,7 @@ export interface AppConfig {
   maxCpusPerInstance: number;
   idleTimeoutMs: number;
   maxUploadBytes: number;
+  maxImportBytes: number;
 }
 
 function intEnv(name: string, fallback: number, min = 0, max = Number.MAX_SAFE_INTEGER): number {
@@ -138,6 +139,7 @@ export function loadConfig(): AppConfig {
     defaultCpus,
     maxCpusPerInstance,
     idleTimeoutMs: intEnv("IDLE_TIMEOUT_MINUTES", 30, 0, 1440) * 60_000,
-    maxUploadBytes: intEnv("MAX_UPLOAD_MB", 50, 1, 500) * 1024 * 1024
+    maxUploadBytes: intEnv("MAX_UPLOAD_MB", 50, 1, 500) * 1024 * 1024,
+    maxImportBytes: intEnv("MAX_IMPORT_MB", 500, 10, 2048) * 1024 * 1024
   };
 }

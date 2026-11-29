@@ -741,6 +741,132 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
     assert.equal((await alice.json(`/api/instances/${keepRes.data.instance.id}`, { method: "DELETE" })).status, 200);
     assert.equal((await alice.json(`/api/instances/${normalRes.data.instance.id}`, { method: "DELETE" })).status, 200);
   });
+
+  it("exports & imports sparse .kernbox.tar.gz archives across users without leaking secrets, and serves public /share/:token links", async () => {
+    const alice = new CookieClient(baseUrl);
+    const bob = new CookieClient(baseUrl);
+    await alice.json("/auth/dev-login", { method: "POST", body: JSON.stringify({ username: "alice-exp" }) });
+    await bob.json("/auth/dev-login", { method: "POST", body: JSON.stringify({ username: "bob-imp" }) });
+
+    // Set a user secret for Alice to guarantee exports NEVER leak secrets
+    await alice.json("/api/secrets/DO_NOT_EXPORT", {
+      method: "PUT",
+      body: JSON.stringify({ value: "super-private-token-xyz" })
+    });
+
+    const created = await alice.json<{ instance: { id: string } }>("/api/instances", {
+      method: "POST",
+      body: JSON.stringify({
+        name: "export-src",
+        distro: "alpine",
+        memoryMiB: 192,
+        cpus: 1,
+        network: false,
+        keepAlive: true,
+        startupCommand: "echo exported-startup-ok",
+        autoStart: true
+      })
+    });
+    assert.equal(created.status, 201);
+    const srcId = created.data.instance.id;
+
+    // Write both OS overlay file (/etc/export-marker) and nested /work file
+    const wOverlay = await handle.vmManager.execInInstance("dev:alice-exp", srcId, "sh", [
+      "-c",
+      'sudo sh -c "echo overlay-survived > /etc/export-marker"'
+    ]);
+    assert.equal(wOverlay.exitCode, 0);
+
+    await alice.json(`/api/instances/${srcId}/files/mkdir`, { method: "POST", body: JSON.stringify({ path: "sub" }) });
+    await alice.fetch(`/api/instances/${srcId}/files/upload?path=sub/hello.txt`, {
+      method: "PUT",
+      body: "hello from exported work"
+    });
+
+    // Export as .kernbox.tar.gz
+    const exportRes = await alice.fetch(`/api/instances/${srcId}/export`);
+    assert.equal(exportRes.status, 200);
+    assert.ok((exportRes.headers.get("content-type") || "").includes("gzip"));
+    const archiveBuf = Buffer.from(await exportRes.arrayBuffer());
+    assert.ok(archiveBuf.byteLength > 200, "Archive should be non-empty");
+    assert.ok(archiveBuf.byteLength < 20 * 1024 * 1024, `Expected compact sparse archive, got ${archiveBuf.byteLength} bytes`);
+
+    // Verify secret plaintext is not anywhere in the exported archive
+    const zlib = await import("node:zlib");
+    const rawTar = zlib.gunzipSync(archiveBuf);
+    assert.equal(rawTar.includes(Buffer.from("super-private-token-xyz")), false, "Secrets must never appear in exported archive");
+
+    // Import into Bob's account with custom name
+    const impRes = await bob.fetch("/api/instances/import?name=bob-restored", {
+      method: "POST",
+      headers: { "content-type": "application/gzip" },
+      body: archiveBuf
+    });
+    assert.equal(impRes.status, 201);
+    const impData = (await impRes.json()) as {
+      instance: { id: string; name: string; distro: string; keepAlive: boolean; startupCommand: string };
+    };
+    const dstId = impData.instance.id;
+    assert.equal(impData.instance.name, "bob-restored");
+    assert.equal(impData.instance.distro, "alpine");
+    assert.equal(impData.instance.keepAlive, true);
+    assert.equal(impData.instance.startupCommand, "echo exported-startup-ok");
+
+    // Corrupt non-gzip upload must return 400 cleanly
+    const badImp = await bob.fetch("/api/instances/import", {
+      method: "POST",
+      headers: { "content-type": "application/gzip" },
+      body: Buffer.from("not-a-valid-gzip-file")
+    });
+    assert.equal(badImp.status, 400);
+
+    // Boot Bob's imported instance and verify OS overlay + /work survived intact
+    assert.equal((await bob.json(`/api/instances/${dstId}/start`, { method: "POST" })).status, 200);
+    const checkOverlay = await handle.vmManager.execInInstance("dev:bob-imp", dstId, "cat", ["/etc/export-marker"]);
+    assert.equal(checkOverlay.stdout.trim(), "overlay-survived");
+    const checkWork = await handle.vmManager.execInInstance("dev:bob-imp", dstId, "cat", ["/work/sub/hello.txt"]);
+    assert.equal(checkWork.stdout.trim(), "hello from exported work");
+
+    // Start a tiny HTTP server inside Bob's VM on port 8091 and publish via Public Share Link
+    const srv = await handle.vmManager.execInInstance("dev:bob-imp", dstId, "sh", [
+      "-c",
+      'nohup sh -c \'BODY="<h1>Public Hello</h1>"; printf "HTTP/1.1 200 OK\\r\\nContent-Type: text/html\\r\\nContent-Length: %d\\r\\nConnection: close\\r\\n\\r\\n%s" "${#BODY}" "$BODY" | nc -l -p 8091 >/dev/null 2>&1\' </dev/null >/dev/null 2>&1 & sleep 0.2'
+    ]);
+    assert.equal(srv.exitCode, 0);
+
+    const shareCreate = await bob.json<{ share: { token: string; port: number } }>(`/api/instances/${dstId}/shares`, {
+      method: "POST",
+      body: JSON.stringify({ port: 8091, label: "Bob Demo", ttlHours: 24 })
+    });
+    assert.equal(shareCreate.status, 201);
+    const token = shareCreate.data.share.token;
+
+    // Unauthenticated request to /share/:token redirects to /share/:token/
+    const redirRes = await fetch(`${baseUrl}/share/${token}`, { redirect: "manual" });
+    assert.equal(redirRes.status, 302);
+    assert.equal(redirRes.headers.get("location"), `/share/${token}/`);
+
+    // Unauthenticated request to /share/:token/ serves sandboxed HTML with noindex
+    const pubRes = await fetch(`${baseUrl}/share/${token}/`);
+    assert.equal(pubRes.status, 200);
+    const csp = pubRes.headers.get("content-security-policy") || "";
+    assert.ok(csp.includes("sandbox") && !csp.includes("allow-same-origin"), `Unexpected CSP: ${csp}`);
+    assert.ok((pubRes.headers.get("x-robots-tag") || "").includes("noindex"));
+    assert.equal(await pubRes.text(), "<h1>Public Hello</h1>");
+
+    // Alice cannot revoke Bob's share
+    assert.equal((await alice.json(`/api/instances/${dstId}/shares/${token}`, { method: "DELETE" })).status, 404);
+
+    // Bob revokes share -> unauthenticated request now returns 404
+    assert.equal((await bob.json(`/api/instances/${dstId}/shares/${token}`, { method: "DELETE" })).status, 200);
+    const revokedRes = await fetch(`${baseUrl}/share/${token}/`);
+    assert.equal(revokedRes.status, 404);
+
+    // Cleanup
+    assert.equal((await alice.json(`/api/instances/${srcId}`, { method: "DELETE" })).status, 200);
+    assert.equal((await bob.json(`/api/instances/${dstId}`, { method: "DELETE" })).status, 200);
+    assert.equal((await alice.json("/api/secrets/DO_NOT_EXPORT", { method: "DELETE" })).status, 200);
+  });
 });
 
 describe("Cloudron OIDC Authentication Flow", () => {

@@ -1,13 +1,16 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import type { Writable } from "node:stream";
 import { createKernel, MemoryFs, nodeFs, type Pty, type WorkerKernel } from "unkernel/node";
 import type { WebSocket } from "ws";
+import { exportInstanceArchive, extractInstanceArchive } from "./archive.js";
 import type { AppConfig } from "./config.js";
 import { registerKernboxCompatCommand } from "./arm64-compat.js";
 import type { DistroManager } from "./distro-manager.js";
 import type { SafeWispServer } from "./safe-wisp.js";
 import type { SecretVault } from "./secrets.js";
+import type { PublicShareStore } from "./shares.js";
 import type { InstanceStorage } from "./storage.js";
 import type { DistroId, InstanceMeta, InstanceStatus, InstanceView, TerminalTabSummary } from "./types.js";
 
@@ -195,6 +198,7 @@ export class VmManager {
   private readonly distros: DistroManager;
   private readonly wisp: SafeWispServer;
   private readonly secrets: SecretVault;
+  private readonly shares: PublicShareStore;
   private readonly runtime = new Map<string, RunningInstance>();
   private idleTimer: NodeJS.Timeout | null = null;
   private shuttingDown = false;
@@ -204,13 +208,15 @@ export class VmManager {
     storage: InstanceStorage,
     distros: DistroManager,
     wisp: SafeWispServer,
-    secrets: SecretVault
+    secrets: SecretVault,
+    shares: PublicShareStore
   ) {
     this.config = config;
     this.storage = storage;
     this.distros = distros;
     this.wisp = wisp;
     this.secrets = secrets;
+    this.shares = shares;
 
     if (this.config.idleTimeoutMs > 0) {
       this.idleTimer = setInterval(() => {
@@ -289,6 +295,7 @@ export class VmManager {
       diskUsageBytes,
       workUsageBytes,
       secretCount,
+      publicShareCount: this.shares.countForInstance(meta.userId, meta.id),
       terminals: rt ? [...rt.terminals.values()].map((t) => t.summary()) : [],
       stats: statsView
     };
@@ -653,8 +660,78 @@ export class VmManager {
     const meta = await this.storage.readMeta(userId, instanceId);
     if (!meta) throw new Error("Instance not found");
     await this.stopInstance(userId, instanceId);
+    await this.shares.revokeAllForInstance(userId, instanceId);
     await this.secrets.deleteAllInstanceSecrets(userId, instanceId);
     await this.storage.deleteInstanceDir(userId, instanceId);
+  }
+
+  async exportInstance(userId: string, instanceId: string, outStream: Writable): Promise<void> {
+    const meta = await this.storage.readMeta(userId, instanceId);
+    if (!meta) throw new Error("Instance not found");
+
+    const rt = this.runtime.get(this.key(userId, instanceId));
+    if (rt?.vm && rt.status === "running") {
+      await rt.vm.sync({ timeout: 3000 }).catch(() => {});
+    }
+
+    const paths = this.storage.instancePaths(userId, instanceId);
+    await exportInstanceArchive({
+      meta,
+      dataImgPath: paths.dataImgPath,
+      workDir: paths.workDir,
+      outStream
+    });
+  }
+
+  async importInstance(userId: string, archivePath: string, opts?: { name?: string }): Promise<InstanceView> {
+    const existing = await this.storage.listInstances(userId);
+    if (existing.length >= this.config.maxInstancesPerUser) {
+      throw new Error(`Instance limit reached (max ${this.config.maxInstancesPerUser} per user)`);
+    }
+
+    const extracted = await extractInstanceArchive(archivePath);
+    try {
+      const m = extracted.manifest;
+      const cleanName = (opts?.name?.trim() || m.name).slice(0, 48) || "imported-box";
+      const memoryMiB = Math.max(
+        this.config.minMemoryMiB,
+        Math.min(this.config.maxMemoryMiB, Math.floor(m.memoryMiB || this.config.defaultMemoryMiB))
+      );
+      const cpus = Math.max(1, Math.min(this.config.maxCpusPerInstance, Math.floor(m.cpus || this.config.defaultCpus)));
+
+      const meta = await this.storage.createInstanceRecord({
+        userId,
+        name: cleanName,
+        distro: m.distro,
+        memoryMiB,
+        cpus,
+        network: m.network,
+        keepAlive: m.keepAlive,
+        autoStartOnBoot: m.autoStartOnBoot,
+        startupCommand: m.startupCommand
+      });
+
+      const dstPaths = this.storage.instancePaths(userId, meta.id);
+      if (extracted.dataImgPath) {
+        try {
+          await fsp.rename(extracted.dataImgPath, dstPaths.dataImgPath);
+        } catch (err: unknown) {
+          if ((err as NodeJS.ErrnoException).code === "EXDEV") {
+            // /tmp and /app/data may live on separate filesystems on Cloudron — preserve sparseness!
+            await this.storage.copySparseFile(extracted.dataImgPath, dstPaths.dataImgPath);
+          } else {
+            throw err;
+          }
+        }
+      } else {
+        await this.distros.ensureDataDisk(dstPaths.dataImgPath);
+      }
+
+      await this.storage.copyDirRecursive(extracted.workDir, dstPaths.workDir);
+      return this.toView(meta);
+    } finally {
+      await fsp.rm(extracted.stagingDir, { recursive: true, force: true }).catch(() => {});
+    }
   }
 
   private async populateSecretsFs(rt: RunningInstance): Promise<void> {

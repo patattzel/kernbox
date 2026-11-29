@@ -67,8 +67,19 @@ export interface InstanceView {
   diskUsageBytes: number;
   workUsageBytes: number;
   secretCount: number;
+  publicShareCount: number;
   terminals: TerminalTabSummary[];
   stats?: InstanceStatsView;
+}
+
+export interface PublicShare {
+  token: string;
+  userId: string;
+  instanceId: string;
+  port: number;
+  label: string;
+  createdAt: string;
+  expiresAt: string | null;
 }
 
 export interface SecretSummary {
@@ -187,6 +198,38 @@ export const api = {
     requestJson<{ instance: InstanceView }>(`/api/instances/${encodeURIComponent(id)}/reset`, {
       method: "POST",
       body: JSON.stringify({ keepWork })
+    }),
+  exportInstanceUrl: (id: string) => `/api/instances/${encodeURIComponent(id)}/export`,
+  importInstance: async (file: File, customName?: string): Promise<{ instance: InstanceView }> => {
+    const qs = customName?.trim() ? `?name=${encodeURIComponent(customName.trim())}` : "";
+    const res = await fetch(`/api/instances/import${qs}`, {
+      method: "POST",
+      credentials: "same-origin",
+      headers: { "content-type": "application/gzip" },
+      body: file
+    });
+    const text = await res.text();
+    let data: unknown = {};
+    try {
+      data = text ? JSON.parse(text) : {};
+    } catch {
+      data = { error: text };
+    }
+    if (!res.ok) {
+      throw new Error((data as { error?: string })?.error || `Import failed (${res.status})`);
+    }
+    return data as { instance: InstanceView };
+  },
+  listShares: (id: string) =>
+    requestJson<{ shares: PublicShare[] }>(`/api/instances/${encodeURIComponent(id)}/shares`),
+  createShare: (id: string, payload: { port: number; label?: string; ttlHours?: number | null }) =>
+    requestJson<{ share: PublicShare }>(`/api/instances/${encodeURIComponent(id)}/shares`, {
+      method: "POST",
+      body: JSON.stringify(payload)
+    }),
+  revokeShare: (id: string, token: string) =>
+    requestJson<{ ok: boolean }>(`/api/instances/${encodeURIComponent(id)}/shares/${encodeURIComponent(token)}`, {
+      method: "DELETE"
     }),
   spawnTerminal: (id: string, cols: number, rows: number) =>
     requestJson<{ terminal: TerminalTabSummary }>(`/api/instances/${encodeURIComponent(id)}/terminals`, {
