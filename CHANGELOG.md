@@ -2,6 +2,11 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.4.4] - 2026-11-29
+
+### Fixed
+- **Mobile Modals & Paste Box Above iOS Keyboard**: Bound `.modal-backdrop` to `visualViewport` (`--vvh` / `--vvt`) instead of full layout viewport height so the iOS soft keyboard never covers modals, anchored the **Paste into Terminal** modal at the top of the visible viewport (`modal-top`) with header Send/Cancel buttons, and enabled instant auto-send as soon as iOS native Paste populates the box. Bumped Service Worker cache to `kernbox-shell-v5`.
+
 ## [0.4.3] - 2026-11-29
 
 ### Fixed

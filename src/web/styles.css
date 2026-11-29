@@ -784,7 +784,10 @@ button:disabled {
 /* Modal */
 .modal-backdrop {
   position: fixed;
-  inset: 0;
+  top: var(--vvt, 0px);
+  left: 0;
+  right: 0;
+  height: var(--vvh, 100dvh);
   background: rgba(4, 7, 12, 0.72);
   backdrop-filter: blur(4px);
   display: flex;
@@ -1219,13 +1222,32 @@ textarea.input {
     padding: 0;
   }
 
+  .modal-backdrop.modal-top {
+    align-items: flex-start;
+    padding: calc(env(safe-area-inset-top, 0px) + 14px) 10px 10px;
+  }
+
   .modal,
   .modal-wide {
     max-width: 100%;
     border-radius: 16px 16px 0 0;
     border-bottom: none;
     padding: 18px 16px calc(20px + env(safe-area-inset-bottom, 0px));
-    max-height: 86dvh;
+    max-height: calc(var(--vvh, 100dvh) - 16px);
+  }
+
+  .modal-backdrop.modal-top .modal,
+  .modal-backdrop.modal-top .modal-wide {
+    border-radius: 14px;
+    border-bottom: 1px solid var(--border-strong);
+    padding: 16px;
+    max-height: calc(var(--vvh, 100dvh) - env(safe-area-inset-top, 0px) - 28px);
+  }
+
+  .input,
+  select.input,
+  textarea.input {
+    font-size: 16px;
   }
 
   .toast-stack {

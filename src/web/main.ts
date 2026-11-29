@@ -1432,23 +1432,22 @@ function renderModal(): void {
     });
   } else if (state.modal === "paste") {
     layer.innerHTML = `
-      <div class="modal-backdrop" id="modal-backdrop">
+      <div class="modal-backdrop modal-top" id="modal-backdrop">
         <div class="modal">
-          <h3>Paste into Terminal</h3>
-          <p style="color:var(--text-secondary);font-size:12.5px;margin:0 0 10px;">
-            Tap the box below and use iOS/Android native <strong>Paste</strong>. Text is sent straight to your active shell.
-          </p>
-          <div class="field">
-            <textarea id="paste-box" class="input" rows="4" placeholder="Tap here → Paste..." autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false"></textarea>
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:10px;">
+            <h3 style="margin:0;">Paste into Terminal</h3>
+            <div style="display:flex;gap:6px;">
+              <button type="button" class="btn btn-sm" id="modal-cancel">Cancel</button>
+              <button type="button" class="btn btn-primary btn-sm" id="paste-send">Send</button>
+            </div>
           </div>
-          <label class="checkbox-row">
+          <div class="field" style="margin-bottom:8px;">
+            <textarea id="paste-box" class="input" rows="3" placeholder="Tap here → iOS Paste..." autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false"></textarea>
+          </div>
+          <label class="checkbox-row" style="margin:4px 0 0;">
             <input type="checkbox" id="paste-enter" />
-            <span>Press Enter after pasting</span>
+            <span>Press Enter after sending</span>
           </label>
-          <div class="modal-actions">
-            <button type="button" class="btn" id="modal-cancel">Cancel</button>
-            <button type="button" class="btn btn-primary" id="paste-send">Send to Terminal</button>
-          </div>
         </div>
       </div>
     `;
@@ -1469,12 +1468,10 @@ function renderModal(): void {
       term?.focus();
     });
     layer.querySelector("#paste-send")?.addEventListener("click", () => sendAndClose(box.value));
-    box.addEventListener("paste", (ev) => {
-      const pasted = ev.clipboardData?.getData("text");
-      if (pasted && !box.value) {
-        // Populate briefly so user sees it, or let them hit Send / press Enter
-        window.setTimeout(() => box.focus(), 10);
-      }
+    box.addEventListener("paste", () => {
+      window.setTimeout(() => {
+        if (box.value) sendAndClose(box.value);
+      }, 30);
     });
   } else if (state.modal === "copy") {
     const lines: string[] = [];
@@ -2070,14 +2067,16 @@ async function bootstrapAuthenticated(): Promise<void> {
 }
 
 function setupMobileViewportAndPwa(): void {
-  // Keep terminal sized cleanly above the virtual keyboard on iOS & Android
+  // Keep terminal and modals sized cleanly above the virtual keyboard on iOS & Android
   const syncViewportHeight = () => {
     const vv = window.visualViewport;
-    const h = vv ? vv.height : window.innerHeight;
-    document.documentElement.style.setProperty("--vvh", `${Math.round(h)}px`);
     if (vv && vv.offsetTop > 0) {
       window.scrollTo(0, 0);
     }
+    const h = vv ? vv.height : window.innerHeight;
+    const top = vv ? vv.offsetTop : 0;
+    document.documentElement.style.setProperty("--vvh", `${Math.round(h)}px`);
+    document.documentElement.style.setProperty("--vvt", `${Math.round(top)}px`);
     const kb = document.getElementById("term-keybar");
     if (kb && selectedInstance()?.status === "running") {
       kb.classList.toggle("visible", state.keybarVisible || isMobileViewport());
