@@ -688,24 +688,55 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
     const normalView = await alice.json<{ instance: { status: string } }>(`/api/instances/${normalRes.data.instance.id}`);
     assert.equal(normalView.data.instance.status, "stopped");
 
-    // Stop keepAlive instance and verify bootAutoStartInstances() brings only autoStartOnBoot back up
+    // Stop keepAlive instance, configure startupCommand = "sh /work/boot.sh", upload /work/boot.sh, and auto-boot
     await alice.json(`/api/instances/${keepRes.data.instance.id}/stop`, { method: "POST" });
+    await alice.fetch(`/api/instances/${keepRes.data.instance.id}/files/upload?path=boot.sh`, {
+      method: "PUT",
+      body: "echo STARTUP_BOOT_OK > /work/boot-result.txt\necho STARTUP_TAB_BANNER\n"
+    });
+    const setStartup = await alice.json<{ instance: { startupCommand: string } }>(
+      `/api/instances/${keepRes.data.instance.id}`,
+      { method: "PATCH", body: JSON.stringify({ startupCommand: "sh /work/boot.sh" }) }
+    );
+    assert.equal(setStartup.status, 200);
+    assert.equal(setStartup.data.instance.startupCommand, "sh /work/boot.sh");
+
     const bootedCount = await handle.vmManager.bootAutoStartInstances();
     assert.equal(bootedCount, 1);
 
-    const keepAfterBoot = await alice.json<{ instance: { status: string } }>(`/api/instances/${keepRes.data.instance.id}`);
+    const keepAfterBoot = await alice.json<{ instance: { status: string; terminals: Array<{ id: string; title: string }> } }>(
+      `/api/instances/${keepRes.data.instance.id}`
+    );
     assert.equal(keepAfterBoot.data.instance.status, "running");
+    assert.ok(
+      keepAfterBoot.data.instance.terminals.some((t) => t.id === "startup" && t.title.includes("Startup")),
+      `Expected startup tab in terminals: ${JSON.stringify(keepAfterBoot.data.instance.terminals)}`
+    );
+
+    // Wait briefly for /work/boot.sh to complete and verify its side effect + retained startup scrollback
+    let bootResult = "";
+    for (let i = 0; i < 20; i++) {
+      const dl = await alice.fetch(`/api/instances/${keepRes.data.instance.id}/files/download?path=boot-result.txt`);
+      if (dl.status === 200) {
+        bootResult = (await dl.text()).trim();
+        break;
+      }
+      await new Promise((r) => setTimeout(r, 150));
+    }
+    assert.equal(bootResult, "STARTUP_BOOT_OK");
+
     const normalAfterBoot = await alice.json<{ instance: { status: string } }>(`/api/instances/${normalRes.data.instance.id}`);
     assert.equal(normalAfterBoot.data.instance.status, "stopped");
 
-    // PATCH can toggle keepAlive / autoStartOnBoot off cleanly
-    const patched = await alice.json<{ instance: { keepAlive: boolean; autoStartOnBoot: boolean } }>(
+    // PATCH can toggle keepAlive / autoStartOnBoot / startupCommand off cleanly
+    const patched = await alice.json<{ instance: { keepAlive: boolean; autoStartOnBoot: boolean; startupCommand: string } }>(
       `/api/instances/${keepRes.data.instance.id}`,
-      { method: "PATCH", body: JSON.stringify({ keepAlive: false, autoStartOnBoot: false }) }
+      { method: "PATCH", body: JSON.stringify({ keepAlive: false, autoStartOnBoot: false, startupCommand: "" }) }
     );
     assert.equal(patched.status, 200);
     assert.equal(patched.data.instance.keepAlive, false);
     assert.equal(patched.data.instance.autoStartOnBoot, false);
+    assert.equal(patched.data.instance.startupCommand, "");
 
     assert.equal((await alice.json(`/api/instances/${keepRes.data.instance.id}`, { method: "DELETE" })).status, 200);
     assert.equal((await alice.json(`/api/instances/${normalRes.data.instance.id}`, { method: "DELETE" })).status, 200);

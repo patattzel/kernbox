@@ -20,6 +20,7 @@ export interface InstanceMeta {
   network: boolean;
   keepAlive: boolean;
   autoStartOnBoot: boolean;
+  startupCommand: string;
   createdAt: string;
   updatedAt: string;
   lastStartedAt: string | null;

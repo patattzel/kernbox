@@ -217,6 +217,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       const network = typeof req.body?.network === "boolean" ? req.body.network : true;
       const keepAlive = req.body?.keepAlive === true;
       const autoStartOnBoot = req.body?.autoStartOnBoot === true;
+      const startupCommand = typeof req.body?.startupCommand === "string" ? req.body.startupCommand : "";
       const autoStart = req.body?.autoStart === true;
 
       let instance = await vmManager.createInstance({
@@ -227,7 +228,8 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         cpus,
         network,
         keepAlive,
-        autoStartOnBoot
+        autoStartOnBoot,
+        startupCommand
       });
       if (autoStart) {
         instance = await vmManager.startInstance(req.user!.id, instance.id);
@@ -265,7 +267,8 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         cpus: typeof req.body?.cpus === "number" ? req.body.cpus : undefined,
         network: typeof req.body?.network === "boolean" ? req.body.network : undefined,
         keepAlive: typeof req.body?.keepAlive === "boolean" ? req.body.keepAlive : undefined,
-        autoStartOnBoot: typeof req.body?.autoStartOnBoot === "boolean" ? req.body.autoStartOnBoot : undefined
+        autoStartOnBoot: typeof req.body?.autoStartOnBoot === "boolean" ? req.body.autoStartOnBoot : undefined,
+        startupCommand: typeof req.body?.startupCommand === "string" ? req.body.startupCommand : undefined
       });
       res.json({ instance });
     } catch (err) {

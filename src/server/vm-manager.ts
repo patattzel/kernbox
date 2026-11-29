@@ -45,16 +45,18 @@ export class TerminalSession {
   readonly title: string;
   readonly createdAt: string;
   readonly pty: Pty;
+  readonly retainAfterExit: boolean;
   readonly clients = new Set<WebSocket>();
   private readonly scrollback = new ScrollbackRing();
   private closed = false;
   private onEndedCallback: () => void;
 
-  constructor(id: string, title: string, pty: Pty, onEnded: () => void) {
+  constructor(id: string, title: string, pty: Pty, onEnded: () => void, opts?: { retainAfterExit?: boolean }) {
     this.id = id;
     this.title = title;
     this.createdAt = new Date().toISOString();
     this.pty = pty;
+    this.retainAfterExit = Boolean(opts?.retainAfterExit);
     this.onEndedCallback = onEnded;
     void this.pumpOutput();
     void this.watchEnd();
@@ -151,15 +153,24 @@ export class TerminalSession {
     }
     if (this.closed) return;
     this.closed = true;
-    const notice = Buffer.from("\r\n\x1b[90m[Shell exited — open a new tab or reconnect to start a fresh shell]\x1b[0m\r\n");
+    const notice = Buffer.from(
+      this.retainAfterExit
+        ? "\r\n\x1b[90m[Startup command finished — review logs above or open a new Shell tab]\x1b[0m\r\n"
+        : "\r\n\x1b[90m[Shell exited — open a new tab or reconnect to start a fresh shell]\x1b[0m\r\n"
+    );
+    this.scrollback.push(notice);
     for (const ws of this.clients) {
       if (ws.readyState === ws.OPEN) {
         ws.send(notice);
-        ws.close(1000, "Shell exited");
+        if (!this.retainAfterExit) {
+          ws.close(1000, "Shell exited");
+        }
       }
     }
-    this.clients.clear();
-    this.onEndedCallback();
+    if (!this.retainAfterExit) {
+      this.clients.clear();
+      this.onEndedCallback();
+    }
   }
 }
 
@@ -292,6 +303,7 @@ export class VmManager {
     network?: boolean;
     keepAlive?: boolean;
     autoStartOnBoot?: boolean;
+    startupCommand?: string;
   }): Promise<InstanceView> {
     const existing = await this.storage.listInstances(params.userId);
     if (existing.length >= this.config.maxInstancesPerUser) {
@@ -311,6 +323,7 @@ export class VmManager {
     const network = params.network ?? true;
     const keepAlive = Boolean(params.keepAlive);
     const autoStartOnBoot = Boolean(params.autoStartOnBoot);
+    const startupCommand = (params.startupCommand ?? "").trim().slice(0, 2000);
 
     const meta = await this.storage.createInstanceRecord({
       userId: params.userId,
@@ -320,7 +333,8 @@ export class VmManager {
       cpus,
       network,
       keepAlive,
-      autoStartOnBoot
+      autoStartOnBoot,
+      startupCommand
     });
 
     const paths = this.storage.instancePaths(params.userId, meta.id);
@@ -338,6 +352,7 @@ export class VmManager {
       network?: boolean;
       keepAlive?: boolean;
       autoStartOnBoot?: boolean;
+      startupCommand?: string;
     }
   ): Promise<InstanceView> {
     const meta = await this.storage.readMeta(userId, instanceId);
@@ -365,6 +380,9 @@ export class VmManager {
     }
     if (typeof patch.autoStartOnBoot === "boolean") {
       meta.autoStartOnBoot = patch.autoStartOnBoot;
+    }
+    if (typeof patch.startupCommand === "string") {
+      meta.startupCommand = patch.startupCommand.trim().slice(0, 2000);
     }
     meta.updatedAt = new Date().toISOString();
     await this.storage.writeMeta(meta);
@@ -453,6 +471,13 @@ export class VmManager {
         meta.lastStartedAt = new Date().toISOString();
         meta.updatedAt = meta.lastStartedAt;
         await this.storage.writeMeta(meta);
+
+        // Run optional startup command in a dedicated persistent "⚡ Startup" terminal tab
+        if (meta.startupCommand.trim()) {
+          await this.spawnStartupTerminal(rt, meta).catch((err) => {
+            console.warn(`[vm:${meta.id}] Failed to spawn startup command: ${err instanceof Error ? err.message : String(err)}`);
+          });
+        }
 
         // Watch unexpected VM exits (e.g., user ran `poweroff` inside the shell)
         void vm.exited.then(async () => {
@@ -587,7 +612,8 @@ export class VmManager {
       cpus: source.cpus,
       network: source.network,
       keepAlive: source.keepAlive,
-      autoStartOnBoot: false
+      autoStartOnBoot: false,
+      startupCommand: source.startupCommand
     });
 
     const srcPaths = this.storage.instancePaths(userId, sourceId);
@@ -677,14 +703,29 @@ export class VmManager {
 
     if (tabId && tabId !== "default") {
       const found = rt.terminals.get(tabId);
-      if (found && !found.isClosed) return found;
+      if (found && (!found.isClosed || found.retainAfterExit)) return found;
     }
     if (tabId === "default" && rt.terminals.size > 0) {
-      const first = [...rt.terminals.values()].find((t) => !t.isClosed);
-      if (first) return first;
+      const firstLive = [...rt.terminals.values()].find((t) => !t.isClosed);
+      if (firstLive) return firstLive;
     }
 
     return this.spawnTerminal(userId, instanceId, size);
+  }
+
+  private async spawnStartupTerminal(rt: RunningInstance, meta: InstanceMeta): Promise<void> {
+    const cmd = meta.startupCommand.trim();
+    if (!cmd || !rt.vm || rt.status !== "running") return;
+    const secretEnv = await this.secrets.resolveEffectiveSecrets(meta.userId, meta.id);
+    const script = `[ -f /etc/profile ] && . /etc/profile >/dev/null 2>&1 || true\ncd /work 2>/dev/null || true\n${cmd}`;
+    const pty = await rt.vm.spawn("/bin/sh", ["-c", script], {
+      cols: 100,
+      rows: 30,
+      term: "xterm-256color",
+      env: secretEnv
+    });
+    const session = new TerminalSession("startup", "⚡ Startup", pty, () => {}, { retainAfterExit: true });
+    rt.terminals.set("startup", session);
   }
 
   async spawnTerminal(

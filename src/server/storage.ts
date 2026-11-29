@@ -119,7 +119,8 @@ export class InstanceStorage {
           metas.push({
             ...(parsed as InstanceMeta),
             keepAlive: Boolean(parsed.keepAlive),
-            autoStartOnBoot: Boolean(parsed.autoStartOnBoot)
+            autoStartOnBoot: Boolean(parsed.autoStartOnBoot),
+            startupCommand: typeof parsed.startupCommand === "string" ? parsed.startupCommand : ""
           });
         } catch {
           // ignore unreadable or partial metadata
@@ -139,7 +140,8 @@ export class InstanceStorage {
       return {
         ...(parsed as InstanceMeta),
         keepAlive: Boolean(parsed.keepAlive),
-        autoStartOnBoot: Boolean(parsed.autoStartOnBoot)
+        autoStartOnBoot: Boolean(parsed.autoStartOnBoot),
+        startupCommand: typeof parsed.startupCommand === "string" ? parsed.startupCommand : ""
       };
     } catch (err: unknown) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
@@ -165,6 +167,7 @@ export class InstanceStorage {
     network: boolean;
     keepAlive?: boolean;
     autoStartOnBoot?: boolean;
+    startupCommand?: string;
   }): Promise<InstanceMeta> {
     const now = new Date().toISOString();
     const id = generateInstanceId(params.name);
@@ -178,6 +181,7 @@ export class InstanceStorage {
       network: params.network,
       keepAlive: Boolean(params.keepAlive),
       autoStartOnBoot: Boolean(params.autoStartOnBoot),
+      startupCommand: (params.startupCommand ?? "").trim().slice(0, 2000),
       createdAt: now,
       updatedAt: now,
       lastStartedAt: null

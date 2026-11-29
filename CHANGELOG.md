@@ -2,6 +2,14 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.6.0] - 2026-11-29
+
+### Added
+- **Per-Instance Startup Command & `⚡ Startup` Tab**:
+  - Added an optional **Startup Command** field in Create Instance and Instance Settings, with 1-click preset buttons for `/work/boot.sh` (`sh /work/boot.sh`) and **Gitea Runner** (`cd /work/runner && ./act_runner daemon`, which also enables `Keep running` + `Auto-start on restart`).
+  - Runs automatically in `/work` with all instance `$SECRET` env vars inside a dedicated **`⚡ Startup`** terminal tab on every VM start and Cloudron auto-boot, retaining its 128 KiB scrollback log even if a one-shot boot script exits.
+  - Bumped Service Worker cache to `kernbox-shell-v7`.
+
 ## [0.5.0] - 2026-11-29
 
 ### Added

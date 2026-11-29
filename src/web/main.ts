@@ -911,6 +911,16 @@ function renderModal(): void {
               <input type="checkbox" id="new-autostart-boot" />
               <span>Auto-start after app / Cloudron restart</span>
             </label>
+            <div class="field" style="margin-top:8px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px;">
+                <label for="new-startup-cmd" style="margin:0;">Startup Command (optional)</label>
+                <div style="display:flex;gap:4px;">
+                  <button type="button" class="btn btn-sm" id="new-preset-bootsh" title="Run /work/boot.sh">/work/boot.sh</button>
+                  <button type="button" class="btn btn-sm" id="new-preset-runner" title="Start Gitea act_runner">Gitea Runner</button>
+                </div>
+              </div>
+              <textarea id="new-startup-cmd" class="input" rows="2" placeholder="e.g. sh /work/boot.sh" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false"></textarea>
+            </div>
             <label class="checkbox-row">
               <input type="checkbox" id="new-autostart" checked />
               <span>Start instance immediately</span>
@@ -937,6 +947,15 @@ function renderModal(): void {
       renderModal();
     });
 
+    layer.querySelector("#new-preset-bootsh")?.addEventListener("click", () => {
+      (document.getElementById("new-startup-cmd") as HTMLTextAreaElement).value = "sh /work/boot.sh";
+    });
+    layer.querySelector("#new-preset-runner")?.addEventListener("click", () => {
+      (document.getElementById("new-startup-cmd") as HTMLTextAreaElement).value = "cd /work/runner && ./act_runner daemon";
+      (document.getElementById("new-keepalive") as HTMLInputElement).checked = true;
+      (document.getElementById("new-autostart-boot") as HTMLInputElement).checked = true;
+    });
+
     layer.querySelector("#create-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       const submitBtn = document.getElementById("create-submit") as HTMLButtonElement;
@@ -946,6 +965,7 @@ function renderModal(): void {
       const network = (document.getElementById("new-net") as HTMLInputElement).checked;
       const keepAlive = (document.getElementById("new-keepalive") as HTMLInputElement).checked;
       const autoStartOnBoot = (document.getElementById("new-autostart-boot") as HTMLInputElement).checked;
+      const startupCommand = (document.getElementById("new-startup-cmd") as HTMLTextAreaElement).value.trim();
       const autoStart = (document.getElementById("new-autostart") as HTMLInputElement).checked;
 
       submitBtn.disabled = true;
@@ -959,6 +979,7 @@ function renderModal(): void {
           network,
           keepAlive,
           autoStartOnBoot,
+          startupCommand,
           autoStart
         });
         state.modal = null;
@@ -1093,6 +1114,19 @@ function renderModal(): void {
               <input type="checkbox" id="edit-autostart-boot" ${inst.autoStartOnBoot ? "checked" : ""} />
               <span>Auto-start automatically after app / Cloudron restart</span>
             </label>
+            <div class="field" style="margin-top:10px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px;">
+                <label for="edit-startup-cmd" style="margin:0;">Startup Command (runs on VM boot)</label>
+                <div style="display:flex;gap:4px;">
+                  <button type="button" class="btn btn-sm" id="edit-preset-bootsh" title="Run /work/boot.sh">/work/boot.sh</button>
+                  <button type="button" class="btn btn-sm" id="edit-preset-runner" title="Start Gitea act_runner">Gitea Runner</button>
+                </div>
+              </div>
+              <textarea id="edit-startup-cmd" class="input" rows="2" placeholder="e.g. sh /work/boot.sh or cd /work/runner && ./act_runner daemon" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false">${escapeHtml(inst.startupCommand || "")}</textarea>
+              <div style="font-size:11.5px;color:var(--text-muted);margin-top:4px;">
+                Runs in <code>/work</code> inside a dedicated <strong>⚡ Startup</strong> tab on every start &amp; auto-boot.
+              </div>
+            </div>
             <div class="modal-actions">
               <button type="button" class="btn" id="modal-cancel">Cancel</button>
               <button type="submit" class="btn btn-primary">Save</button>
@@ -1105,6 +1139,14 @@ function renderModal(): void {
       state.modal = null;
       renderModal();
     });
+    layer.querySelector("#edit-preset-bootsh")?.addEventListener("click", () => {
+      (document.getElementById("edit-startup-cmd") as HTMLTextAreaElement).value = "sh /work/boot.sh";
+    });
+    layer.querySelector("#edit-preset-runner")?.addEventListener("click", () => {
+      (document.getElementById("edit-startup-cmd") as HTMLTextAreaElement).value = "cd /work/runner && ./act_runner daemon";
+      (document.getElementById("edit-keepalive") as HTMLInputElement).checked = true;
+      (document.getElementById("edit-autostart-boot") as HTMLInputElement).checked = true;
+    });
     layer.querySelector("#rename-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       const name = (document.getElementById("edit-name") as HTMLInputElement).value.trim();
@@ -1113,10 +1155,11 @@ function renderModal(): void {
       const network = (document.getElementById("edit-net") as HTMLInputElement).checked;
       const keepAlive = (document.getElementById("edit-keepalive") as HTMLInputElement).checked;
       const autoStartOnBoot = (document.getElementById("edit-autostart-boot") as HTMLInputElement).checked;
+      const startupCommand = (document.getElementById("edit-startup-cmd") as HTMLTextAreaElement).value.trim();
       state.modal = null;
       renderModal();
       try {
-        await api.updateInstance(inst.id, { name, memoryMiB, cpus, network, keepAlive, autoStartOnBoot });
+        await api.updateInstance(inst.id, { name, memoryMiB, cpus, network, keepAlive, autoStartOnBoot, startupCommand });
         await refreshInstances(false);
         toast("Settings saved", "success");
       } catch (err) {
@@ -1906,6 +1949,7 @@ function renderApp(connectIfRunning: boolean): void {
         ${inst.network ? `<span class="stat-pill">net on</span>` : `<span class="stat-pill">offline</span>`}
         ${inst.keepAlive ? `<span class="stat-pill" title="Idle auto-stop disabled">∞ always on</span>` : ""}
         ${inst.autoStartOnBoot ? `<span class="stat-pill" title="Starts automatically on app restart">↻ auto-boot</span>` : ""}
+        ${inst.startupCommand ? `<span class="stat-pill" title="Startup command: ${escapeHtml(inst.startupCommand)}">⚡ startup</span>` : ""}
       </div>
     </div>
     <div class="topbar-actions">

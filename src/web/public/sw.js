@@ -1,4 +1,4 @@
-const CACHE_NAME = "kernbox-shell-v6";
+const CACHE_NAME = "kernbox-shell-v7";
 const SHELL_ASSETS = ["/", "/manifest.webmanifest", "/icons/icon-192.png", "/icons/icon-512.png"];
 
 self.addEventListener("install", (event) => {
