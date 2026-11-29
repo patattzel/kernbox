@@ -14,7 +14,9 @@
 
 ---
 
-## Screenshots
+## Screenshots & Video Showcase
+
+- **Video Showcase (31s, 1280×800 MP4):** [`docs/showcase.mp4`](docs/showcase.mp4)
 
 ### Multi-Instance Linux Playground, Live Terminal & `/work` Files
 
