@@ -31,6 +31,26 @@ export interface ExecCommandResult {
   truncated: boolean;
 }
 
+export interface InstanceTailscaleConfig {
+  enabled: boolean;
+  hostname: string;
+  controlURL: string;
+  exitNode: string;
+  acceptRoutes: boolean;
+  ephemeral: boolean;
+}
+
+export interface InstanceTailscaleStatusView {
+  state: string;
+  name: string;
+  addresses: string[];
+  authURL?: string;
+  peerCount: number;
+  exitNode?: { selected: string; usable: boolean; reason?: string } | null;
+  exitNodes?: Array<{ name: string; hostname: string; address: string; online: boolean | null }>;
+  error?: string;
+}
+
 export interface InstanceMeta {
   id: string;
   userId: string;
@@ -42,6 +62,7 @@ export interface InstanceMeta {
   keepAlive: boolean;
   autoStartOnBoot: boolean;
   startupCommand: string;
+  tailscale: InstanceTailscaleConfig;
   createdAt: string;
   updatedAt: string;
   lastStartedAt: string | null;
@@ -69,10 +90,14 @@ export interface InstanceStatsView {
 export interface InstanceView extends InstanceMeta {
   status: InstanceStatus;
   errorMessage?: string;
+  meshHostname: string;
   diskUsageBytes: number;
   workUsageBytes: number;
   secretCount: number;
   publicShareCount: number;
+  hasTailscaleAuthKey: boolean;
+  hasTailscaleState: boolean;
+  tailscaleStatus?: InstanceTailscaleStatusView;
   terminals: TerminalTabSummary[];
   stats?: InstanceStatsView;
 }

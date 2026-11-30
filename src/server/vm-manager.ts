@@ -2,7 +2,16 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import type { Writable } from "node:stream";
-import { createKernel, MemoryFs, nodeFs, type Pty, type WorkerKernel } from "unkernel/node";
+import {
+  createKernel,
+  MemoryFs,
+  nodeFs,
+  type GuestSocket,
+  type Pty,
+  type TailscaleEvent,
+  type TailscaleSpec,
+  type WorkerKernel
+} from "unkernel/node";
 import type { WebSocket } from "ws";
 import { exportInstanceArchive, extractInstanceArchive } from "./archive.js";
 import type { AppConfig } from "./config.js";
@@ -11,8 +20,17 @@ import type { DistroManager } from "./distro-manager.js";
 import type { SafeWispServer } from "./safe-wisp.js";
 import type { SecretVault } from "./secrets.js";
 import type { PublicShareStore } from "./shares.js";
-import type { InstanceStorage } from "./storage.js";
-import type { DistroId, InstanceMeta, InstanceStatus, InstanceView, TerminalTabSummary } from "./types.js";
+import { meshHostnameForMeta, meshSlugForName, type InstanceStorage } from "./storage.js";
+import { sanitizeTailscaleConfig, TailscaleCredentialStore, validateControlUrl } from "./tailscale-store.js";
+import type {
+  DistroId,
+  InstanceMeta,
+  InstanceStatus,
+  InstanceTailscaleConfig,
+  InstanceTailscaleStatusView,
+  InstanceView,
+  TerminalTabSummary
+} from "./types.js";
 
 const SCROLLBACK_LIMIT_BYTES = 128 * 1024;
 const GRACEFUL_SHUTDOWN_TIMEOUT_MS = 6_000;
@@ -188,6 +206,7 @@ interface RunningInstance {
   terminals: Map<string, TerminalSession>;
   nextTabNum: number;
   lastActivityMs: number;
+  tailscaleStatus?: InstanceTailscaleStatusView;
   startPromise?: Promise<void>;
   stopPromise?: Promise<void>;
 }
@@ -199,6 +218,7 @@ export class VmManager {
   private readonly wisp: SafeWispServer;
   private readonly secrets: SecretVault;
   private readonly shares: PublicShareStore;
+  private readonly tailscaleCreds: TailscaleCredentialStore;
   private readonly runtime = new Map<string, RunningInstance>();
   private idleTimer: NodeJS.Timeout | null = null;
   private shuttingDown = false;
@@ -209,7 +229,8 @@ export class VmManager {
     distros: DistroManager,
     wisp: SafeWispServer,
     secrets: SecretVault,
-    shares: PublicShareStore
+    shares: PublicShareStore,
+    tailscaleCreds?: TailscaleCredentialStore
   ) {
     this.config = config;
     this.storage = storage;
@@ -217,6 +238,12 @@ export class VmManager {
     this.wisp = wisp;
     this.secrets = secrets;
     this.shares = shares;
+    this.tailscaleCreds = tailscaleCreds ?? new TailscaleCredentialStore(config.dataDir);
+
+    // Wire per-user inter-VM private mesh (<name>.kernbox.local / <name>.internal)
+    this.wisp.setMeshConnector((userId, fromInstanceId, targetRef, port) =>
+      this.connectMeshPeer(userId, fromInstanceId, targetRef, port)
+    );
 
     if (this.config.idleTimeoutMs > 0) {
       this.idleTimer = setInterval(() => {
@@ -262,10 +289,11 @@ export class VmManager {
   private async toView(meta: InstanceMeta): Promise<InstanceView> {
     const rt = this.runtime.get(this.key(meta.userId, meta.id));
     const paths = this.storage.instancePaths(meta.userId, meta.id);
-    const [diskUsageBytes, workUsageBytes, secretCount] = await Promise.all([
+    const [diskUsageBytes, workUsageBytes, secretCount, tsCreds] = await Promise.all([
       this.storage.allocatedFileBytes(paths.dataImgPath),
       this.storage.dirUsageBytes(paths.workDir),
-      this.secrets.countEffectiveSecrets(meta.userId, meta.id)
+      this.secrets.countEffectiveSecrets(meta.userId, meta.id),
+      this.tailscaleCreds.read(meta.userId, meta.id)
     ]);
 
     let statsView: InstanceView["stats"];
@@ -292,10 +320,14 @@ export class VmManager {
       ...meta,
       status: rt?.status ?? "stopped",
       errorMessage: rt?.errorMessage,
+      meshHostname: meshHostnameForMeta(meta),
       diskUsageBytes,
       workUsageBytes,
       secretCount,
       publicShareCount: this.shares.countForInstance(meta.userId, meta.id),
+      hasTailscaleAuthKey: Boolean(tsCreds.authKey),
+      hasTailscaleState: Boolean(tsCreds.state),
+      tailscaleStatus: rt?.tailscaleStatus,
       terminals: rt ? [...rt.terminals.values()].map((t) => t.summary()) : [],
       stats: statsView
     };
@@ -311,6 +343,8 @@ export class VmManager {
     keepAlive?: boolean;
     autoStartOnBoot?: boolean;
     startupCommand?: string;
+    tailscale?: Partial<InstanceTailscaleConfig>;
+    tailscaleAuthKey?: string;
   }): Promise<InstanceView> {
     const existing = await this.storage.listInstances(params.userId);
     if (existing.length >= this.config.maxInstancesPerUser) {
@@ -331,6 +365,10 @@ export class VmManager {
     const keepAlive = Boolean(params.keepAlive);
     const autoStartOnBoot = Boolean(params.autoStartOnBoot);
     const startupCommand = (params.startupCommand ?? "").trim().slice(0, 2000);
+    const tailscale = sanitizeTailscaleConfig(params.tailscale);
+    if (tailscale.controlURL) {
+      await validateControlUrl(tailscale.controlURL, this.config.allowPrivateNetwork);
+    }
 
     const meta = await this.storage.createInstanceRecord({
       userId: params.userId,
@@ -341,8 +379,13 @@ export class VmManager {
       network,
       keepAlive,
       autoStartOnBoot,
-      startupCommand
+      startupCommand,
+      tailscale
     });
+
+    if (typeof params.tailscaleAuthKey === "string" && params.tailscaleAuthKey.trim()) {
+      await this.tailscaleCreds.updateAuthKey(params.userId, meta.id, params.tailscaleAuthKey);
+    }
 
     const paths = this.storage.instancePaths(params.userId, meta.id);
     await this.distros.ensureDataDisk(paths.dataImgPath);
@@ -360,6 +403,9 @@ export class VmManager {
       keepAlive?: boolean;
       autoStartOnBoot?: boolean;
       startupCommand?: string;
+      tailscale?: Partial<InstanceTailscaleConfig>;
+      tailscaleAuthKey?: string;
+      clearTailscaleAuthKey?: boolean;
     }
   ): Promise<InstanceView> {
     const meta = await this.storage.readMeta(userId, instanceId);
@@ -391,8 +437,36 @@ export class VmManager {
     if (typeof patch.startupCommand === "string") {
       meta.startupCommand = patch.startupCommand.trim().slice(0, 2000);
     }
+    if (patch.tailscale && typeof patch.tailscale === "object") {
+      const merged = sanitizeTailscaleConfig({ ...meta.tailscale, ...patch.tailscale });
+      if (merged.controlURL) {
+        await validateControlUrl(merged.controlURL, this.config.allowPrivateNetwork);
+      }
+      meta.tailscale = merged;
+      // Live exit-node switching on an already-running Tailscale client (no reboot required)
+      const rt = this.runtime.get(this.key(userId, instanceId));
+      if (rt?.vm?.tailscale && rt.status === "running") {
+        try {
+          rt.vm.tailscale.setExitNode(merged.exitNode || null);
+        } catch {
+          // ignore if client not ready yet
+        }
+      }
+    }
+    if (patch.clearTailscaleAuthKey) {
+      await this.tailscaleCreds.updateAuthKey(userId, instanceId, null);
+    } else if (typeof patch.tailscaleAuthKey === "string" && patch.tailscaleAuthKey.trim()) {
+      await this.tailscaleCreds.updateAuthKey(userId, instanceId, patch.tailscaleAuthKey);
+    }
     meta.updatedAt = new Date().toISOString();
     await this.storage.writeMeta(meta);
+    return this.toView(meta);
+  }
+
+  async resetTailscaleIdentity(userId: string, instanceId: string): Promise<InstanceView> {
+    const meta = await this.storage.readMeta(userId, instanceId);
+    if (!meta) throw new Error("Instance not found");
+    await this.tailscaleCreds.clearState(userId, instanceId);
     return this.toView(meta);
   }
 
@@ -440,6 +514,64 @@ export class VmManager {
         await this.distros.ensureDataDisk(paths.dataImgPath);
         const distroPath = await this.distros.resolveDistroPath(meta.distro);
 
+        let tailscaleSpec: TailscaleSpec | undefined;
+        if (meta.network && meta.tailscale?.enabled) {
+          const tsCreds = await this.tailscaleCreds.read(userId, instanceId);
+          const validatedControlUrl = meta.tailscale.controlURL
+            ? await validateControlUrl(meta.tailscale.controlURL, this.config.allowPrivateNetwork)
+            : undefined;
+          tailscaleSpec = {
+            hostname: meta.tailscale.hostname || meshSlugForName(meta.name) || meta.id,
+            ...(validatedControlUrl ? { controlURL: validatedControlUrl } : {}),
+            ...(tsCreds.authKey ? { authKey: tsCreds.authKey } : {}),
+            ...(tsCreds.state ? { state: tsCreds.state } : {}),
+            ...(meta.tailscale.exitNode ? { exitNode: meta.tailscale.exitNode } : {}),
+            acceptRoutes: meta.tailscale.acceptRoutes,
+            ephemeral: meta.tailscale.ephemeral
+          };
+          rt.tailscaleStatus = {
+            state: "starting",
+            name: tailscaleSpec.hostname || meta.name,
+            addresses: [],
+            peerCount: 0
+          };
+        }
+
+        const handleTailscaleEvent = (ev: TailscaleEvent) => {
+          if (ev.type === "state") {
+            void this.tailscaleCreds.saveState(userId, instanceId, ev.state).catch((err) => {
+              console.warn(`[vm:${meta.id}] Failed to save encrypted Tailscale state:`, err);
+            });
+          } else if (ev.type === "authurl") {
+            rt.tailscaleStatus = {
+              state: rt.tailscaleStatus?.state || "needs-login",
+              name: rt.tailscaleStatus?.name || meta.name,
+              addresses: rt.tailscaleStatus?.addresses || [],
+              peerCount: rt.tailscaleStatus?.peerCount || 0,
+              authURL: ev.url
+            };
+          } else if (ev.type === "status") {
+            const st = ev.status;
+            rt.tailscaleStatus = {
+              state: st.state,
+              name: st.name || meta.tailscale?.hostname || meta.name,
+              addresses: st.addresses || [],
+              authURL: st.authURL || (st.state === "needs-login" ? rt.tailscaleStatus?.authURL : undefined),
+              peerCount: st.peers?.length ?? 0,
+              exitNode: st.exitNode
+                ? { selected: st.exitNode.selected, usable: st.exitNode.usable, reason: st.exitNode.reason }
+                : null,
+              exitNodes: st.exitNodes?.map((n) => ({
+                name: n.name,
+                hostname: n.hostname,
+                address: n.address,
+                online: n.online
+              })),
+              error: st.error
+            };
+          }
+        };
+
         const vm = await createKernel({
           worker: true,
           distro: distroPath,
@@ -450,11 +582,13 @@ export class VmManager {
                 backend: {
                   kind: "wisp",
                   servers: this.wisp.url,
-                  headers: this.wisp.headers
+                  headers: this.wisp.headersForInstance(userId, instanceId)
                 },
+                ...(tailscaleSpec ? { tailscale: tailscaleSpec } : {}),
                 hostLoopback: false
               }
             : undefined,
+          ...(tailscaleSpec ? { onTailscale: handleTailscaleEvent } : {}),
           memoryMiB: meta.memoryMiB,
           cpus: Math.max(1, Math.min(this.config.maxCpusPerInstance, meta.cpus || 1)),
           jit: true,
@@ -662,6 +796,7 @@ export class VmManager {
     await this.stopInstance(userId, instanceId);
     await this.shares.revokeAllForInstance(userId, instanceId);
     await this.secrets.deleteAllInstanceSecrets(userId, instanceId);
+    await this.tailscaleCreds.deleteAll(userId, instanceId);
     await this.storage.deleteInstanceDir(userId, instanceId);
   }
 
@@ -943,6 +1078,31 @@ export class VmManager {
     rt.lastActivityMs = Date.now();
     const normalizedPath = targetPath.startsWith("/") ? targetPath : `/${targetPath}`;
     return rt.vm.fetch(`http://127.0.0.1:${port}${normalizedPath}`, init);
+  }
+
+  /**
+   * Connects a raw TCP stream from one running VM to another running VM belonging
+   * strictly to the SAME user (`<name>.kernbox.local:<port>` or `<name>.internal:<port>`).
+   */
+  async connectMeshPeer(
+    userId: string,
+    _fromInstanceId: string,
+    targetRef: string,
+    port: number
+  ): Promise<GuestSocket> {
+    const targetMeta = await this.storage.resolveInstanceMeta(userId, targetRef);
+    if (!targetMeta) {
+      throw new Error(`Mesh peer "${targetRef}" not found`);
+    }
+    if (!targetMeta.network) {
+      throw new Error(`Mesh peer "${targetMeta.name}" has networking disabled`);
+    }
+    const targetRt = this.runtime.get(this.key(userId, targetMeta.id));
+    if (!targetRt || !targetRt.vm || targetRt.status !== "running") {
+      throw new Error(`Mesh peer "${targetMeta.name}" is not running`);
+    }
+    targetRt.lastActivityMs = Date.now();
+    return targetRt.vm.connect(port, { timeout: 10_000 });
   }
 
   async bootAutoStartInstances(): Promise<number> {

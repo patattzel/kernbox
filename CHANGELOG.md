@@ -2,6 +2,16 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.10.0] - 2026-11-30
+
+### Added
+- **Private Per-User Inter-VM Mesh (`<name>.kernbox.local` & `<name>.internal`)**:
+  - Any running instance can now connect over TCP to any other running instance belonging to the **same user** via `<name>.kernbox.local:<port>` (or `<id>.kernbox.local:<port>` / `<name>.internal:<port>`), routed directly over vsock inside `SafeWispServer` with zero extra host privileges and strict multi-user isolation.
+  - Displays each instance's copyable **Private Mesh DNS** hostname right inside **Instance Settings**.
+- **Per-Instance Tailscale & Headscale Mesh VPN (Pure-JS via `unkernel 0.3.0`)**:
+  - Enable Tailscale or self-hosted Headscale (`controlURL`) per instance directly in **Instance Settings**, supporting either an encrypted Pre-Auth Key (`tskey-auth-...`) or 1-click interactive browser login (`TS Login ↗`), persistent AES-256-GCM encrypted node identity (`tailscale.enc.json`, never exported or cloned), live Exit Node switching (`setExitNode`), subnet route acceptance, ephemeral mode, and SSRF validation on custom `controlURL`s.
+  - Displays live Tailscale status chips (`TS 100.x.y.z` / `TS Login ↗`) directly in the topbar. Bumped Service Worker cache to `kernbox-shell-v13`.
+
 ## [0.9.3] - 2026-11-30
 
 ### Upgraded

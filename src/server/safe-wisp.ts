@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import dns from "node:dns/promises";
 import http from "node:http";
 import net from "node:net";
+import type { GuestSocket } from "unkernel/node";
 import { WebSocketServer, type WebSocket } from "ws";
 
 // Wisp v1 packet types (Mercury Workshop Wisp protocol)
@@ -137,24 +138,53 @@ function makeClosePacket(streamId: number, reason: number): Buffer {
 
 interface StreamEntry {
   socket: net.Socket | null;
+  guestSocket: GuestSocket | null;
+  guestWriter: WritableStreamDefaultWriter<Uint8Array> | null;
   closed: boolean;
   pendingWrites: Buffer[];
 }
 
+export type MeshConnectFn = (
+  userId: string,
+  fromInstanceId: string,
+  targetRef: string,
+  port: number
+) => Promise<GuestSocket>;
+
 export interface SafeWispServerOptions {
   allowPrivateNetwork: boolean;
   log?: (msg: string) => void;
+  meshConnect?: MeshConnectFn;
+}
+
+const MESH_SUFFIXES = [".kernbox.local", ".internal"] as const;
+
+export function parseMeshTarget(hostname: string): string | null {
+  const lower = hostname.trim().toLowerCase().replace(/\.$/, "");
+  for (const suffix of MESH_SUFFIXES) {
+    if (lower.endsWith(suffix)) {
+      const target = lower.slice(0, -suffix.length);
+      if (target && !target.includes(".") && target.length <= 64) {
+        return target;
+      }
+      return null;
+    }
+  }
+  return null;
 }
 
 /**
  * In-process Wisp v1 relay bound strictly to 127.0.0.1 with an ephemeral port
  * and per-process secret header token. Resolves DNS on the host and blocks
- * private/loopback/Docker/Cloudron-internal IP ranges before connecting.
+ * private/loopback/Docker/Cloudron-internal IP ranges before connecting, while
+ * routing `<instance>.kernbox.local` / `<instance>.internal` TCP traffic across
+ * the same user's running VMs over vsock.
  */
 export class SafeWispServer {
   private readonly allowPrivateNetwork: boolean;
   private readonly log: (msg: string) => void;
   private readonly token: string;
+  private meshConnect: MeshConnectFn | null;
   private server: http.Server | null = null;
   private wss: WebSocketServer | null = null;
   private port = 0;
@@ -162,7 +192,12 @@ export class SafeWispServer {
   constructor(opts: SafeWispServerOptions) {
     this.allowPrivateNetwork = opts.allowPrivateNetwork;
     this.log = opts.log ?? (() => {});
+    this.meshConnect = opts.meshConnect ?? null;
     this.token = crypto.randomBytes(32).toString("hex");
+  }
+
+  setMeshConnector(fn: MeshConnectFn | null): void {
+    this.meshConnect = fn;
   }
 
   get url(): string {
@@ -173,6 +208,14 @@ export class SafeWispServer {
   get headers(): Record<string, string> {
     return {
       "x-kernbox-wisp-token": this.token
+    };
+  }
+
+  headersForInstance(userId: string, instanceId: string): Record<string, string> {
+    return {
+      "x-kernbox-wisp-token": this.token,
+      "x-kernbox-user-id": Buffer.from(userId, "utf8").toString("base64url"),
+      "x-kernbox-instance-id": instanceId
     };
   }
 
@@ -198,8 +241,15 @@ export class SafeWispServer {
         socket.destroy();
         return;
       }
+      const rawUid = req.headers["x-kernbox-user-id"];
+      const userId =
+        typeof rawUid === "string" && rawUid.length > 0
+          ? Buffer.from(rawUid, "base64url").toString("utf8")
+          : null;
+      const rawInst = req.headers["x-kernbox-instance-id"];
+      const instanceId = typeof rawInst === "string" && rawInst.length > 0 ? rawInst : null;
       this.wss!.handleUpgrade(req, socket, head, (ws) => {
-        this.handleClient(ws);
+        this.handleClient(ws, { userId, instanceId });
       });
     });
 
@@ -231,7 +281,7 @@ export class SafeWispServer {
     }
   }
 
-  private handleClient(ws: WebSocket): void {
+  private handleClient(ws: WebSocket, clientCtx: { userId: string | null; instanceId: string | null }): void {
     const streams = new Map<number, StreamEntry>();
 
     const sendSafe = (buf: Buffer): void => {
@@ -249,6 +299,19 @@ export class SafeWispServer {
       if (entry.socket) {
         entry.socket.destroy();
         entry.socket = null;
+      }
+      if (entry.guestWriter) {
+        try {
+          entry.guestWriter.releaseLock();
+        } catch {
+          // ignore
+        }
+        entry.guestWriter = null;
+      }
+      if (entry.guestSocket) {
+        const gs = entry.guestSocket;
+        entry.guestSocket = null;
+        void gs.close().catch(() => {});
       }
       if (notifyClient) {
         sendSafe(makeClosePacket(streamId, reason));
@@ -281,9 +344,20 @@ export class SafeWispServer {
           sendSafe(makeClosePacket(streamId, CLOSE_REASON_INVALID_INFO));
           return;
         }
-        const entry: StreamEntry = { socket: null, closed: false, pendingWrites: [] };
+        const entry: StreamEntry = {
+          socket: null,
+          guestSocket: null,
+          guestWriter: null,
+          closed: false,
+          pendingWrites: []
+        };
         streams.set(streamId, entry);
-        void this.openTcpStream(streamId, hostname, port, entry, sendSafe, closeStream);
+        const meshTarget = parseMeshTarget(hostname);
+        if (meshTarget !== null) {
+          void this.openMeshStream(clientCtx, streamId, meshTarget, port, entry, sendSafe, closeStream);
+        } else {
+          void this.openTcpStream(streamId, hostname, port, entry, sendSafe, closeStream);
+        }
         return;
       }
 
@@ -291,13 +365,22 @@ export class SafeWispServer {
         const entry = streams.get(streamId);
         if (!entry || entry.closed) return;
         const copy = Buffer.from(payload);
-        if (!entry.socket) {
+        if (!entry.socket && !entry.guestWriter) {
           if (entry.pendingWrites.length < INITIAL_BUFFER_PACKETS) {
             entry.pendingWrites.push(copy);
           }
-        } else {
+        } else if (entry.socket) {
           entry.socket.write(copy);
           sendSafe(makeContinuePacket(streamId, INITIAL_BUFFER_PACKETS));
+        } else if (entry.guestWriter) {
+          void entry.guestWriter
+            .write(copy)
+            .then(() => {
+              if (!entry.closed) sendSafe(makeContinuePacket(streamId, INITIAL_BUFFER_PACKETS));
+            })
+            .catch(() => {
+              closeStream(streamId, CLOSE_REASON_NETWORK_ERROR, true);
+            });
         }
         return;
       }
@@ -318,6 +401,81 @@ export class SafeWispServer {
         closeStream(streamId, CLOSE_REASON_NETWORK_ERROR, false);
       }
     });
+  }
+
+  private async openMeshStream(
+    clientCtx: { userId: string | null; instanceId: string | null },
+    streamId: number,
+    targetRef: string,
+    port: number,
+    entry: StreamEntry,
+    sendSafe: (buf: Buffer) => void,
+    closeStream: (id: number, reason: number, notifyClient: boolean) => void
+  ): Promise<void> {
+    if (!clientCtx.userId || !this.meshConnect) {
+      closeStream(streamId, CLOSE_REASON_UNREACHABLE, true);
+      return;
+    }
+
+    let gs: GuestSocket;
+    try {
+      gs = await this.meshConnect(clientCtx.userId, clientCtx.instanceId || "", targetRef, port);
+    } catch (err) {
+      const code = (err as { code?: string })?.code || "";
+      const msg = err instanceof Error ? err.message.toLowerCase() : "";
+      const reason =
+        code === "ECONNREFUSED" || msg.includes("refused")
+          ? CLOSE_REASON_REFUSED
+          : code === "ETIMEDOUT" || msg.includes("timeout")
+            ? CLOSE_REASON_TIMEOUT
+            : CLOSE_REASON_UNREACHABLE;
+      closeStream(streamId, reason, true);
+      return;
+    }
+
+    if (entry.closed) {
+      void gs.close().catch(() => {});
+      return;
+    }
+
+    const writer = gs.writable.getWriter();
+    entry.guestSocket = gs;
+    entry.guestWriter = writer;
+
+    try {
+      for (const chunk of entry.pendingWrites) {
+        await writer.write(chunk);
+      }
+      entry.pendingWrites.length = 0;
+      sendSafe(makeContinuePacket(streamId, INITIAL_BUFFER_PACKETS));
+    } catch {
+      closeStream(streamId, CLOSE_REASON_NETWORK_ERROR, true);
+      return;
+    }
+
+    // Pump bytes from target guest VM back into the caller's Wisp stream
+    const reader = gs.readable.getReader();
+    try {
+      while (!entry.closed) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        const buf = Buffer.from(value.buffer, value.byteOffset, value.byteLength);
+        const maxChunk = 32768;
+        for (let off = 0; off < buf.byteLength; off += maxChunk) {
+          sendSafe(makePacket(PACKET_DATA, streamId, buf.subarray(off, Math.min(off + maxChunk, buf.byteLength))));
+        }
+      }
+      closeStream(streamId, CLOSE_REASON_VOLUNTARY, true);
+    } catch {
+      closeStream(streamId, CLOSE_REASON_NETWORK_ERROR, true);
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore
+      }
+    }
   }
 
   private async openTcpStream(

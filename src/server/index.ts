@@ -292,6 +292,8 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       const keepAlive = req.body?.keepAlive === true;
       const autoStartOnBoot = req.body?.autoStartOnBoot === true;
       const startupCommand = typeof req.body?.startupCommand === "string" ? req.body.startupCommand : "";
+      const tailscale = req.body?.tailscale && typeof req.body.tailscale === "object" ? req.body.tailscale : undefined;
+      const tailscaleAuthKey = typeof req.body?.tailscaleAuthKey === "string" ? req.body.tailscaleAuthKey : undefined;
       const autoStart = req.body?.autoStart === true;
 
       let instance = await vmManager.createInstance({
@@ -303,7 +305,9 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         network,
         keepAlive,
         autoStartOnBoot,
-        startupCommand
+        startupCommand,
+        tailscale,
+        tailscaleAuthKey
       });
       if (autoStart) {
         instance = await vmManager.startInstance(req.user!.id, instance.id);
@@ -497,8 +501,25 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         network: typeof req.body?.network === "boolean" ? req.body.network : undefined,
         keepAlive: typeof req.body?.keepAlive === "boolean" ? req.body.keepAlive : undefined,
         autoStartOnBoot: typeof req.body?.autoStartOnBoot === "boolean" ? req.body.autoStartOnBoot : undefined,
-        startupCommand: typeof req.body?.startupCommand === "string" ? req.body.startupCommand : undefined
+        startupCommand: typeof req.body?.startupCommand === "string" ? req.body.startupCommand : undefined,
+        tailscale: req.body?.tailscale && typeof req.body.tailscale === "object" ? req.body.tailscale : undefined,
+        tailscaleAuthKey: typeof req.body?.tailscaleAuthKey === "string" ? req.body.tailscaleAuthKey : undefined,
+        clearTailscaleAuthKey: req.body?.clearTailscaleAuthKey === true
       });
+      res.json({ instance });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.post("/instances/:id/tailscale/reset", auth.requireScope("full"), async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    if (!isValidInstanceId(id)) {
+      res.status(400).json({ error: "Invalid instance ID" });
+      return;
+    }
+    try {
+      const instance = await vmManager.resetTailscaleIdentity(req.user!.id, id);
       res.json({ instance });
     } catch (err) {
       res.status(statusForError(err)).json({ error: errorMessage(err) });

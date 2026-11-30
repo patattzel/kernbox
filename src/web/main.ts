@@ -1265,11 +1265,20 @@ function renderModal(): void {
       <div class="modal-backdrop" id="modal-backdrop">
         <div class="modal">
           <h3>Instance Settings</h3>
-          <div class="field" style="margin-bottom:12px;">
-            <label>Instance ID (API &amp; MCP accept ID or Name)</label>
-            <div style="display:flex;gap:6px;align-items:center;">
-              <input id="settings-instance-id" class="input" type="text" readonly value="${escapeHtml(inst.id)}" style="font-family:var(--font-mono);font-size:12px;color:var(--text-secondary);" />
-              <button type="button" class="btn btn-sm" id="copy-settings-id">Copy ID</button>
+          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:12px;">
+            <div class="field" style="margin:0;">
+              <label>Instance ID (API &amp; MCP)</label>
+              <div style="display:flex;gap:4px;align-items:center;">
+                <input id="settings-instance-id" class="input" type="text" readonly value="${escapeHtml(inst.id)}" style="font-family:var(--font-mono);font-size:11.5px;color:var(--text-secondary);" />
+                <button type="button" class="btn btn-sm" id="copy-settings-id">Copy</button>
+              </div>
+            </div>
+            <div class="field" style="margin:0;">
+              <label>Private Mesh DNS (VM-to-VM)</label>
+              <div style="display:flex;gap:4px;align-items:center;">
+                <input id="settings-mesh-host" class="input" type="text" readonly value="${escapeHtml(inst.meshHostname)}" style="font-family:var(--font-mono);font-size:11.5px;color:var(--accent);" />
+                <button type="button" class="btn btn-sm" id="copy-mesh-host">Copy</button>
+              </div>
             </div>
           </div>
           <form id="rename-form">
@@ -1316,6 +1325,60 @@ function renderModal(): void {
                 Runs in <code>/work</code> inside a dedicated <strong>⚡ Startup</strong> tab on every start &amp; auto-boot.
               </div>
             </div>
+            <details style="margin-top:12px;border-top:1px solid var(--border);padding-top:10px;" ${inst.tailscale?.enabled ? "open" : ""}>
+              <summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--text-secondary);">🌐 Tailscale / Headscale Mesh VPN${inst.tailscale?.enabled ? " (Enabled)" : ""}</summary>
+              <div style="margin-top:8px;">
+                ${
+                  inst.tailscaleStatus
+                    ? `<div style="padding:8px 10px;border-radius:8px;background:var(--bg-root);border:1px solid var(--border);font-size:12px;margin-bottom:10px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                         <span>Status: <strong>${escapeHtml(inst.tailscaleStatus.state)}</strong>${inst.tailscaleStatus.addresses.length ? ` · <code>${escapeHtml(inst.tailscaleStatus.addresses[0])}</code> (${inst.tailscaleStatus.peerCount} peers)` : ""}${inst.tailscaleStatus.error ? ` · <span style="color:var(--red);">${escapeHtml(inst.tailscaleStatus.error)}</span>` : ""}</span>
+                         ${inst.tailscaleStatus.authURL ? `<a class="btn btn-primary btn-sm" href="${escapeHtml(inst.tailscaleStatus.authURL)}" target="_blank" rel="noopener" style="text-decoration:none;">Sign in to Tailscale ↗</a>` : ""}
+                       </div>`
+                    : ""
+                }
+                <label class="checkbox-row">
+                  <input type="checkbox" id="edit-ts-enabled" ${inst.tailscale?.enabled ? "checked" : ""} />
+                  <span>Connect this VM to Tailscale / Headscale (applies on next start)</span>
+                </label>
+                <div class="field" style="margin-bottom:8px;">
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                    <label for="edit-ts-authkey" style="margin:0;">Pre-Auth Key (optional — leave blank for browser login)</label>
+                    ${inst.hasTailscaleAuthKey ? `<button type="button" class="btn btn-sm" id="btn-ts-clear-key">Clear Key</button>` : ""}
+                  </div>
+                  <input id="edit-ts-authkey" class="input" type="password" autocomplete="off" placeholder="${inst.hasTailscaleAuthKey ? "•••• saved encrypted (enter new key to replace)" : "tskey-auth-..."}" />
+                </div>
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+                  <div class="field" style="margin-bottom:8px;">
+                    <label for="edit-ts-hostname">Tailnet Hostname</label>
+                    <input id="edit-ts-hostname" class="input" type="text" maxlength="63" value="${escapeHtml(inst.tailscale?.hostname || "")}" placeholder="${escapeHtml(inst.name)}" />
+                  </div>
+                  <div class="field" style="margin-bottom:8px;">
+                    <label for="edit-ts-exit">Exit Node (optional)</label>
+                    <input id="edit-ts-exit" class="input" type="text" list="ts-exit-nodes" maxlength="128" value="${escapeHtml(inst.tailscale?.exitNode || "")}" placeholder="Peer name or 100.x IP" />
+                    <datalist id="ts-exit-nodes">
+                      ${(inst.tailscaleStatus?.exitNodes || []).map((n) => `<option value="${escapeHtml(n.hostname || n.name)}">${escapeHtml(n.address)}</option>`).join("")}
+                    </datalist>
+                  </div>
+                </div>
+                <div class="field" style="margin-bottom:8px;">
+                  <label for="edit-ts-control">Custom Control URL (Headscale, optional)</label>
+                  <input id="edit-ts-control" class="input" type="url" maxlength="256" value="${escapeHtml(inst.tailscale?.controlURL || "")}" placeholder="https://controlplane.tailscale.com" />
+                </div>
+                <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:center;justify-content:space-between;">
+                  <div style="display:flex;gap:14px;flex-wrap:wrap;">
+                    <label class="checkbox-row" style="margin:4px 0;">
+                      <input type="checkbox" id="edit-ts-routes" ${inst.tailscale?.acceptRoutes ? "checked" : ""} />
+                      <span>Accept routes</span>
+                    </label>
+                    <label class="checkbox-row" style="margin:4px 0;">
+                      <input type="checkbox" id="edit-ts-ephemeral" ${inst.tailscale?.ephemeral ? "checked" : ""} />
+                      <span>Ephemeral</span>
+                    </label>
+                  </div>
+                  ${inst.hasTailscaleState ? `<button type="button" class="btn btn-sm" id="btn-ts-reset-state">Reset Node Identity</button>` : ""}
+                </div>
+              </div>
+            </details>
             <div class="modal-actions">
               <button type="button" class="btn" id="modal-cancel">Cancel</button>
               <button type="submit" class="btn btn-primary">Save</button>
@@ -1324,6 +1387,7 @@ function renderModal(): void {
         </div>
       </div>
     `;
+    let clearTailscaleAuthKey = false;
     layer.querySelector("#modal-cancel")?.addEventListener("click", () => {
       state.modal = null;
       renderModal();
@@ -1334,6 +1398,32 @@ function renderModal(): void {
         toast(`Copied ID: ${inst.id}`, "success");
       } catch {
         (document.getElementById("settings-instance-id") as HTMLInputElement)?.select();
+      }
+    });
+    layer.querySelector("#copy-mesh-host")?.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(inst.meshHostname);
+        toast(`Copied Mesh DNS: ${inst.meshHostname}`, "success");
+      } catch {
+        (document.getElementById("settings-mesh-host") as HTMLInputElement)?.select();
+      }
+    });
+    layer.querySelector("#btn-ts-clear-key")?.addEventListener("click", () => {
+      clearTailscaleAuthKey = true;
+      const inp = document.getElementById("edit-ts-authkey") as HTMLInputElement;
+      inp.value = "";
+      inp.placeholder = "Key will be cleared on Save";
+      toast("Auth key marked for removal (click Save)", "info");
+    });
+    layer.querySelector("#btn-ts-reset-state")?.addEventListener("click", async () => {
+      if (!window.confirm("Reset saved Tailscale node identity? The VM will register as a fresh node on next boot.")) return;
+      try {
+        await api.resetTailscaleIdentity(inst.id);
+        await refreshInstances(false);
+        renderModal();
+        toast("Tailscale node identity cleared", "success");
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), "error");
       }
     });
     layer.querySelector("#edit-preset-bootsh")?.addEventListener("click", () => {
@@ -1353,10 +1443,30 @@ function renderModal(): void {
       const keepAlive = (document.getElementById("edit-keepalive") as HTMLInputElement).checked;
       const autoStartOnBoot = (document.getElementById("edit-autostart-boot") as HTMLInputElement).checked;
       const startupCommand = (document.getElementById("edit-startup-cmd") as HTMLTextAreaElement).value.trim();
+      const tailscale = {
+        enabled: (document.getElementById("edit-ts-enabled") as HTMLInputElement).checked,
+        hostname: (document.getElementById("edit-ts-hostname") as HTMLInputElement).value.trim(),
+        controlURL: (document.getElementById("edit-ts-control") as HTMLInputElement).value.trim(),
+        exitNode: (document.getElementById("edit-ts-exit") as HTMLInputElement).value.trim(),
+        acceptRoutes: (document.getElementById("edit-ts-routes") as HTMLInputElement).checked,
+        ephemeral: (document.getElementById("edit-ts-ephemeral") as HTMLInputElement).checked
+      };
+      const tailscaleAuthKey = (document.getElementById("edit-ts-authkey") as HTMLInputElement).value.trim() || undefined;
       state.modal = null;
       renderModal();
       try {
-        await api.updateInstance(inst.id, { name, memoryMiB, cpus, network, keepAlive, autoStartOnBoot, startupCommand });
+        await api.updateInstance(inst.id, {
+          name,
+          memoryMiB,
+          cpus,
+          network,
+          keepAlive,
+          autoStartOnBoot,
+          startupCommand,
+          tailscale,
+          ...(tailscaleAuthKey ? { tailscaleAuthKey } : {}),
+          ...(clearTailscaleAuthKey ? { clearTailscaleAuthKey: true } : {})
+        });
         await refreshInstances(false);
         toast("Settings saved", "success");
       } catch (err) {
@@ -2399,6 +2509,15 @@ function renderApp(connectIfRunning: boolean): void {
         ${inst.autoStartOnBoot ? `<span class="flag-chip green" title="Auto-starts on Cloudron/app restart">↻</span>` : ""}
         ${inst.startupCommand ? `<span class="flag-chip" title="Startup command: ${escapeHtml(inst.startupCommand)}">⚡</span>` : ""}
         ${inst.publicShareCount > 0 ? `<span class="flag-chip accent" title="${inst.publicShareCount} active public share link(s)">🌐 ${inst.publicShareCount}</span>` : ""}
+        ${
+          inst.tailscaleStatus?.authURL && inst.tailscaleStatus.state === "needs-login"
+            ? `<a class="flag-chip accent" href="${escapeHtml(inst.tailscaleStatus.authURL)}" target="_blank" rel="noopener" style="text-decoration:none;" title="Complete Tailscale login">TS Login ↗</a>`
+            : inst.tailscaleStatus?.addresses?.length
+              ? `<span class="flag-chip green" title="Tailscale connected (${inst.tailscaleStatus.peerCount} peers)">TS ${escapeHtml(inst.tailscaleStatus.addresses[0])}</span>`
+              : inst.tailscale?.enabled
+                ? `<span class="flag-chip" title="Tailscale (${escapeHtml(inst.tailscaleStatus?.state || "configured")})">TS</span>`
+                : ""
+        }
       </div>
     </div>
     <div class="topbar-actions">

@@ -2,7 +2,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
-import type { DistroId, InstanceMeta, WorkFileEntry } from "./types.js";
+import type { DistroId, InstanceMeta, InstanceTailscaleConfig, WorkFileEntry } from "./types.js";
+import { sanitizeTailscaleConfig } from "./tailscale-store.js";
 
 const INSTANCE_ID_RE = /^[a-z0-9][a-z0-9-]{2,47}$/;
 
@@ -19,6 +20,20 @@ export function safeUserDirName(userId: string): string {
     .slice(0, 32) || "user";
   const hash = crypto.createHash("sha256").update(userId).digest("hex").slice(0, 12);
   return `${prefix}-${hash}`;
+}
+
+export function meshSlugForName(name: string): string {
+  return name
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9-]+/g, "-")
+    .replace(/^-+|-+$/g, "")
+    .slice(0, 48);
+}
+
+export function meshHostnameForMeta(meta: Pick<InstanceMeta, "name" | "id">): string {
+  const slug = meshSlugForName(meta.name);
+  return `${slug || meta.id}.kernbox.local`;
 }
 
 export function isValidInstanceId(id: string): boolean {
@@ -120,7 +135,8 @@ export class InstanceStorage {
             ...(parsed as InstanceMeta),
             keepAlive: Boolean(parsed.keepAlive),
             autoStartOnBoot: Boolean(parsed.autoStartOnBoot),
-            startupCommand: typeof parsed.startupCommand === "string" ? parsed.startupCommand : ""
+            startupCommand: typeof parsed.startupCommand === "string" ? parsed.startupCommand : "",
+            tailscale: sanitizeTailscaleConfig(parsed.tailscale)
           });
         } catch {
           // ignore unreadable or partial metadata
@@ -141,7 +157,8 @@ export class InstanceStorage {
         ...(parsed as InstanceMeta),
         keepAlive: Boolean(parsed.keepAlive),
         autoStartOnBoot: Boolean(parsed.autoStartOnBoot),
-        startupCommand: typeof parsed.startupCommand === "string" ? parsed.startupCommand : ""
+        startupCommand: typeof parsed.startupCommand === "string" ? parsed.startupCommand : "",
+        tailscale: sanitizeTailscaleConfig(parsed.tailscale)
       };
     } catch (err: unknown) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
@@ -165,12 +182,20 @@ export class InstanceStorage {
 
     const lower = raw.toLowerCase();
     const all = await this.listInstances(userId);
-    const matches = all.filter((m) => m.name.trim().toLowerCase() === lower);
-    if (matches.length === 1) {
-      return matches[0];
+    const exactNameMatches = all.filter((m) => m.name.trim().toLowerCase() === lower);
+    if (exactNameMatches.length === 1) {
+      return exactNameMatches[0];
     }
-    if (matches.length > 1) {
-      const ids = matches.map((m) => m.id).join(", ");
+    if (exactNameMatches.length > 1) {
+      const ids = exactNameMatches.map((m) => m.id).join(", ");
+      throw new Error(`Ambiguous instance name "${raw}" (matches: ${ids}). Pass the full instance ID instead.`);
+    }
+    const slugMatches = all.filter((m) => meshSlugForName(m.name) === lower);
+    if (slugMatches.length === 1) {
+      return slugMatches[0];
+    }
+    if (slugMatches.length > 1) {
+      const ids = slugMatches.map((m) => m.id).join(", ");
       throw new Error(`Ambiguous instance name "${raw}" (matches: ${ids}). Pass the full instance ID instead.`);
     }
     return null;
@@ -195,6 +220,7 @@ export class InstanceStorage {
     keepAlive?: boolean;
     autoStartOnBoot?: boolean;
     startupCommand?: string;
+    tailscale?: Partial<InstanceTailscaleConfig>;
   }): Promise<InstanceMeta> {
     const now = new Date().toISOString();
     const id = generateInstanceId(params.name);
@@ -209,6 +235,7 @@ export class InstanceStorage {
       keepAlive: Boolean(params.keepAlive),
       autoStartOnBoot: Boolean(params.autoStartOnBoot),
       startupCommand: (params.startupCommand ?? "").trim().slice(0, 2000),
+      tailscale: sanitizeTailscaleConfig(params.tailscale),
       createdAt: now,
       updatedAt: now,
       lastStartedAt: null

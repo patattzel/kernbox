@@ -68,6 +68,8 @@
   - **Live `/work` Workspace**: Mounted at `/work` over 9p directly onto `/app/data/.../work`, backed up as ordinary files by Cloudron.
 - **Termius-Style Mobile PWA**: Installable Progressive Web App (`manifest.webmanifest` + Service Worker + iOS/Android icons) with a sticky extra-keys bar (`⚡` Snippets, `Paste`, `Copy`, `ESC`, `TAB`, sticky `CTRL`/`ALT`, `^C`, arrow keys, shell symbols), iOS keyboard-aware `visualViewport` sizing, swipeable slide-over instance drawer, and native bottom-sheet menus.
 - **ARMv8.3 Binary Compatibility Helper (`kernbox-compat`)**: Built-in guest command that patches ARMv8.3-A `FEAT_LRCPC` (`ldapr`/`ldaprb`/`ldaprh`) instructions in third-party aarch64 ELF binaries to semantically equivalent ARMv8.0-A (`ldar`/`ldarb`/`ldarh`) instructions in-place with constant ~2 MiB streaming memory.
+- **Private Inter-VM Mesh (`<name>.kernbox.local`)**: Zero-config internal TCP networking strictly between a user's own running VMs over vsock (e.g. `curl http://api.kernbox.local:8080` or `redis.internal:6379`) — isolated per Cloudron user with no host port exposure.
+- **Per-Instance Tailscale / Headscale Mesh VPN**: Connect individual VMs directly to your Tailscale or self-hosted Headscale tailnet via interactive browser sign-in or encrypted AES-256-GCM Pre-Auth Keys (`tailscale.enc.json`, never exported or cloned), with persistent node identity, SSRF-checked custom `controlURL`, and live Exit Node switching.
 - **SSRF-Safe Outbound Networking**: In-process authenticated Wisp v1 relay blocking loopback, RFC1918, link-local/metadata, NAT64, IPv6 ULA, and Cloudron-internal IP ranges by default.
 
 ---

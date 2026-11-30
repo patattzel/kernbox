@@ -59,6 +59,26 @@ export interface InstanceStatsView {
   jitCompiled: number;
 }
 
+export interface InstanceTailscaleConfig {
+  enabled: boolean;
+  hostname: string;
+  controlURL: string;
+  exitNode: string;
+  acceptRoutes: boolean;
+  ephemeral: boolean;
+}
+
+export interface InstanceTailscaleStatusView {
+  state: string;
+  name: string;
+  addresses: string[];
+  authURL?: string;
+  peerCount: number;
+  exitNode?: { selected: string; usable: boolean; reason?: string } | null;
+  exitNodes?: Array<{ name: string; hostname: string; address: string; online: boolean | null }>;
+  error?: string;
+}
+
 export interface InstanceView {
   id: string;
   userId: string;
@@ -70,6 +90,11 @@ export interface InstanceView {
   keepAlive: boolean;
   autoStartOnBoot: boolean;
   startupCommand: string;
+  tailscale: InstanceTailscaleConfig;
+  meshHostname: string;
+  hasTailscaleAuthKey: boolean;
+  hasTailscaleState: boolean;
+  tailscaleStatus?: InstanceTailscaleStatusView;
   createdAt: string;
   updatedAt: string;
   lastStartedAt: string | null;
@@ -186,11 +211,18 @@ export const api = {
       keepAlive?: boolean;
       autoStartOnBoot?: boolean;
       startupCommand?: string;
+      tailscale?: Partial<InstanceTailscaleConfig>;
+      tailscaleAuthKey?: string;
+      clearTailscaleAuthKey?: boolean;
     }
   ) =>
     requestJson<{ instance: InstanceView }>(`/api/instances/${encodeURIComponent(id)}`, {
       method: "PATCH",
       body: JSON.stringify(patch)
+    }),
+  resetTailscaleIdentity: (id: string) =>
+    requestJson<{ instance: InstanceView }>(`/api/instances/${encodeURIComponent(id)}/tailscale/reset`, {
+      method: "POST"
     }),
   deleteInstance: (id: string) =>
     requestJson<{ ok: boolean }>(`/api/instances/${encodeURIComponent(id)}`, { method: "DELETE" }),

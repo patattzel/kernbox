@@ -1056,6 +1056,89 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
     assert.equal((await alice.json(`/api/tokens/${execTokRes.data.summary.id}`, { method: "DELETE" })).status, 200);
     assert.equal((await alice.json(`/api/tokens/${fullTokRes.data.summary.id}`, { method: "DELETE" })).status, 200);
   });
+
+  it("routes private per-user VM-to-VM mesh traffic (<name>.kernbox.local), isolates users, and encrypts/validates Tailscale config", async () => {
+    const alice = new CookieClient(baseUrl);
+    const bob = new CookieClient(baseUrl);
+    await alice.json("/auth/dev-login", { method: "POST", body: JSON.stringify({ username: "alice-mesh" }) });
+    await bob.json("/auth/dev-login", { method: "POST", body: JSON.stringify({ username: "bob-mesh" }) });
+
+    // Alice boots two Alpine VMs: backend-api and frontend-app
+    const backendRes = await alice.json<{ instance: { id: string; meshHostname: string } }>("/api/instances", {
+      method: "POST",
+      body: JSON.stringify({ name: "backend-api", distro: "alpine", memoryMiB: 160, cpus: 1, network: true, autoStart: true })
+    });
+    assert.equal(backendRes.status, 201);
+    assert.equal(backendRes.data.instance.meshHostname, "backend-api.kernbox.local");
+
+    const frontendRes = await alice.json<{ instance: { id: string } }>("/api/instances", {
+      method: "POST",
+      body: JSON.stringify({ name: "frontend-app", distro: "alpine", memoryMiB: 160, cpus: 1, network: true, autoStart: true })
+    });
+    assert.equal(frontendRes.status, 201);
+
+    // Start a tiny HTTP server inside Alice's backend-api on 127.0.0.1:9001
+    const startSrv = await handle.vmManager.execInInstance("dev:alice-mesh", backendRes.data.instance.id, "sh", [
+      "-c",
+      'nohup sh -c \'BODY="HELLO_FROM_BACKEND_MESH"; printf "HTTP/1.1 200 OK\\r\\nContent-Type: text/plain\\r\\nContent-Length: %d\\r\\nConnection: close\\r\\n\\r\\n%s" "${#BODY}" "$BODY" | nc -l -p 9001 >/dev/null 2>&1\' </dev/null >/dev/null 2>&1 & sleep 0.25'
+    ]);
+    assert.equal(startSrv.exitCode, 0);
+
+    // Alice's frontend-app reaches backend-api.kernbox.local:9001 directly over the private mesh!
+    const meshFetch = await handle.vmManager.execInInstance("dev:alice-mesh", frontendRes.data.instance.id, "sh", [
+      "-c",
+      "wget -qO- http://backend-api.kernbox.local:9001/"
+    ]);
+    assert.equal(meshFetch.exitCode, 0, `Mesh fetch failed: ${meshFetch.stderr}`);
+    assert.equal(meshFetch.stdout.trim(), "HELLO_FROM_BACKEND_MESH");
+
+    // Multi-user isolation: Bob's VM must NOT be able to reach Alice's backend-api.kernbox.local
+    const bobVm = await bob.json<{ instance: { id: string } }>("/api/instances", {
+      method: "POST",
+      body: JSON.stringify({ name: "bob-client", distro: "alpine", memoryMiB: 160, cpus: 1, network: true, autoStart: true })
+    });
+    assert.equal(bobVm.status, 201);
+
+    const bobAttempt = await handle.vmManager.execInInstance("dev:bob-mesh", bobVm.data.instance.id, "sh", [
+      "-c",
+      "wget -T 3 -qO- http://backend-api.kernbox.local:9001/ 2>&1 || echo MESH_ISOLATED_OK"
+    ]);
+    assert.ok(bobAttempt.stdout.includes("MESH_ISOLATED_OK"));
+    assert.equal(bobAttempt.stdout.includes("HELLO_FROM_BACKEND_MESH"), false);
+
+    // Tailscale config SSRF guard & encrypted authKey persistence
+    const ssrfTs = await alice.json(`/api/instances/${backendRes.data.instance.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ tailscale: { enabled: true, controlURL: "https://169.254.169.254" } })
+    });
+    assert.equal(ssrfTs.status, 400);
+
+    const saveTs = await alice.json<{ instance: { hasTailscaleAuthKey: boolean; tailscale: { enabled: boolean; hostname: string } } }>(
+      `/api/instances/${backendRes.data.instance.id}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify({
+          tailscale: { enabled: true, hostname: "alice-backend", acceptRoutes: true },
+          tailscaleAuthKey: "tskey-auth-super-secret-value"
+        })
+      }
+    );
+    assert.equal(saveTs.status, 200);
+    assert.equal(saveTs.data.instance.hasTailscaleAuthKey, true);
+    assert.equal(saveTs.data.instance.tailscale.hostname, "alice-backend");
+
+    // Verify authKey plaintext is NEVER stored unencrypted in meta.json or tailscale.enc.json
+    const instPaths = handle.storage.instancePaths("dev:alice-mesh", backendRes.data.instance.id);
+    const metaRaw = await fsp.readFile(instPaths.metaPath, "utf8");
+    const tsEncRaw = await fsp.readFile(path.join(instPaths.dir, "tailscale.enc.json"), "utf8");
+    assert.equal(metaRaw.includes("tskey-auth-super-secret-value"), false);
+    assert.equal(tsEncRaw.includes("tskey-auth-super-secret-value"), false);
+
+    // Cleanup
+    assert.equal((await alice.json(`/api/instances/${backendRes.data.instance.id}`, { method: "DELETE" })).status, 200);
+    assert.equal((await alice.json(`/api/instances/${frontendRes.data.instance.id}`, { method: "DELETE" })).status, 200);
+    assert.equal((await bob.json(`/api/instances/${bobVm.data.instance.id}`, { method: "DELETE" })).status, 200);
+  });
 });
 
 describe("Cloudron OIDC Authentication Flow", () => {
