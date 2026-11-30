@@ -1380,6 +1380,33 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
               });
           }, 66); // ~15 FPS max when framebuffer changes
 
+          const XKB_LAYOUTS: Record<string, string[]> = {
+            ch: ["ch"],
+            "ch-fr": ["ch", "fr"],
+            de: ["de"],
+            us: ["us"],
+            fr: ["fr"],
+            gb: ["gb"]
+          };
+
+          const ensureX11Tool = async (
+            vm: NonNullable<ReturnType<typeof vmManager.getRunningVm>>,
+            bin: "setxkbmap" | "xclip"
+          ): Promise<boolean> => {
+            const check = await vm.exec("/bin/sh", ["-c", `command -v ${bin} >/dev/null 2>&1`]).catch(() => null);
+            if (check?.exitCode === 0) return true;
+            // Auto-install tiny x11 helper on existing Alpine/Debian desktop boxes
+            const pkgAlpine = bin === "setxkbmap" ? "setxkbmap" : "xclip";
+            const pkgDebian = bin === "setxkbmap" ? "x11-xkb-utils" : "xclip";
+            const instRes = await vm
+              .exec("/bin/sh", [
+                "-c",
+                `if command -v apk >/dev/null 2>&1; then grep -q "/community" /etc/apk/repositories || sudo sh -c 'sed -n "s#/main#/community#p" /etc/apk/repositories >> /etc/apk/repositories'; sudo apk add --no-cache ${pkgAlpine} >/dev/null 2>&1; elif command -v apt-get >/dev/null 2>&1; then sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ${pkgDebian} >/dev/null 2>&1; fi; command -v ${bin} >/dev/null 2>&1`
+              ])
+              .catch(() => null);
+            return instRes?.exitCode === 0;
+          };
+
           ws.on("message", (data, isBinary) => {
             if (isBinary) return;
             const vm = vmManager.getRunningVm(user.id, instanceId);
@@ -1392,6 +1419,9 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
                 x?: number;
                 y?: number;
                 clicks?: number;
+                layout?: string;
+                text?: string;
+                paste?: boolean;
               };
               if (msg.type === "key" && typeof msg.code === "number" && typeof msg.down === "boolean") {
                 vm.evdev.key(msg.code, msg.down);
@@ -1403,6 +1433,70 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
                 vm.evdev.tabletWheel(Math.max(-10, Math.min(10, Math.round(msg.clicks))));
               } else if (msg.type === "releaseAll") {
                 vm.evdev.releaseAll();
+              } else if (msg.type === "setLayout" && typeof msg.layout === "string") {
+                const args = XKB_LAYOUTS[msg.layout];
+                if (!args) return;
+                void (async () => {
+                  const hasBin = await ensureX11Tool(vm, "setxkbmap");
+                  if (!hasBin) {
+                    if (ws.readyState === WebSocket.OPEN) {
+                      ws.send(JSON.stringify({ type: "layoutResult", ok: false, layout: msg.layout, error: "setxkbmap not available" }));
+                    }
+                    return;
+                  }
+                  const res = await vm.exec("setxkbmap", args, { env: { DISPLAY: ":0" } }).catch(() => null);
+                  if (ws.readyState === WebSocket.OPEN) {
+                    ws.send(JSON.stringify({ type: "layoutResult", ok: res?.exitCode === 0, layout: msg.layout }));
+                  }
+                })();
+              } else if (msg.type === "clipboardSet" && typeof msg.text === "string") {
+                const text = msg.text.slice(0, 256 * 1024);
+                const doPaste = Boolean(msg.paste);
+                void (async () => {
+                  const hasBin = await ensureX11Tool(vm, "xclip");
+                  if (!hasBin) {
+                    if (ws.readyState === WebSocket.OPEN) {
+                      ws.send(JSON.stringify({ type: "clipboardSetResult", ok: false, error: "xclip not available" }));
+                    }
+                    return;
+                  }
+                  // Write to both X11 CLIPBOARD and PRIMARY selections via stdin (no shell escaping)
+                  await vm
+                    .exec("/bin/sh", ["-c", "cat > /tmp/.kb-clip && xclip -selection clipboard /tmp/.kb-clip && xclip -selection primary /tmp/.kb-clip"], {
+                      env: { DISPLAY: ":0" },
+                      input: text
+                    })
+                    .catch(() => null);
+                  if (doPaste && vm.evdev) {
+                    // Shift+Insert pastes reliably in xterm, PCManFM, Mousepad, NetSurf, and Chromium
+                    vm.evdev.key(42, true); // ShiftLeft
+                    vm.evdev.key(110, true); // Insert
+                    vm.evdev.key(110, false);
+                    vm.evdev.key(42, false);
+                  }
+                  if (ws.readyState === WebSocket.OPEN) {
+                    ws.send(JSON.stringify({ type: "clipboardSetResult", ok: true, length: text.length, pasted: doPaste }));
+                  }
+                })();
+              } else if (msg.type === "clipboardGet") {
+                void (async () => {
+                  const hasBin = await ensureX11Tool(vm, "xclip");
+                  if (!hasBin) {
+                    if (ws.readyState === WebSocket.OPEN) {
+                      ws.send(JSON.stringify({ type: "clipboardData", ok: false, text: "", error: "xclip not available" }));
+                    }
+                    return;
+                  }
+                  const res = await vm
+                    .exec("/bin/sh", ["-c", "xclip -o -selection clipboard 2>/dev/null || xclip -o -selection primary 2>/dev/null || true"], {
+                      env: { DISPLAY: ":0" }
+                    })
+                    .catch(() => null);
+                  const out = res?.stdout ? String(res.stdout).slice(0, 256 * 1024) : "";
+                  if (ws.readyState === WebSocket.OPEN) {
+                    ws.send(JSON.stringify({ type: "clipboardData", ok: true, text: out }));
+                  }
+                })();
               }
             } catch {
               // ignore malformed input messages

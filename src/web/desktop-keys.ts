@@ -124,6 +124,83 @@ export function domButtonToLinuxBtn(button: number): number | null {
   return null;
 }
 
+export type DesktopKeyboardLayout = "ch" | "ch-fr" | "de" | "us" | "fr" | "gb";
+
+export const DESKTOP_KEYBOARD_LAYOUTS: ReadonlyArray<{
+  id: DesktopKeyboardLayout;
+  label: string;
+  xkbArgs: readonly string[];
+}> = [
+  { id: "ch", label: "⌨ CH (DE)", xkbArgs: ["ch"] },
+  { id: "ch-fr", label: "⌨ CH (FR)", xkbArgs: ["ch", "fr"] },
+  { id: "de", label: "⌨ DE", xkbArgs: ["de"] },
+  { id: "us", label: "⌨ US", xkbArgs: ["us"] },
+  { id: "fr", label: "⌨ FR", xkbArgs: ["fr"] },
+  { id: "gb", label: "⌨ UK", xkbArgs: ["gb"] }
+];
+
+export function isValidKeyboardLayout(v: string | null | undefined): v is DesktopKeyboardLayout {
+  return DESKTOP_KEYBOARD_LAYOUTS.some((l) => l.id === v);
+}
+
+export function xkbArgsForLayout(layout: DesktopKeyboardLayout): string[] {
+  return [...(DESKTOP_KEYBOARD_LAYOUTS.find((l) => l.id === layout)?.xkbArgs ?? ["us"])];
+}
+
+/**
+ * Auto-detects the user's keyboard layout:
+ * 1. Explicit user preference in localStorage (`kernbox:kbdLayout`)
+ * 2. Chromium Keyboard Layout Map API (`navigator.keyboard.getLayoutMap()`)
+ * 3. Browser locale fallback (`navigator.languages` / `navigator.language`)
+ */
+export async function detectKeyboardLayout(): Promise<DesktopKeyboardLayout> {
+  try {
+    const saved = localStorage.getItem("kernbox:kbdLayout");
+    if (isValidKeyboardLayout(saved)) return saved;
+  } catch {
+    // ignore storage restrictions
+  }
+
+  const langList = [...(navigator.languages || []), navigator.language || ""].map((l) => l.toLowerCase());
+  const localeGuess = (): DesktopKeyboardLayout => {
+    for (const lang of langList) {
+      if (lang === "de-ch" || lang.startsWith("gsw")) return "ch";
+      if (lang === "fr-ch") return "ch-fr";
+      if (lang.startsWith("de")) return "de";
+      if (lang.startsWith("fr")) return "fr";
+      if (lang === "en-gb") return "gb";
+    }
+    return "us";
+  };
+
+  try {
+    const nav = navigator as Navigator & { keyboard?: { getLayoutMap?: () => Promise<Map<string, string>> } };
+    if (nav.keyboard?.getLayoutMap) {
+      const map = await nav.keyboard.getLayoutMap();
+      const keyZ = map.get("KeyZ");
+      const keyQ = map.get("KeyQ");
+      const minus = map.get("Minus");
+      const bracketLeft = map.get("BracketLeft");
+      if (keyZ === "y") {
+        // QWERTZ family: distinguish Swiss (CH: Minus is "'" and BracketLeft is "ü"/"è") from German (DE: Minus is "ß")
+        if (minus === "'" || bracketLeft === "è") {
+          return langList.some((l) => l.startsWith("fr")) ? "ch-fr" : "ch";
+        }
+        if (minus === "ß") return "de";
+        const loc = localeGuess();
+        return loc === "ch" || loc === "ch-fr" ? loc : "de";
+      }
+      if (keyQ === "a") return "fr";
+      if (map.get("Digit3") === "£" || localeGuess() === "gb") return "gb";
+      return "us";
+    }
+  } catch {
+    // Safari / Firefox / restricted iframe: fall back to browser locale
+  }
+
+  return localeGuess();
+}
+
 /**
  * Checks whether the current browser supports running local `unkernel/web` VMs
  * (requires WebAssembly JSPI + SharedArrayBuffer / crossOriginIsolated).
@@ -150,7 +227,11 @@ export function isBrowserComputeSupported(): { ok: boolean; reason?: string } {
  * to install & start a lightweight Xorg + Openbox desktop configured directly for unkernel's
  * `/dev/fb0` + `/dev/input/event*` devices (no udev/elogind required).
  */
-export function buildDesktopInstallScript(distro: "alpine" | "debian" | "base"): string {
+export function buildDesktopInstallScript(
+  distro: "alpine" | "debian" | "base",
+  layout: DesktopKeyboardLayout = "us"
+): string {
+  const xkbCmd = `setxkbmap ${xkbArgsForLayout(layout).join(" ")} 2>/dev/null || true`;
   const writeConfigAndLaunch = `sudo mkdir -p /etc/X11/xorg.conf.d && sudo tee /etc/X11/xorg.conf.d/10-kernbox.conf >/dev/null <<'EOF'
 Section "ServerFlags"
     Option "AutoAddDevices" "false"
@@ -192,6 +273,7 @@ EndSection
 EOF
 cat > ~/.xinitrc <<'EOF'
 #!/bin/sh
+${xkbCmd}
 xsetroot -solid "#0f172a" 2>/dev/null || true
 xterm -fa "DejaVu Sans Mono" -fs 11 -geometry 86x24+32+32 -bg "#0a0e14" -fg "#e6edf6" &
 exec openbox
@@ -208,18 +290,18 @@ DISPLAY=:0 sh ~/.xinitrc`;
   if (distro === "debian") {
     return `(
 set -e
-echo ">>> Installing lightweight Debian desktop (Xorg fbdev + Openbox + xterm + PCManFM)..."
+echo ">>> Installing lightweight Debian desktop (Xorg fbdev + Openbox + xterm + PCManFM + xclip)..."
 sudo apt-get update
-sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xserver-xorg-core xserver-xorg-video-fbdev xserver-xorg-input-evdev openbox xterm x11-xserver-utils fonts-dejavu-core pcmanfm
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xserver-xorg-core xserver-xorg-video-fbdev xserver-xorg-input-evdev x11-xkb-utils xclip openbox xterm x11-xserver-utils fonts-dejavu-core pcmanfm
 ${writeConfigAndLaunch}
 )`;
   }
 
   return `(
 set -e
-echo ">>> Enabling Alpine community repository & installing Xorg fbdev + Openbox + xterm + PCManFM..."
+echo ">>> Enabling Alpine community repository & installing Xorg fbdev + Openbox + xterm + PCManFM + xclip..."
 grep -q "/community" /etc/apk/repositories || sudo sh -c 'sed -n "s#/main#/community#p" /etc/apk/repositories >> /etc/apk/repositories'
-sudo apk add --no-cache xorg-server xf86-video-fbdev xf86-input-evdev xinit openbox xterm xsetroot font-dejavu pcmanfm
+sudo apk add --no-cache xorg-server xf86-video-fbdev xf86-input-evdev xinit setxkbmap xclip openbox xterm xsetroot font-dejavu pcmanfm
 ${writeConfigAndLaunch}
 )`;
 }

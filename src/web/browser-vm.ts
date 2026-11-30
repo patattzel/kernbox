@@ -112,6 +112,24 @@ export class BrowserVmManager {
     return rec.vm.evdev;
   }
 
+  async exec(
+    instanceId: string,
+    cmd: string,
+    args: string[] = [],
+    opts?: { env?: Record<string, string>; input?: string }
+  ): Promise<{ stdout: string; stderr: string; exitCode: number | null }> {
+    const rec = this.records.get(instanceId);
+    if (!rec?.vm || rec.status !== "running") {
+      throw new Error("Browser instance is not running");
+    }
+    const r = await rec.vm.exec(cmd, args, opts);
+    return {
+      stdout: typeof r.stdout === "string" ? r.stdout : new TextDecoder().decode(r.stdout),
+      stderr: typeof r.stderr === "string" ? r.stderr : new TextDecoder().decode(r.stderr),
+      exitCode: r.exitCode
+    };
+  }
+
   async start(inst: InstanceView): Promise<void> {
     const existing = this.records.get(inst.id);
     if (existing?.status === "running") return;

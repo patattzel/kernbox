@@ -23,7 +23,12 @@ import {
   type WorkFileEntry
 } from "./api";
 import { BrowserVmManager } from "./browser-vm";
-import { buildDesktopInstallScript, buildDesktopStartScript, isBrowserComputeSupported } from "./desktop-keys";
+import {
+  buildDesktopInstallScript,
+  buildDesktopStartScript,
+  isBrowserComputeSupported,
+  type DesktopKeyboardLayout
+} from "./desktop-keys";
 import { DesktopViewController } from "./desktop-view";
 
 const DESKTOP_TAB_ID = "__desktop__";
@@ -723,8 +728,12 @@ async function handleCloseTab(id: string, tabId: string): Promise<void> {
   }
 }
 
-async function launchDesktopSession(inst: InstanceView, install: boolean): Promise<void> {
-  const script = install ? buildDesktopInstallScript(inst.distro) : buildDesktopStartScript();
+async function launchDesktopSession(
+  inst: InstanceView,
+  install: boolean,
+  layout: DesktopKeyboardLayout = "us"
+): Promise<void> {
+  const script = install ? buildDesktopInstallScript(inst.distro, layout) : buildDesktopStartScript();
   try {
     if (inst.computeMode === "browser") {
       const tab = await browserVms.runCommandInNewTab(inst, "🖥️ Xorg", script);
@@ -2555,14 +2564,15 @@ function ensureWorkspaceShell(): void {
 
   const desktopHostEl = document.getElementById("desktop-host")!;
   desktopCtrl = new DesktopViewController(desktopHostEl, browserVms, {
-    onInstallDesktop: (target) => void launchDesktopSession(target, true),
+    onInstallDesktop: (target, layout) => void launchDesktopSession(target, true, layout),
     onStartDesktop: (target) => void launchDesktopSession(target, false),
     onSwitchToShell: () => {
       const cur = selectedInstance();
       if (!cur) return;
       state.activeTabId = cur.terminals[0]?.id ?? (cur.computeMode === "browser" ? null : "default");
       renderApp(true);
-    }
+    },
+    onNotify: (msg, kind) => toast(msg, kind ?? "info")
   });
 
   document.getElementById("btn-close-sidebar")!.addEventListener("click", () => setSidebarOpen(false));

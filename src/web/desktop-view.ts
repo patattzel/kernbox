@@ -1,11 +1,20 @@
 import type { InstanceView } from "./api";
 import type { BrowserVmManager } from "./browser-vm";
-import { domButtonToLinuxBtn, domCodeToLinuxKey } from "./desktop-keys";
+import {
+  DESKTOP_KEYBOARD_LAYOUTS,
+  detectKeyboardLayout,
+  domButtonToLinuxBtn,
+  domCodeToLinuxKey,
+  isValidKeyboardLayout,
+  xkbArgsForLayout,
+  type DesktopKeyboardLayout
+} from "./desktop-keys";
 
 export interface DesktopViewCallbacks {
-  onInstallDesktop: (inst: InstanceView) => void;
+  onInstallDesktop: (inst: InstanceView, layout: DesktopKeyboardLayout) => void;
   onStartDesktop: (inst: InstanceView) => void;
   onSwitchToShell: () => void;
+  onNotify: (msg: string, kind?: "info" | "success" | "error") => void;
 }
 
 async function inflateRaw(compressed: Uint8Array): Promise<Uint8Array> {
@@ -20,6 +29,7 @@ async function inflateRaw(compressed: Uint8Array): Promise<Uint8Array> {
  * Renders an interactive HTML5 `<canvas>` desktop view for both:
  *  - Browser-Compute VMs (60 FPS local SharedArrayBuffer `vm.frame()` + direct `vm.evdev`)
  *  - Server-Compute VMs (compressed WebSocket `/ws/instances/:id/display` stream + JSON evdev input)
+ * Includes automatic keyboard layout detection (`setxkbmap`) and bidirectional X11 clipboard (`xclip`).
  */
 export class DesktopViewController {
   private readonly hostEl: HTMLElement;
@@ -27,12 +37,14 @@ export class DesktopViewController {
   private readonly callbacks: DesktopViewCallbacks;
   private activeInstanceId: string | null = null;
   private activeMode: "server" | "browser" | null = null;
+  private activeDistro: "alpine" | "debian" | "base" = "alpine";
   private canvas: HTMLCanvasElement | null = null;
   private wrapEl: HTMLElement | null = null;
   private ctx: CanvasRenderingContext2D | null = null;
   private wrapObserver: ResizeObserver | null = null;
   private statusEl: HTMLElement | null = null;
   private idleEl: HTMLElement | null = null;
+  private kbdSelect: HTMLSelectElement | null = null;
   private ws: WebSocket | null = null;
   private rafId: number | null = null;
   private frameCount = 0;
@@ -42,6 +54,8 @@ export class DesktopViewController {
   private fbHeight = 0;
   private isActiveFb = false;
   private decoding = false;
+  private layoutApplied = false;
+  private currentLayout: DesktopKeyboardLayout = "us";
 
   constructor(hostEl: HTMLElement, browserVms: BrowserVmManager, callbacks: DesktopViewCallbacks) {
     this.hostEl = hostEl;
@@ -56,7 +70,9 @@ export class DesktopViewController {
     this.unmount();
     this.activeInstanceId = inst.id;
     this.activeMode = inst.computeMode;
+    this.activeDistro = inst.distro;
     this.isActiveFb = false;
+    this.layoutApplied = false;
     this.fbWidth = 0;
     this.fbHeight = 0;
     this.frameCount = 0;
@@ -69,6 +85,10 @@ export class DesktopViewController {
         : `<span class="flag-chip accent">☁️ Server Stream</span>`;
 
     const isBase = inst.distro === "base";
+    const layoutOptionsHtml = DESKTOP_KEYBOARD_LAYOUTS.map(
+      (l) => `<option value="${l.id}" ${l.id === this.currentLayout ? "selected" : ""}>${l.label}</option>`
+    ).join("");
+
     this.hostEl.innerHTML = `
       <div class="desktop-toolbar">
         <div class="desktop-toolbar-left">
@@ -76,9 +96,16 @@ export class DesktopViewController {
           <span class="desktop-meta" id="desktop-status-text">Waiting for /dev/fb0 (${inst.desktopSize})…</span>
         </div>
         <div class="desktop-toolbar-actions">
-          ${!isBase ? `<button type="button" class="btn btn-sm" id="desktop-btn-start" title="Launch Xorg desktop on /dev/fb0">▶ Start Xorg</button>` : ""}
-          <button type="button" class="btn btn-sm" id="desktop-btn-release" title="Release stuck modifier keys">Release Keys</button>
-          <button type="button" class="btn btn-sm" id="desktop-btn-fullscreen" title="Fullscreen desktop">⛶ Fullscreen</button>
+          ${
+            !isBase
+              ? `<select id="desktop-kbd-select" class="input" style="width:auto;padding:3px 7px;font-size:11.5px;height:26px;" title="Desktop keyboard layout (auto-detected)">${layoutOptionsHtml}</select>
+                 <button type="button" class="btn btn-sm" id="desktop-btn-paste" title="Paste browser clipboard into desktop (⌘V)">📋 Paste</button>
+                 <button type="button" class="btn btn-sm" id="desktop-btn-copy" title="Copy desktop selection/clipboard to browser">📄 Copy</button>
+                 <button type="button" class="btn btn-sm" id="desktop-btn-start" title="Launch Xorg desktop on /dev/fb0">▶ Xorg</button>`
+              : ""
+          }
+          <button type="button" class="btn btn-sm" id="desktop-btn-release" title="Release stuck modifier keys">Keys</button>
+          <button type="button" class="btn btn-sm" id="desktop-btn-fullscreen" title="Fullscreen desktop">⛶</button>
         </div>
       </div>
       <div class="desktop-canvas-wrap" id="desktop-canvas-wrap">
@@ -120,12 +147,44 @@ export class DesktopViewController {
     this.ctx = this.canvas.getContext("2d");
     this.statusEl = this.hostEl.querySelector("#desktop-status-text");
     this.idleEl = this.hostEl.querySelector("#desktop-idle-overlay");
+    this.kbdSelect = this.hostEl.querySelector("#desktop-kbd-select") as HTMLSelectElement | null;
 
     this.wrapObserver = new ResizeObserver(() => this.fitCanvasSize());
     this.wrapObserver.observe(this.wrapEl);
 
+    // Detect keyboard layout asynchronously and apply once Xorg/fb0 is active
+    void detectKeyboardLayout().then((detected) => {
+      if (this.activeInstanceId !== inst.id) return;
+      this.currentLayout = detected;
+      if (this.kbdSelect) this.kbdSelect.value = detected;
+      if (this.isActiveFb && !this.layoutApplied && !isBase) {
+        this.layoutApplied = true;
+        this.applyKeyboardLayout(detected, false);
+      }
+    });
+
+    this.kbdSelect?.addEventListener("change", () => {
+      const val = this.kbdSelect?.value;
+      if (!isValidKeyboardLayout(val)) return;
+      this.currentLayout = val;
+      try {
+        localStorage.setItem("kernbox:kbdLayout", val);
+      } catch {
+        // ignore
+      }
+      this.layoutApplied = true;
+      this.applyKeyboardLayout(val, true);
+      this.canvas?.focus();
+    });
+
+    this.hostEl.querySelector("#desktop-btn-paste")?.addEventListener("click", () => {
+      void this.pasteHostToDesktop();
+    });
+    this.hostEl.querySelector("#desktop-btn-copy")?.addEventListener("click", () => {
+      void this.copyDesktopToHost();
+    });
     this.hostEl.querySelector("#desktop-btn-install")?.addEventListener("click", () => {
-      this.callbacks.onInstallDesktop(inst);
+      this.callbacks.onInstallDesktop(inst, this.currentLayout);
     });
     this.hostEl.querySelector("#desktop-btn-start")?.addEventListener("click", () => {
       this.callbacks.onStartDesktop(inst);
@@ -190,16 +249,24 @@ export class DesktopViewController {
     this.ctx = null;
     this.statusEl = null;
     this.idleEl = null;
+    this.kbdSelect = null;
     this.hostEl.innerHTML = "";
   }
 
   private setFbVisible(active: boolean): void {
+    const becameActive = active && !this.isActiveFb;
     this.isActiveFb = active;
     if (this.idleEl) {
       this.idleEl.style.display = active ? "none" : "flex";
     }
     if (this.canvas) {
       this.canvas.style.opacity = active ? "1" : "0.15";
+    }
+    if (becameActive && !this.layoutApplied && this.activeDistro !== "base") {
+      this.layoutApplied = true;
+      window.setTimeout(() => {
+        if (this.isActiveFb) this.applyKeyboardLayout(this.currentLayout, false);
+      }, 600);
     }
   }
 
@@ -280,7 +347,43 @@ export class DesktopViewController {
     this.ws = ws;
 
     ws.onmessage = (ev) => {
-      if (this.ws !== ws || !(ev.data instanceof ArrayBuffer)) return;
+      if (this.ws !== ws) return;
+      if (typeof ev.data === "string") {
+        try {
+          const msg = JSON.parse(ev.data) as {
+            type?: string;
+            ok?: boolean;
+            layout?: string;
+            text?: string;
+            length?: number;
+            error?: string;
+          };
+          if (msg.type === "layoutResult") {
+            if (!msg.ok && msg.error) {
+              this.callbacks.onNotify(`Keyboard layout: ${msg.error}`, "error");
+            }
+          } else if (msg.type === "clipboardSetResult") {
+            if (msg.ok) {
+              this.callbacks.onNotify(`Pasted ${msg.length ?? 0} chars to desktop`, "success");
+            } else {
+              this.callbacks.onNotify(msg.error || "Failed to paste to desktop", "error");
+            }
+          } else if (msg.type === "clipboardData") {
+            if (!msg.ok) {
+              this.callbacks.onNotify(msg.error || "Failed to read desktop clipboard", "error");
+            } else if (!msg.text) {
+              this.callbacks.onNotify("Desktop clipboard is empty", "info");
+            } else {
+              void this.writeToBrowserClipboard(msg.text);
+            }
+          }
+        } catch {
+          // ignore
+        }
+        return;
+      }
+
+      if (!(ev.data instanceof ArrayBuffer)) return;
       const buf = new Uint8Array(ev.data);
       if (buf.byteLength < 5) return;
       const kind = buf[0];
@@ -313,6 +416,101 @@ export class DesktopViewController {
         this.statusEl.textContent = "Display disconnected";
       }
     };
+  }
+
+  private applyKeyboardLayout(layout: DesktopKeyboardLayout, notifyUser: boolean): void {
+    const label = DESKTOP_KEYBOARD_LAYOUTS.find((l) => l.id === layout)?.label || layout;
+    if (this.activeMode === "browser" && this.activeInstanceId) {
+      const id = this.activeInstanceId;
+      void this.browserVms
+        .exec(id, "setxkbmap", xkbArgsForLayout(layout), { env: { DISPLAY: ":0" } })
+        .then((res) => {
+          if (notifyUser) {
+            this.callbacks.onNotify(
+              res.exitCode === 0 ? `Keyboard layout set to ${label}` : "Install setxkbmap in guest to switch layouts",
+              res.exitCode === 0 ? "success" : "error"
+            );
+          }
+        })
+        .catch(() => {});
+    } else if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: "setLayout", layout }));
+      if (notifyUser) {
+        this.callbacks.onNotify(`Keyboard layout → ${label}`, "info");
+      }
+    }
+  }
+
+  private async pasteHostToDesktop(): Promise<void> {
+    let text = "";
+    try {
+      if (navigator.clipboard && typeof navigator.clipboard.readText === "function") {
+        text = await navigator.clipboard.readText();
+      }
+    } catch {
+      // Safari / non-focused fallback
+    }
+    if (!text) {
+      const manual = window.prompt("Paste text to send to the Linux Desktop clipboard:");
+      if (!manual) return;
+      text = manual;
+    }
+    if (this.activeMode === "browser" && this.activeInstanceId) {
+      const id = this.activeInstanceId;
+      try {
+        await this.browserVms.exec(
+          id,
+          "/bin/sh",
+          ["-c", "cat > /tmp/.kb-clip && xclip -selection clipboard /tmp/.kb-clip && xclip -selection primary /tmp/.kb-clip"],
+          { env: { DISPLAY: ":0" }, input: text }
+        );
+        const ev = this.browserVms.getEvdev(id);
+        if (ev) {
+          ev.key(42, true);
+          ev.key(110, true);
+          ev.key(110, false);
+          ev.key(42, false);
+        }
+        this.callbacks.onNotify(`Pasted ${text.length} chars to desktop`, "success");
+      } catch {
+        this.callbacks.onNotify("xclip not installed in guest yet", "error");
+      }
+    } else if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: "clipboardSet", text, paste: true }));
+    }
+    this.canvas?.focus();
+  }
+
+  private async copyDesktopToHost(): Promise<void> {
+    if (this.activeMode === "browser" && this.activeInstanceId) {
+      try {
+        const res = await this.browserVms.exec(
+          this.activeInstanceId,
+          "/bin/sh",
+          ["-c", "xclip -o -selection clipboard 2>/dev/null || xclip -o -selection primary 2>/dev/null || true"],
+          { env: { DISPLAY: ":0" } }
+        );
+        if (!res.stdout) {
+          this.callbacks.onNotify("Desktop clipboard is empty", "info");
+          return;
+        }
+        await this.writeToBrowserClipboard(res.stdout);
+      } catch {
+        this.callbacks.onNotify("xclip not installed in guest yet", "error");
+      }
+    } else if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: "clipboardGet" }));
+    }
+    this.canvas?.focus();
+  }
+
+  private async writeToBrowserClipboard(text: string): Promise<void> {
+    try {
+      await navigator.clipboard.writeText(text);
+      this.callbacks.onNotify(`Copied ${text.length} chars from desktop`, "success");
+    } catch {
+      window.prompt("Copy text from Linux Desktop:", text);
+    }
   }
 
   private sendKey(code: number, down: boolean): void {
@@ -417,6 +615,21 @@ export class DesktopViewController {
     );
 
     canvas.addEventListener("keydown", (e) => {
+      // Natural macOS Cmd+V (paste host -> desktop) and Cmd+C (copy desktop -> host)
+      if (e.metaKey && !e.ctrlKey && !e.altKey) {
+        if (e.code === "KeyV") {
+          e.preventDefault();
+          e.stopPropagation();
+          void this.pasteHostToDesktop();
+          return;
+        }
+        if (e.code === "KeyC") {
+          e.preventDefault();
+          e.stopPropagation();
+          void this.copyDesktopToHost();
+          return;
+        }
+      }
       const code = domCodeToLinuxKey(e.code);
       if (code === null) return;
       e.preventDefault();
@@ -425,6 +638,7 @@ export class DesktopViewController {
     });
 
     canvas.addEventListener("keyup", (e) => {
+      if (e.metaKey && (e.code === "KeyV" || e.code === "KeyC")) return;
       const code = domCodeToLinuxKey(e.code);
       if (code === null) return;
       e.preventDefault();

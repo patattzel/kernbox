@@ -2,6 +2,12 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.12.4] - 2026-11-30
+
+### Added
+- **Automatic Desktop Keyboard Layout Detection & Live Switcher**: Auto-detects `CH (DE)`, `CH (FR)`, `DE`, `US`, `FR`, and `UK` via `navigator.keyboard.getLayoutMap()` + browser locale fallback, applies it automatically via `setxkbmap` when Xorg opens `/dev/fb0`, and adds a live layout dropdown in the Desktop toolbar (persisted in `localStorage`).
+- **Bidirectional Desktop Copy & Paste (Browser ⇄ X11)**: Added **📋 Paste** (`⌘V`) and **📄 Copy** (`⌘C`) in the Desktop toolbar backed by `xclip` (syncs both X11 `CLIPBOARD` and `PRIMARY` + triggers `Shift+Insert` on paste, with Safari prompt fallback and automatic one-time `setxkbmap`/`xclip` installation on existing Alpine/Debian desktop boxes). Bumped Service Worker cache to `kernbox-shell-v19`.
+
 ## [0.12.3] - 2026-11-30
 
 ### Fixed
