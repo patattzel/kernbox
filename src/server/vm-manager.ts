@@ -860,8 +860,12 @@ export class VmManager {
       rt.terminals.clear();
 
       if (vm) {
+        // Stop any running Xorg cleanly before syncing ext4 so /dev/fb0 and files flush cleanly
+        if (meta.desktop) {
+          await vm.exec("/bin/sh", ["-c", "pkill -x Xorg 2>/dev/null || true"], { user: "root" }).catch(() => {});
+        }
         try {
-          await vm.sync({ timeout: 2500 });
+          await vm.sync({ timeout: 15_000 });
         } catch {
           // continue shutdown
         }

@@ -66,6 +66,7 @@ export class DesktopViewController {
         ? `<span class="flag-chip purple">💻 Local 60 FPS</span>`
         : `<span class="flag-chip accent">☁️ Server Stream</span>`;
 
+    const isBase = inst.distro === "base";
     this.hostEl.innerHTML = `
       <div class="desktop-toolbar">
         <div class="desktop-toolbar-left">
@@ -73,7 +74,7 @@ export class DesktopViewController {
           <span class="desktop-meta" id="desktop-status-text">Waiting for /dev/fb0 (${inst.desktopSize})…</span>
         </div>
         <div class="desktop-toolbar-actions">
-          <button type="button" class="btn btn-sm" id="desktop-btn-start" title="Launch startx in a shell">▶ Start Xorg</button>
+          ${!isBase ? `<button type="button" class="btn btn-sm" id="desktop-btn-start" title="Launch Xorg desktop on /dev/fb0">▶ Start Xorg</button>` : ""}
           <button type="button" class="btn btn-sm" id="desktop-btn-release" title="Release stuck modifier keys">Release Keys</button>
           <button type="button" class="btn btn-sm" id="desktop-btn-fullscreen" title="Fullscreen desktop">⛶ Fullscreen</button>
         </div>
@@ -85,16 +86,19 @@ export class DesktopViewController {
             <div style="font-size:28px;margin-bottom:6px;">🖥️</div>
             <h3 style="margin:0 0 6px;">Linux Framebuffer Ready (<code>/dev/fb0</code>)</h3>
             <p style="margin:0 0 14px;color:var(--text-secondary);font-size:13px;line-height:1.5;">
-              No graphical session is currently drawing to <code>/dev/fb0</code> (${inst.desktopSize}).
-              Install a lightweight <strong>Xorg + Openbox</strong> desktop in one click, or run any GUI / SDL / framebuffer app from your shell.
+              ${
+                isBase
+                  ? `Base BusyBox has no package manager (<code>apk</code>/<code>apt</code>) for installing Xorg. Create an <strong>Alpine</strong> or <strong>Debian</strong> instance for a 1-click desktop, or draw directly to <code>/dev/fb0</code> from your own binary.`
+                  : `No graphical session is currently drawing to <code>/dev/fb0</code> (${inst.desktopSize}). Install a lightweight <strong>Xorg + Openbox</strong> desktop in one click, or run any GUI / SDL / framebuffer app from your shell.`
+              }
             </p>
             <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;">
               ${
-                inst.distro !== "base"
-                  ? `<button type="button" class="btn btn-primary" id="desktop-btn-install">🚀 Install &amp; Start Desktop (${inst.distro})</button>`
+                !isBase
+                  ? `<button type="button" class="btn btn-primary" id="desktop-btn-install">🚀 Install &amp; Start Desktop (${inst.distro})</button>
+                     <button type="button" class="btn" id="desktop-btn-launch-existing">▶ Start Existing Desktop</button>`
                   : ""
               }
-              <button type="button" class="btn" id="desktop-btn-launch-existing">▶ Start Existing Desktop</button>
               <button type="button" class="btn btn-ghost" id="desktop-btn-shell">Open Shell</button>
             </div>
             <div style="margin-top:12px;font-size:11.5px;color:var(--text-muted);">

@@ -1171,6 +1171,16 @@ function renderModal(): void {
       renderModal();
     });
 
+    layer.querySelector("#new-desktop")?.addEventListener("change", (e) => {
+      if ((e.target as HTMLInputElement).checked) {
+        const memSel = document.getElementById("new-mem") as HTMLSelectElement | null;
+        if (memSel && Number(memSel.value) < 512) {
+          const target = memOptions.find((m) => m >= 512);
+          if (target) memSel.value = String(target);
+        }
+      }
+    });
+
     layer.querySelector("#new-preset-bootsh")?.addEventListener("click", () => {
       (document.getElementById("new-startup-cmd") as HTMLTextAreaElement).value = "sh /work/boot.sh";
     });

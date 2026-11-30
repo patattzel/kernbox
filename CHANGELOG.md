@@ -2,6 +2,13 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.12.2] - 2026-11-30
+
+### Fixed
+- **Full-Resolution `/dev/fb0` Framebuffer Allocation**: Automatically runs `sync`, `drop_caches`, and `compact_memory` before launching `Xorg` so the Linux kernel has contiguous RAM for `1024×640` / `1280×720` instead of falling back to `512×320` after large `apk`/`apt` installs, and auto-bumps the RAM selector to at least `512 MiB` when enabling Desktop in the Create modal.
+- **Safer Overlay Flush on Stop**: Increased `vm.sync()` shutdown timeout from 2.5 s to 15 s and cleanly stops running `Xorg` before `poweroff` so large package installations commit reliably to `kwdata.img`.
+- **Cleaner BusyBox (`base`) Desktop Tab**: Hides Xorg start buttons on `base` (BusyBox) instances and explains clearly that Xorg desktops require Alpine or Debian. Bumped Service Worker cache to `kernbox-shell-v17`.
+
 ## [0.12.1] - 2026-11-30
 
 ### Fixed

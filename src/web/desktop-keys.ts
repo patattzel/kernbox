@@ -193,10 +193,12 @@ EOF
 cat > ~/.xinitrc <<'EOF'
 #!/bin/sh
 xsetroot -solid "#0f172a" 2>/dev/null || true
-xterm -geometry 86x24+32+32 -bg "#0a0e14" -fg "#e6edf6" &
-exec openbox-session
+xterm -fa "DejaVu Sans Mono" -fs 11 -geometry 86x24+32+32 -bg "#0a0e14" -fg "#e6edf6" &
+exec openbox
 EOF
 chmod +x ~/.xinitrc
+echo ">>> Syncing disk & compacting memory for /dev/fb0..."
+sudo sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true; echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true'
 echo ">>> Starting Xorg desktop on /dev/fb0 — switch to the Desktop tab!"
 sudo pkill -x Xorg 2>/dev/null || true
 sudo Xorg :0 -nolisten tcp -noreset -logfile /tmp/xorg.log >/tmp/xorg-stdout.log 2>&1 &
@@ -226,6 +228,7 @@ export function buildDesktopStartScript(): string {
   return `(
 if command -v Xorg >/dev/null 2>&1; then
   sudo pkill -x Xorg 2>/dev/null || true
+  sudo sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true; echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true'
   sudo Xorg :0 -nolisten tcp -noreset -logfile /tmp/xorg.log >/tmp/xorg-stdout.log 2>&1 &
   sleep 1.5
   DISPLAY=:0 sh ~/.xinitrc >/tmp/xinit.log 2>&1 &
