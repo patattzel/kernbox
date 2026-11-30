@@ -149,6 +149,33 @@ export class InstanceStorage {
     }
   }
 
+  /**
+   * Resolves an instance reference by exact ID first, or falls back to a unique
+   * case-insensitive match by the user-visible instance name (so REST API & MCP
+   * callers can pass either `devbox-1a2b3c4d` or `devbox`).
+   */
+  async resolveInstanceMeta(userId: string, idOrName: string): Promise<InstanceMeta | null> {
+    const raw = idOrName.trim();
+    if (!raw || raw.includes("\0") || raw.length > 64) return null;
+
+    if (isValidInstanceId(raw)) {
+      const exact = await this.readMeta(userId, raw);
+      if (exact) return exact;
+    }
+
+    const lower = raw.toLowerCase();
+    const all = await this.listInstances(userId);
+    const matches = all.filter((m) => m.name.trim().toLowerCase() === lower);
+    if (matches.length === 1) {
+      return matches[0];
+    }
+    if (matches.length > 1) {
+      const ids = matches.map((m) => m.id).join(", ");
+      throw new Error(`Ambiguous instance name "${raw}" (matches: ${ids}). Pass the full instance ID instead.`);
+    }
+    return null;
+  }
+
   async writeMeta(meta: InstanceMeta): Promise<void> {
     const paths = this.instancePaths(meta.userId, meta.id);
     await fsp.mkdir(paths.dir, { recursive: true });

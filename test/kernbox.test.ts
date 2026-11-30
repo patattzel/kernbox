@@ -976,18 +976,33 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
       403
     );
 
-    // Exec token runs command with autoStart: true & cwd: /work
-    const execRes = await fetch(`${baseUrl}/api/instances/${createdInst.id}/exec`, {
+    // Exec token runs command with autoStart: true & cwd: /work — using friendly NAME ("api-sandbox") instead of full ID!
+    const execByNameRes = await fetch(`${baseUrl}/api/instances/api-sandbox/exec`, {
       method: "POST",
       headers: tokHeaders(execTokRes.data.token),
       body: JSON.stringify({ command: "pwd && echo API_EXEC_OK", shell: true, cwd: "/work", autoStart: true, timeoutMs: 15000 })
     });
-    assert.equal(execRes.status, 200);
-    const execBody = (await execRes.json()) as { exitCode: number; stdout: string; timedOut: boolean; durationMs: number };
+    assert.equal(execByNameRes.status, 200);
+    const execBody = (await execByNameRes.json()) as { exitCode: number; stdout: string; timedOut: boolean; durationMs: number };
     assert.equal(execBody.exitCode, 0);
     assert.equal(execBody.timedOut, false);
     assert.ok(execBody.stdout.includes("/work"));
     assert.ok(execBody.stdout.includes("API_EXEC_OK"));
+
+    // Duplicate friendly names must return 409 Conflict listing full IDs
+    const dupRes = await fetch(`${baseUrl}/api/instances`, {
+      method: "POST",
+      headers: tokHeaders(fullTokRes.data.token),
+      body: JSON.stringify({ name: "api-sandbox", distro: "base", memoryMiB: 128, cpus: 1, network: false, autoStart: false })
+    });
+    assert.equal(dupRes.status, 201);
+    const dupInst = ((await dupRes.json()) as { instance: { id: string } }).instance;
+    const ambigRes = await fetch(`${baseUrl}/api/instances/api-sandbox`, { headers: tokHeaders(readTokRes.data.token) });
+    assert.equal(ambigRes.status, 409);
+    const ambigBody = (await ambigRes.json()) as { error: string };
+    assert.ok(ambigBody.error.includes(createdInst.id) && ambigBody.error.includes(dupInst.id));
+    // Delete duplicate by exact ID so "api-sandbox" is unique again for MCP test below
+    assert.equal((await fetch(`${baseUrl}/api/instances/${dupInst.id}`, { method: "DELETE", headers: tokHeaders(fullTokRes.data.token) })).status, 200);
 
     // Exec token cannot delete instance (requires full scope)
     assert.equal(
@@ -1024,7 +1039,7 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
 
     const mcpExec = await mcpCall(fullTokRes.data.token, "tools/call", {
       name: "kernbox_exec",
-      arguments: { instanceId: createdInst.id, command: "cat /work/mcp-note.txt" }
+      arguments: { instanceId: "api-sandbox", command: "cat /work/mcp-note.txt" }
     });
     const mcpText = ((mcpExec.result?.content as Array<{ text: string }>) || [])[0]?.text || "";
     assert.ok(mcpText.includes("MCP_AGENT_HELLO"), `Expected MCP_AGENT_HELLO in ${mcpText}`);

@@ -4,7 +4,7 @@ import type { Response } from "express";
 import type { AuthenticatedRequest } from "./auth.js";
 import { isValidDistroId } from "./distro-manager.js";
 import type { PublicShareStore } from "./shares.js";
-import { isValidInstanceId, type InstanceStorage } from "./storage.js";
+import type { InstanceStorage } from "./storage.js";
 import type { TokenScope } from "./types.js";
 import type { VmManager } from "./vm-manager.js";
 
@@ -96,7 +96,7 @@ const MCP_TOOLS: McpToolDef[] = [
       type: "object",
       required: ["instanceId", "command"],
       properties: {
-        instanceId: { type: "string", description: "Target instance ID" },
+        instanceId: { type: "string", description: "Target instance ID (e.g. devbox-1a2b3c4d) or unique instance name (e.g. devbox)" },
         command: { type: "string", description: "Shell command to execute via /bin/sh -c" },
         cwd: { type: "string", description: "Working directory inside the VM (default /work)" },
         autoStart: { type: "boolean", description: "Automatically start VM if stopped (default true)" },
@@ -296,14 +296,15 @@ async function executeMcpTool(
     return JSON.stringify({ instance }, null, 2);
   }
 
-  const instanceId = typeof args.instanceId === "string" ? args.instanceId : "";
-  if (!isValidInstanceId(instanceId)) {
-    throw new Error("Invalid or missing instanceId");
+  const instanceRef = typeof args.instanceId === "string" ? args.instanceId.trim() : "";
+  if (!instanceRef) {
+    throw new Error("Missing instanceId (pass an instance ID or unique instance name)");
   }
-  const meta = await storage.readMeta(userId, instanceId);
+  const meta = await storage.resolveInstanceMeta(userId, instanceRef);
   if (!meta) {
-    throw new Error("Instance not found");
+    throw new Error(`Instance not found: "${instanceRef}". Call kernbox_list_instances to see available instances.`);
   }
+  const instanceId = meta.id;
 
   if (toolName === "kernbox_start_instance") {
     const instance = await vmManager.startInstance(userId, instanceId);

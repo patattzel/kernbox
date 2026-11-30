@@ -116,6 +116,20 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
   api.use(auth.requireAuth);
   api.use(express.json({ limit: "2mb" }));
 
+  // Allow any /api/instances/:id/* route to accept either the full instance ID (e.g. devbox-1a2b3c4d)
+  // or a unique case-insensitive instance name (e.g. devbox).
+  api.param("id", async (req: AuthenticatedRequest, res, next, rawId) => {
+    try {
+      const meta = await storage.resolveInstanceMeta(req.user!.id, String(rawId || ""));
+      if (meta) {
+        req.params.id = meta.id;
+      }
+      next();
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
   api.get("/me", (req: AuthenticatedRequest, res) => {
     res.json({
       user: req.user,
@@ -867,17 +881,24 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
 
   // Authenticated guest loopback HTTP preview over vsock (vm.fetch)
   app.use("/preview/:id/:port", auth.requireAuth, async (req: AuthenticatedRequest, res) => {
-    const id = paramStr(req.params.id);
+    const rawId = paramStr(req.params.id);
     const port = Number.parseInt(paramStr(req.params.port), 10);
-    if (!isValidInstanceId(id) || !Number.isInteger(port) || port < 1 || port > 65535) {
+    if (!rawId || !Number.isInteger(port) || port < 1 || port > 65535) {
       res.status(400).send("Invalid instance ID or port");
       return;
     }
-    const meta = await storage.readMeta(req.user!.id, id);
+    let meta;
+    try {
+      meta = await storage.resolveInstanceMeta(req.user!.id, rawId);
+    } catch (err) {
+      res.status(statusForError(err)).send(errorMessage(err));
+      return;
+    }
     if (!meta) {
       res.status(404).send("Instance not found");
       return;
     }
+    const id = meta.id;
     try {
       const subPath = req.url || "/";
       const forwardHeaders = new Headers();
@@ -1249,6 +1270,7 @@ function errorMessage(err: unknown): string {
 
 function statusForError(err: unknown): number {
   const msg = errorMessage(err).toLowerCase();
+  if (msg.includes("ambiguous")) return 409;
   if (msg.includes("not found")) return 404;
   if (msg.includes("limit reached")) return 429;
   return 400;

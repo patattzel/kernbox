@@ -5,7 +5,7 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
       title: "Kernbox API",
       version: "0.8.0",
       description:
-        "Self-hosted Linux playground & code-execution sandbox API powered by unkernel on Cloudron. Authenticate using `Authorization: Bearer kbx_...` Personal Access Tokens."
+        "Self-hosted Linux playground & code-execution sandbox API powered by unkernel on Cloudron. Authenticate using `Authorization: Bearer kbx_...` Personal Access Tokens. Path parameter `{id}` accepts either the full instance ID (e.g. `devbox-1a2b3c4d`) or a unique instance name (e.g. `devbox`)."
     },
     servers: [{ url: serverOrigin }],
     components: {

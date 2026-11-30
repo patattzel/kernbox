@@ -1265,6 +1265,13 @@ function renderModal(): void {
       <div class="modal-backdrop" id="modal-backdrop">
         <div class="modal">
           <h3>Instance Settings</h3>
+          <div class="field" style="margin-bottom:12px;">
+            <label>Instance ID (API &amp; MCP accept ID or Name)</label>
+            <div style="display:flex;gap:6px;align-items:center;">
+              <input id="settings-instance-id" class="input" type="text" readonly value="${escapeHtml(inst.id)}" style="font-family:var(--font-mono);font-size:12px;color:var(--text-secondary);" />
+              <button type="button" class="btn btn-sm" id="copy-settings-id">Copy ID</button>
+            </div>
+          </div>
           <form id="rename-form">
             <div class="field">
               <label for="edit-name">Instance Name</label>
@@ -1320,6 +1327,14 @@ function renderModal(): void {
     layer.querySelector("#modal-cancel")?.addEventListener("click", () => {
       state.modal = null;
       renderModal();
+    });
+    layer.querySelector("#copy-settings-id")?.addEventListener("click", async () => {
+      try {
+        await navigator.clipboard.writeText(inst.id);
+        toast(`Copied ID: ${inst.id}`, "success");
+      } catch {
+        (document.getElementById("settings-instance-id") as HTMLInputElement)?.select();
+      }
     });
     layer.querySelector("#edit-preset-bootsh")?.addEventListener("click", () => {
       (document.getElementById("edit-startup-cmd") as HTMLTextAreaElement).value = "sh /work/boot.sh";
@@ -2228,11 +2243,15 @@ function renderApp(connectIfRunning: boolean): void {
         const active = inst.id === state.selectedId;
         const totalDisk = formatBytes(inst.diskUsageBytes + inst.workUsageBytes);
         return `
-          <button class="instance-item ${active ? "active" : ""}" data-select-id="${escapeHtml(inst.id)}">
+          <div class="instance-item ${active ? "active" : ""}" role="button" tabindex="0" data-select-id="${escapeHtml(inst.id)}">
             <div class="instance-item-top">
               <span class="status-dot ${inst.status}"></span>
               <span class="instance-name">${escapeHtml(inst.name)}</span>
               <span class="badge badge-${inst.distro}">${inst.distro}</span>
+            </div>
+            <div class="instance-id-row">
+              <code class="instance-id-text" title="Instance ID: ${escapeHtml(inst.id)}">${escapeHtml(inst.id)}</code>
+              <button type="button" class="instance-id-copy" data-copy-id="${escapeHtml(inst.id)}" title="Copy instance ID">Copy</button>
             </div>
             <div class="instance-meta-row">
               <span>${inst.memoryMiB} MiB</span>
@@ -2243,15 +2262,36 @@ function renderApp(connectIfRunning: boolean): void {
               ${inst.autoStartOnBoot ? `<span title="Auto-starts on app restart" style="color:var(--success);">↻</span>` : ""}
               ${inst.publicShareCount > 0 ? `<span title="${inst.publicShareCount} public share link(s)">🌐</span>` : ""}
             </div>
-          </button>
+          </div>
         `;
       })
       .join("");
 
-    listEl.querySelectorAll<HTMLButtonElement>("[data-select-id]").forEach((btn) => {
-      btn.addEventListener("click", () => {
+    listEl.querySelectorAll<HTMLElement>("[data-select-id]").forEach((el) => {
+      el.addEventListener("click", (e) => {
+        if ((e.target as HTMLElement).closest("[data-copy-id]")) return;
         setSidebarOpen(false);
-        void selectInstance(btn.dataset.selectId!);
+        void selectInstance(el.dataset.selectId!);
+      });
+      el.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          setSidebarOpen(false);
+          void selectInstance(el.dataset.selectId!);
+        }
+      });
+    });
+
+    listEl.querySelectorAll<HTMLButtonElement>("[data-copy-id]").forEach((btn) => {
+      btn.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        const id = btn.dataset.copyId || "";
+        try {
+          await navigator.clipboard.writeText(id);
+          toast(`Copied ID: ${id}`, "success");
+        } catch {
+          window.prompt("Copy instance ID:", id);
+        }
       });
     });
   }

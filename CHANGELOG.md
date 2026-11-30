@@ -2,6 +2,12 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.9.2] - 2026-11-30
+
+### Improved
+- **Visible & Copyable Instance IDs in UI**: Every instance card in the left sidebar and the **Instance Settings** modal now displays the exact instance ID (e.g. `devbox-1a2b3c4d`) with a 1-click **Copy** button.
+- **Name-or-ID Resolution Across REST API, Preview & MCP**: All `/api/instances/:id/*` endpoints, `/preview/:id/:port`, and all MCP tools (`kernbox_exec`, `kernbox_read_file`, etc.) now accept **either** the full instance ID (`devbox-1a2b3c4d`) **or** the user's friendly box name (`devbox`, case-insensitive). If two instances share the exact same name, Kernbox returns `409 Conflict` listing the matching full IDs. Bumped Service Worker cache to `kernbox-shell-v12`.
+
 ## [0.9.1] - 2026-11-29
 
 ### Fixed

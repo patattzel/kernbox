@@ -317,14 +317,15 @@ button:disabled {
 .instance-item {
   display: flex;
   flex-direction: column;
-  gap: 5px;
-  padding: 10px 10px;
+  gap: 4px;
+  padding: 9px 10px;
   border-radius: var(--radius);
   border: 1px solid transparent;
   background: transparent;
   text-align: left;
   width: 100%;
   position: relative;
+  cursor: pointer;
 }
 
 .instance-item:hover {
@@ -382,6 +383,45 @@ button:disabled {
   overflow: hidden;
   text-overflow: ellipsis;
   flex: 1;
+}
+
+.instance-id-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.instance-id-text {
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+}
+
+.instance-id-copy {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 1px 5px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+  background: transparent;
+  border: 1px solid transparent;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: color 0.12s ease, background 0.12s ease, border-color 0.12s ease;
+}
+
+.instance-id-copy:hover {
+  color: var(--accent);
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
 }
 
 .instance-meta-row {
