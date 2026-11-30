@@ -17,6 +17,8 @@ import { exportInstanceArchive, extractInstanceArchive } from "./archive.js";
 import type { AppConfig } from "./config.js";
 import { registerKernboxCompatCommand } from "./arm64-compat.js";
 import type { DistroManager } from "./distro-manager.js";
+import { NetBirdBinaryManager } from "./netbird-binary.js";
+import { NetBirdCredentialStore, sanitizeNetBirdConfig } from "./netbird-store.js";
 import type { SafeWispServer } from "./safe-wisp.js";
 import type { SecretVault } from "./secrets.js";
 import type { PublicShareStore } from "./shares.js";
@@ -25,6 +27,8 @@ import { sanitizeTailscaleConfig, TailscaleCredentialStore, validateControlUrl }
 import type {
   DistroId,
   InstanceMeta,
+  InstanceNetBirdConfig,
+  InstanceNetBirdStatusView,
   InstanceStatus,
   InstanceTailscaleConfig,
   InstanceTailscaleStatusView,
@@ -34,6 +38,52 @@ import type {
 
 const SCROLLBACK_LIMIT_BYTES = 128 * 1024;
 const GRACEFUL_SHUTDOWN_TIMEOUT_MS = 6_000;
+const NETBIRD_DAEMON_SOCK = "unix:///tmp/netbird.sock";
+const NETBIRD_BIN_MOUNT = "/run/kernbox/netbird-bin";
+const NETBIRD_STATE_MOUNT = "/var/lib/netbird";
+
+function hydrateMemoryFs(mfs: MemoryFs, files: Record<string, string> | undefined): void {
+  if (!files) return;
+  for (const [rel, b64] of Object.entries(files)) {
+    const clean = rel.replace(/^\/+/, "");
+    if (!clean || clean.includes("..")) continue;
+    try {
+      mfs.writeFile(`/${clean}`, Buffer.from(b64, "base64"), { mode: 0o600 });
+    } catch {
+      // skip invalid entries
+    }
+  }
+}
+
+function snapshotMemoryFs(mfs: MemoryFs, dir = "/"): Record<string, string> {
+  const out: Record<string, string> = {};
+  const walk = (cur: string): void => {
+    let entries: string[];
+    try {
+      entries = mfs.list(cur);
+    } catch {
+      return;
+    }
+    for (const name of entries) {
+      if (!name || name.startsWith(".")) continue; // skip atomic temp files
+      const full = cur === "/" ? `/${name}` : `${cur}/${name}`;
+      const st = mfs.stat(full);
+      if (!st) continue;
+      if (st.type === "dir") {
+        walk(full);
+      } else if (st.type === "file") {
+        try {
+          const bytes = mfs.readFile(full);
+          out[full.slice(1)] = Buffer.from(bytes).toString("base64");
+        } catch {
+          // ignore transient reads
+        }
+      }
+    }
+  };
+  walk(dir);
+  return out;
+}
 
 class ScrollbackRing {
   private chunks: Uint8Array[] = [];
@@ -207,6 +257,14 @@ interface RunningInstance {
   nextTabNum: number;
   lastActivityMs: number;
   tailscaleStatus?: InstanceTailscaleStatusView;
+  netbirdEnabled?: boolean;
+  netbirdStateFs?: MemoryFs;
+  netbirdStatus?: InstanceNetBirdStatusView;
+  netbirdDaemonPty?: Pty | null;
+  netbirdUpPty?: Pty | null;
+  netbirdPollTimer?: NodeJS.Timeout | null;
+  netbirdSaveTimer?: NodeJS.Timeout | null;
+  netbirdUnsubscribe?: (() => void) | null;
   startPromise?: Promise<void>;
   stopPromise?: Promise<void>;
 }
@@ -219,6 +277,8 @@ export class VmManager {
   private readonly secrets: SecretVault;
   private readonly shares: PublicShareStore;
   private readonly tailscaleCreds: TailscaleCredentialStore;
+  private readonly netbirdCreds: NetBirdCredentialStore;
+  private readonly netbirdBin: NetBirdBinaryManager;
   private readonly runtime = new Map<string, RunningInstance>();
   private idleTimer: NodeJS.Timeout | null = null;
   private shuttingDown = false;
@@ -230,7 +290,9 @@ export class VmManager {
     wisp: SafeWispServer,
     secrets: SecretVault,
     shares: PublicShareStore,
-    tailscaleCreds?: TailscaleCredentialStore
+    tailscaleCreds?: TailscaleCredentialStore,
+    netbirdCreds?: NetBirdCredentialStore,
+    netbirdBin?: NetBirdBinaryManager
   ) {
     this.config = config;
     this.storage = storage;
@@ -239,6 +301,8 @@ export class VmManager {
     this.secrets = secrets;
     this.shares = shares;
     this.tailscaleCreds = tailscaleCreds ?? new TailscaleCredentialStore(config.dataDir);
+    this.netbirdCreds = netbirdCreds ?? new NetBirdCredentialStore(config.dataDir);
+    this.netbirdBin = netbirdBin ?? new NetBirdBinaryManager(config.dataDir);
 
     // Wire per-user inter-VM private mesh (<name>.kernbox.local / <name>.internal)
     this.wisp.setMeshConnector((userId, fromInstanceId, targetRef, port) =>
@@ -289,11 +353,12 @@ export class VmManager {
   private async toView(meta: InstanceMeta): Promise<InstanceView> {
     const rt = this.runtime.get(this.key(meta.userId, meta.id));
     const paths = this.storage.instancePaths(meta.userId, meta.id);
-    const [diskUsageBytes, workUsageBytes, secretCount, tsCreds] = await Promise.all([
+    const [diskUsageBytes, workUsageBytes, secretCount, tsCreds, nbCreds] = await Promise.all([
       this.storage.allocatedFileBytes(paths.dataImgPath),
       this.storage.dirUsageBytes(paths.workDir),
       this.secrets.countEffectiveSecrets(meta.userId, meta.id),
-      this.tailscaleCreds.read(meta.userId, meta.id)
+      this.tailscaleCreds.read(meta.userId, meta.id),
+      this.netbirdCreds.read(meta.userId, meta.id)
     ]);
 
     let statsView: InstanceView["stats"];
@@ -328,6 +393,9 @@ export class VmManager {
       hasTailscaleAuthKey: Boolean(tsCreds.authKey),
       hasTailscaleState: Boolean(tsCreds.state),
       tailscaleStatus: rt?.tailscaleStatus,
+      hasNetBirdSetupKey: Boolean(nbCreds.setupKey),
+      hasNetBirdState: Boolean(nbCreds.stateFiles && Object.keys(nbCreds.stateFiles).length > 0),
+      netbirdStatus: rt?.netbirdStatus,
       terminals: rt ? [...rt.terminals.values()].map((t) => t.summary()) : [],
       stats: statsView
     };
@@ -345,6 +413,8 @@ export class VmManager {
     startupCommand?: string;
     tailscale?: Partial<InstanceTailscaleConfig>;
     tailscaleAuthKey?: string;
+    netbird?: Partial<InstanceNetBirdConfig>;
+    netbirdSetupKey?: string;
   }): Promise<InstanceView> {
     const existing = await this.storage.listInstances(params.userId);
     if (existing.length >= this.config.maxInstancesPerUser) {
@@ -369,6 +439,10 @@ export class VmManager {
     if (tailscale.controlURL) {
       await validateControlUrl(tailscale.controlURL, this.config.allowPrivateNetwork);
     }
+    const netbird = sanitizeNetBirdConfig(params.netbird);
+    if (netbird.managementURL) {
+      await validateControlUrl(netbird.managementURL, this.config.allowPrivateNetwork);
+    }
 
     const meta = await this.storage.createInstanceRecord({
       userId: params.userId,
@@ -380,11 +454,15 @@ export class VmManager {
       keepAlive,
       autoStartOnBoot,
       startupCommand,
-      tailscale
+      tailscale,
+      netbird
     });
 
     if (typeof params.tailscaleAuthKey === "string" && params.tailscaleAuthKey.trim()) {
       await this.tailscaleCreds.updateAuthKey(params.userId, meta.id, params.tailscaleAuthKey);
+    }
+    if (typeof params.netbirdSetupKey === "string" && params.netbirdSetupKey.trim()) {
+      await this.netbirdCreds.updateSetupKey(params.userId, meta.id, params.netbirdSetupKey);
     }
 
     const paths = this.storage.instancePaths(params.userId, meta.id);
@@ -406,6 +484,9 @@ export class VmManager {
       tailscale?: Partial<InstanceTailscaleConfig>;
       tailscaleAuthKey?: string;
       clearTailscaleAuthKey?: boolean;
+      netbird?: Partial<InstanceNetBirdConfig>;
+      netbirdSetupKey?: string;
+      clearNetBirdSetupKey?: boolean;
     }
   ): Promise<InstanceView> {
     const meta = await this.storage.readMeta(userId, instanceId);
@@ -458,6 +539,18 @@ export class VmManager {
     } else if (typeof patch.tailscaleAuthKey === "string" && patch.tailscaleAuthKey.trim()) {
       await this.tailscaleCreds.updateAuthKey(userId, instanceId, patch.tailscaleAuthKey);
     }
+    if (patch.netbird && typeof patch.netbird === "object") {
+      const merged = sanitizeNetBirdConfig({ ...meta.netbird, ...patch.netbird });
+      if (merged.managementURL) {
+        await validateControlUrl(merged.managementURL, this.config.allowPrivateNetwork);
+      }
+      meta.netbird = merged;
+    }
+    if (patch.clearNetBirdSetupKey) {
+      await this.netbirdCreds.updateSetupKey(userId, instanceId, null);
+    } else if (typeof patch.netbirdSetupKey === "string" && patch.netbirdSetupKey.trim()) {
+      await this.netbirdCreds.updateSetupKey(userId, instanceId, patch.netbirdSetupKey);
+    }
     meta.updatedAt = new Date().toISOString();
     await this.storage.writeMeta(meta);
     return this.toView(meta);
@@ -467,6 +560,13 @@ export class VmManager {
     const meta = await this.storage.readMeta(userId, instanceId);
     if (!meta) throw new Error("Instance not found");
     await this.tailscaleCreds.clearState(userId, instanceId);
+    return this.toView(meta);
+  }
+
+  async resetNetBirdIdentity(userId: string, instanceId: string): Promise<InstanceView> {
+    const meta = await this.storage.readMeta(userId, instanceId);
+    if (!meta) throw new Error("Instance not found");
+    await this.netbirdCreds.clearState(userId, instanceId);
     return this.toView(meta);
   }
 
@@ -605,6 +705,37 @@ export class VmManager {
         await vm.mount("/run/kernbox/secrets", rt.secretsFs, { readOnly: true });
         await registerKernboxCompatCommand(vm);
 
+        // Optional per-instance NetBird Mesh VPN (cached static arm64 binary + RAM-only encrypted state)
+        let nbLaunch: { setupKey?: string; managementURL?: string } | null = null;
+        if (meta.network && meta.netbird?.enabled) {
+          const validatedMgmtUrl = meta.netbird.managementURL
+            ? await validateControlUrl(meta.netbird.managementURL, this.config.allowPrivateNetwork)
+            : undefined;
+          const nbBinDir = await this.netbirdBin.ensureBinaryDir();
+          const nbCreds = await this.netbirdCreds.read(userId, instanceId);
+          const nbStateFs = new MemoryFs();
+          hydrateMemoryFs(nbStateFs, nbCreds.stateFiles);
+          rt.netbirdEnabled = true;
+          rt.netbirdStateFs = nbStateFs;
+          rt.netbirdStatus = {
+            state: "starting",
+            ip: "",
+            fqdn: "",
+            managementUrl: validatedMgmtUrl || "https://api.netbird.io:443",
+            managementConnected: false,
+            signalConnected: false,
+            peerCount: 0,
+            totalPeers: 0,
+            relaysAvailable: 0
+          };
+          rt.netbirdUnsubscribe = nbStateFs.onChange(() => {
+            this.scheduleNetBirdStateSave(rt);
+          });
+          await vm.mount(NETBIRD_BIN_MOUNT, nodeFs(nbBinDir), { readOnly: true });
+          await vm.mount(NETBIRD_STATE_MOUNT, nbStateFs);
+          nbLaunch = { setupKey: nbCreds.setupKey, managementURL: validatedMgmtUrl };
+        }
+
         rt.vm = vm;
         rt.status = "running";
         rt.lastActivityMs = Date.now();
@@ -612,6 +743,16 @@ export class VmManager {
         meta.lastStartedAt = new Date().toISOString();
         meta.updatedAt = meta.lastStartedAt;
         await this.storage.writeMeta(meta);
+
+        if (nbLaunch) {
+          void this.startNetBirdAgent(rt, meta, nbLaunch.setupKey, nbLaunch.managementURL).catch((err) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            console.warn(`[vm:${meta.id}] NetBird startup failed: ${msg}`);
+            if (rt.netbirdStatus) {
+              rt.netbirdStatus = { ...rt.netbirdStatus, state: "error", error: msg };
+            }
+          });
+        }
 
         // Run optional startup command in a dedicated persistent "⚡ Startup" terminal tab
         if (meta.startupCommand.trim()) {
@@ -622,6 +763,7 @@ export class VmManager {
 
         // Watch unexpected VM exits (e.g., user ran `poweroff` inside the shell)
         void vm.exited.then(async () => {
+          await this.cleanupNetBirdRuntime(rt);
           for (const term of rt.terminals.values()) {
             await term.close();
           }
@@ -672,6 +814,7 @@ export class VmManager {
     rt.status = "stopping";
     const stopTask = (async () => {
       const vm = rt.vm;
+      await this.cleanupNetBirdRuntime(rt);
       for (const term of rt.terminals.values()) {
         await term.close();
       }
@@ -797,6 +940,7 @@ export class VmManager {
     await this.shares.revokeAllForInstance(userId, instanceId);
     await this.secrets.deleteAllInstanceSecrets(userId, instanceId);
     await this.tailscaleCreds.deleteAll(userId, instanceId);
+    await this.netbirdCreds.deleteAll(userId, instanceId);
     await this.storage.deleteInstanceDir(userId, instanceId);
   }
 
@@ -869,6 +1013,223 @@ export class VmManager {
     }
   }
 
+  private scheduleNetBirdStateSave(rt: RunningInstance): void {
+    if (!rt.netbirdStateFs) return;
+    if (rt.netbirdSaveTimer) clearTimeout(rt.netbirdSaveTimer);
+    rt.netbirdSaveTimer = setTimeout(() => {
+      rt.netbirdSaveTimer = null;
+      void this.flushNetBirdState(rt);
+    }, 500);
+    rt.netbirdSaveTimer.unref?.();
+  }
+
+  private async flushNetBirdState(rt: RunningInstance): Promise<void> {
+    if (!rt.netbirdStateFs) return;
+    try {
+      const snap = snapshotMemoryFs(rt.netbirdStateFs);
+      if (Object.keys(snap).length > 0) {
+        await this.netbirdCreds.saveStateFiles(rt.userId, rt.instanceId, snap);
+      }
+    } catch (err) {
+      console.warn(`[vm:${rt.instanceId}] Failed to persist encrypted NetBird state:`, err);
+    }
+  }
+
+  private async cleanupNetBirdRuntime(rt: RunningInstance): Promise<void> {
+    if (rt.netbirdPollTimer) {
+      clearInterval(rt.netbirdPollTimer);
+      rt.netbirdPollTimer = null;
+    }
+    if (rt.netbirdSaveTimer) {
+      clearTimeout(rt.netbirdSaveTimer);
+      rt.netbirdSaveTimer = null;
+    }
+    if (rt.netbirdUnsubscribe) {
+      try {
+        rt.netbirdUnsubscribe();
+      } catch {
+        // ignore
+      }
+      rt.netbirdUnsubscribe = null;
+    }
+    await this.flushNetBirdState(rt);
+    for (const p of [rt.netbirdUpPty, rt.netbirdDaemonPty]) {
+      if (p) {
+        try {
+          p.close();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    rt.netbirdUpPty = null;
+    rt.netbirdDaemonPty = null;
+  }
+
+  private async startNetBirdAgent(
+    rt: RunningInstance,
+    meta: InstanceMeta,
+    setupKey?: string,
+    managementURL?: string
+  ): Promise<void> {
+    const vm = rt.vm;
+    if (!vm || rt.status !== "running") return;
+
+    const nbBin = `${NETBIRD_BIN_MOUNT}/netbird`;
+    // Make `netbird` directly callable in user shells (ignore read-only failures on base distro)
+    await vm
+      .exec("/bin/sh", ["-c", `mkdir -p /usr/local/bin 2>/dev/null && ln -sf ${nbBin} /usr/local/bin/netbird 2>/dev/null || true`])
+      .catch(() => {});
+
+    const daemonEnv: Record<string, string> = {
+      NB_DAEMON_ADDR: NETBIRD_DAEMON_SOCK,
+      NB_FORCE_RELAY: meta.netbird.forceRelay ? "true" : "false",
+      NB_LOG_LEVEL: "info"
+    };
+
+    const daemonPty = await vm.spawn(
+      nbBin,
+      ["service", "run", "--daemon-addr", NETBIRD_DAEMON_SOCK, "--log-file", "/tmp/netbird.log"],
+      { cols: 120, rows: 30, env: daemonEnv }
+    );
+    rt.netbirdDaemonPty = daemonPty;
+    // Drain daemon output so its PTY buffer never stalls
+    void (async () => {
+      const reader = daemonPty.output.getReader();
+      try {
+        while (true) {
+          const { done } = await reader.read();
+          if (done) break;
+        }
+      } catch {
+        // ignore
+      } finally {
+        try {
+          reader.releaseLock();
+        } catch {
+          // ignore
+        }
+      }
+    })();
+
+    // Wait until daemon Unix socket is listening (up to 6s)
+    for (let i = 0; i < 20; i++) {
+      if (!rt.vm || rt.status !== "running") return;
+      const probe = await vm.exec("/bin/sh", ["-c", "test -S /tmp/netbird.sock"]).catch(() => null);
+      if (probe && probe.exitCode === 0) break;
+      await new Promise((r) => setTimeout(r, 300));
+    }
+    if (!rt.vm || rt.status !== "running") return;
+
+    const upArgs = ["up", "--daemon-addr", NETBIRD_DAEMON_SOCK, "--no-browser"];
+    const hostname = meta.netbird.hostname || meshSlugForName(meta.name) || meta.id;
+    if (hostname) upArgs.push("--hostname", hostname);
+    if (managementURL) upArgs.push("--management-url", managementURL);
+    if (meta.netbird.disableDns) upArgs.push("--disable-dns");
+    if (meta.netbird.blockInbound) upArgs.push("--block-inbound");
+
+    const upEnv: Record<string, string> = {
+      NB_DAEMON_ADDR: NETBIRD_DAEMON_SOCK,
+      NB_FORCE_RELAY: meta.netbird.forceRelay ? "true" : "false"
+    };
+    if (setupKey) {
+      // Pass setup key via environment variable so it never appears in process argv
+      upEnv.NB_SETUP_KEY = setupKey;
+    }
+
+    const upPty = await vm.spawn(nbBin, upArgs, { cols: 160, rows: 30, env: upEnv });
+    rt.netbirdUpPty = upPty;
+    // Watch `netbird up` output for interactive SSO login URLs (`https://...`)
+    void (async () => {
+      const reader = upPty.output.getReader();
+      const decoder = new TextDecoder();
+      let buf = "";
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          if (!value) continue;
+          buf += decoder.decode(value, { stream: true });
+          // Strip ANSI escape sequences before matching URLs
+          const clean = buf.replace(/\x1b\[[0-9;]*[A-Za-z]/g, "");
+          const match = clean.match(/https:\/\/[^\s"'<>]+/i);
+          if (match && rt.netbirdStatus && rt.netbirdStatus.state !== "Connected") {
+            const url = match[0].replace(/[.,;)]+$/, "");
+            rt.netbirdStatus = {
+              ...rt.netbirdStatus,
+              state: "NeedsLogin",
+              authURL: url
+            };
+          }
+          if (buf.length > 8192) buf = buf.slice(-2048);
+        }
+      } catch {
+        // ignore
+      } finally {
+        try {
+          reader.releaseLock();
+        } catch {
+          // ignore
+        }
+      }
+    })();
+
+    const pollStatus = async (): Promise<void> => {
+      if (!rt.vm || rt.status !== "running") return;
+      try {
+        const res = await rt.vm.exec(nbBin, ["status", "--daemon-addr", NETBIRD_DAEMON_SOCK, "--json"]);
+        if (res.exitCode !== 0 || !res.stdout) return;
+        const raw = typeof res.stdout === "string" ? res.stdout : Buffer.from(res.stdout).toString("utf8");
+        const jsonStart = raw.indexOf("{");
+        if (jsonStart < 0) return;
+        const data = JSON.parse(raw.slice(jsonStart)) as {
+          daemonStatus?: string;
+          netbirdIp?: string;
+          fqdn?: string;
+          management?: { url?: string; connected?: boolean; error?: string };
+          signal?: { connected?: boolean; error?: string };
+          relays?: { available?: number };
+          peers?: { connected?: number; total?: number };
+        };
+        const prevAuthUrl = rt.netbirdStatus?.authURL;
+        const daemonState = data.daemonStatus || "Unknown";
+        const isConnected = daemonState === "Connected" || Boolean(data.netbirdIp);
+        rt.netbirdStatus = {
+          state: daemonState,
+          ip: data.netbirdIp ? data.netbirdIp.split("/")[0] : "",
+          fqdn: data.fqdn || "",
+          managementUrl: data.management?.url || managementURL || "https://api.netbird.io:443",
+          managementConnected: Boolean(data.management?.connected),
+          signalConnected: Boolean(data.signal?.connected),
+          peerCount: data.peers?.connected ?? 0,
+          totalPeers: data.peers?.total ?? 0,
+          relaysAvailable: data.relays?.available ?? 0,
+          authURL: isConnected ? undefined : prevAuthUrl,
+          error: data.management?.error || data.signal?.error || undefined
+        };
+        if (isConnected) {
+          this.scheduleNetBirdStateSave(rt);
+        }
+      } catch {
+        // ignore transient poll failures
+      }
+    };
+
+    void pollStatus();
+    rt.netbirdPollTimer = setInterval(() => {
+      void pollStatus();
+    }, 5_000);
+    rt.netbirdPollTimer.unref?.();
+  }
+
+  private buildRuntimeEnv(rt: RunningInstance, secretEnv: Record<string, string>): Record<string, string> {
+    if (!rt.netbirdEnabled) return secretEnv;
+    return {
+      ...secretEnv,
+      NB_DAEMON_ADDR: NETBIRD_DAEMON_SOCK
+    };
+  }
+
   private async populateSecretsFs(rt: RunningInstance): Promise<void> {
     const effective = await this.secrets.resolveEffectiveSecrets(rt.userId, rt.instanceId);
     const existing = new Set(rt.secretsFs.list("/"));
@@ -928,7 +1289,7 @@ export class VmManager {
   private async spawnStartupTerminal(rt: RunningInstance, meta: InstanceMeta): Promise<void> {
     const cmd = meta.startupCommand.trim();
     if (!cmd || !rt.vm || rt.status !== "running") return;
-    const secretEnv = await this.secrets.resolveEffectiveSecrets(meta.userId, meta.id);
+    const secretEnv = this.buildRuntimeEnv(rt, await this.secrets.resolveEffectiveSecrets(meta.userId, meta.id));
     const script = `[ -f /etc/profile ] && . /etc/profile >/dev/null 2>&1 || true\ncd /work 2>/dev/null || true\n${cmd}`;
     const pty = await rt.vm.spawn("/bin/sh", ["-c", script], {
       cols: 100,
@@ -957,7 +1318,7 @@ export class VmManager {
     const meta = await this.storage.readMeta(userId, instanceId);
     const cols = Math.max(20, Math.min(400, size?.cols ?? 100));
     const rows = Math.max(5, Math.min(200, size?.rows ?? 30));
-    const secretEnv = await this.secrets.resolveEffectiveSecrets(userId, instanceId);
+    const secretEnv = this.buildRuntimeEnv(rt, await this.secrets.resolveEffectiveSecrets(userId, instanceId));
 
     const pty =
       meta?.distro === "base"
@@ -1011,7 +1372,7 @@ export class VmManager {
       throw new Error("Instance is not running");
     }
     rt.lastActivityMs = Date.now();
-    const secretEnv = await this.secrets.resolveEffectiveSecrets(userId, instanceId);
+    const secretEnv = this.buildRuntimeEnv(rt, await this.secrets.resolveEffectiveSecrets(userId, instanceId));
     const timeoutMs = Math.max(1000, Math.min(300_000, Math.floor(opts?.timeoutMs ?? 30_000)));
     const MAX_OUTPUT_CHARS = 1024 * 1024; // 1 MiB per stream
     const startedAt = Date.now();

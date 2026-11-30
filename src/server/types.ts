@@ -51,6 +51,29 @@ export interface InstanceTailscaleStatusView {
   error?: string;
 }
 
+export interface InstanceNetBirdConfig {
+  enabled: boolean;
+  hostname: string;
+  managementURL: string;
+  forceRelay: boolean;
+  disableDns: boolean;
+  blockInbound: boolean;
+}
+
+export interface InstanceNetBirdStatusView {
+  state: string;
+  ip: string;
+  fqdn: string;
+  managementUrl?: string;
+  managementConnected: boolean;
+  signalConnected: boolean;
+  peerCount: number;
+  totalPeers: number;
+  relaysAvailable: number;
+  authURL?: string;
+  error?: string;
+}
+
 export interface InstanceMeta {
   id: string;
   userId: string;
@@ -63,6 +86,7 @@ export interface InstanceMeta {
   autoStartOnBoot: boolean;
   startupCommand: string;
   tailscale: InstanceTailscaleConfig;
+  netbird: InstanceNetBirdConfig;
   createdAt: string;
   updatedAt: string;
   lastStartedAt: string | null;
@@ -98,6 +122,9 @@ export interface InstanceView extends InstanceMeta {
   hasTailscaleAuthKey: boolean;
   hasTailscaleState: boolean;
   tailscaleStatus?: InstanceTailscaleStatusView;
+  hasNetBirdSetupKey: boolean;
+  hasNetBirdState: boolean;
+  netbirdStatus?: InstanceNetBirdStatusView;
   terminals: TerminalTabSummary[];
   stats?: InstanceStatsView;
 }

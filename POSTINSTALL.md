@@ -3,7 +3,7 @@
 1. Open the app URL and sign in with your **Cloudron account** (OpenID Connect is pre-configured automatically).
 2. Click **+ New** in the sidebar to create your first Alpine, Debian, or BusyBox Linux playground (or **Import** a `.kernbox.tar.gz` archive).
 3. On mobile (iOS Safari / Android Chrome), use **Add to Home Screen** / **Install App** for the full-screen Termius-style PWA experience.
-4. Open **Settings** on any instance to toggle **Keep running**, **Auto-start after restart**, configure a **Startup Command** (`sh /work/boot.sh` / Gitea Runner), view its **Private Mesh DNS** (`<name>.kernbox.local` for internal VM-to-VM networking), or enable **Tailscale / Headscale Mesh VPN**.
+4. Open **Settings** on any instance to toggle **Keep running**, **Auto-start after restart**, configure a **Startup Command** (`sh /work/boot.sh` / Gitea Runner), view its **Private Mesh DNS** (`<name>.kernbox.local` for internal VM-to-VM networking), or enable **Tailscale / Headscale** or **NetBird** Mesh VPN.
 5. Open **🔌 API / MCP** in the sidebar footer to create scoped Personal Access Tokens (`kbx_...`) for `POST /api/instances/:id/exec`, n8n, iOS Shortcuts, or connecting AI agents via `/mcp`.
 6. Files saved inside `/work` inside any VM are mounted directly to `/app/data` on Cloudron and included in your Cloudron backups.
 

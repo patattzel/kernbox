@@ -1379,6 +1379,57 @@ function renderModal(): void {
                 </div>
               </div>
             </details>
+            <details style="margin-top:10px;border-top:1px solid var(--border);padding-top:10px;" ${inst.netbird?.enabled ? "open" : ""}>
+              <summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--text-secondary);">🐦 NetBird Mesh VPN${inst.netbird?.enabled ? " (Enabled)" : ""}</summary>
+              <div style="margin-top:8px;">
+                ${
+                  inst.netbirdStatus
+                    ? `<div style="padding:8px 10px;border-radius:8px;background:var(--bg-root);border:1px solid var(--border);font-size:12px;margin-bottom:10px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                         <span>Status: <strong>${escapeHtml(inst.netbirdStatus.state)}</strong>${inst.netbirdStatus.ip ? ` · <code>${escapeHtml(inst.netbirdStatus.ip)}</code> (${inst.netbirdStatus.peerCount}/${inst.netbirdStatus.totalPeers} peers)` : ""}${inst.netbirdStatus.error ? ` · <span style="color:var(--red);">${escapeHtml(inst.netbirdStatus.error)}</span>` : ""}</span>
+                         ${inst.netbirdStatus.authURL ? `<a class="btn btn-primary btn-sm" href="${escapeHtml(inst.netbirdStatus.authURL)}" target="_blank" rel="noopener" style="text-decoration:none;">Sign in to NetBird ↗</a>` : ""}
+                       </div>`
+                    : ""
+                }
+                <label class="checkbox-row">
+                  <input type="checkbox" id="edit-nb-enabled" ${inst.netbird?.enabled ? "checked" : ""} />
+                  <span>Connect this VM to NetBird (applies on next start; caches official ARM64 client once)</span>
+                </label>
+                <div class="field" style="margin-bottom:8px;">
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                    <label for="edit-nb-setupkey" style="margin:0;">Setup Key (optional — leave blank for SSO browser login)</label>
+                    ${inst.hasNetBirdSetupKey ? `<button type="button" class="btn btn-sm" id="btn-nb-clear-key">Clear Key</button>` : ""}
+                  </div>
+                  <input id="edit-nb-setupkey" class="input" type="password" autocomplete="off" placeholder="${inst.hasNetBirdSetupKey ? "•••• saved encrypted (enter new key to replace)" : "XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX"}" />
+                </div>
+                <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
+                  <div class="field" style="margin-bottom:8px;">
+                    <label for="edit-nb-hostname">Peer Hostname</label>
+                    <input id="edit-nb-hostname" class="input" type="text" maxlength="63" value="${escapeHtml(inst.netbird?.hostname || "")}" placeholder="${escapeHtml(inst.name)}" />
+                  </div>
+                  <div class="field" style="margin-bottom:8px;">
+                    <label for="edit-nb-mgmt">Management URL (self-hosted, optional)</label>
+                    <input id="edit-nb-mgmt" class="input" type="url" maxlength="256" value="${escapeHtml(inst.netbird?.managementURL || "")}" placeholder="https://api.netbird.io:443" />
+                  </div>
+                </div>
+                <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:center;justify-content:space-between;">
+                  <div style="display:flex;gap:14px;flex-wrap:wrap;">
+                    <label class="checkbox-row" style="margin:4px 0;">
+                      <input type="checkbox" id="edit-nb-relay" ${inst.netbird?.forceRelay !== false ? "checked" : ""} />
+                      <span>Force Relay</span>
+                    </label>
+                    <label class="checkbox-row" style="margin:4px 0;">
+                      <input type="checkbox" id="edit-nb-nodns" ${inst.netbird?.disableDns ? "checked" : ""} />
+                      <span>Disable DNS</span>
+                    </label>
+                    <label class="checkbox-row" style="margin:4px 0;">
+                      <input type="checkbox" id="edit-nb-block-in" ${inst.netbird?.blockInbound ? "checked" : ""} />
+                      <span>Block inbound</span>
+                    </label>
+                  </div>
+                  ${inst.hasNetBirdState ? `<button type="button" class="btn btn-sm" id="btn-nb-reset-state">Reset Node Identity</button>` : ""}
+                </div>
+              </div>
+            </details>
             <div class="modal-actions">
               <button type="button" class="btn" id="modal-cancel">Cancel</button>
               <button type="submit" class="btn btn-primary">Save</button>
@@ -1388,6 +1439,7 @@ function renderModal(): void {
       </div>
     `;
     let clearTailscaleAuthKey = false;
+    let clearNetBirdSetupKey = false;
     layer.querySelector("#modal-cancel")?.addEventListener("click", () => {
       state.modal = null;
       renderModal();
@@ -1426,6 +1478,24 @@ function renderModal(): void {
         toast(err instanceof Error ? err.message : String(err), "error");
       }
     });
+    layer.querySelector("#btn-nb-clear-key")?.addEventListener("click", () => {
+      clearNetBirdSetupKey = true;
+      const inp = document.getElementById("edit-nb-setupkey") as HTMLInputElement;
+      inp.value = "";
+      inp.placeholder = "Setup key will be cleared on Save";
+      toast("NetBird setup key marked for removal (click Save)", "info");
+    });
+    layer.querySelector("#btn-nb-reset-state")?.addEventListener("click", async () => {
+      if (!window.confirm("Reset saved NetBird node identity? The VM will register as a fresh peer on next boot.")) return;
+      try {
+        await api.resetNetBirdIdentity(inst.id);
+        await refreshInstances(false);
+        renderModal();
+        toast("NetBird node identity cleared", "success");
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), "error");
+      }
+    });
     layer.querySelector("#edit-preset-bootsh")?.addEventListener("click", () => {
       (document.getElementById("edit-startup-cmd") as HTMLTextAreaElement).value = "sh /work/boot.sh";
     });
@@ -1452,6 +1522,15 @@ function renderModal(): void {
         ephemeral: (document.getElementById("edit-ts-ephemeral") as HTMLInputElement).checked
       };
       const tailscaleAuthKey = (document.getElementById("edit-ts-authkey") as HTMLInputElement).value.trim() || undefined;
+      const netbird = {
+        enabled: (document.getElementById("edit-nb-enabled") as HTMLInputElement).checked,
+        hostname: (document.getElementById("edit-nb-hostname") as HTMLInputElement).value.trim(),
+        managementURL: (document.getElementById("edit-nb-mgmt") as HTMLInputElement).value.trim(),
+        forceRelay: (document.getElementById("edit-nb-relay") as HTMLInputElement).checked,
+        disableDns: (document.getElementById("edit-nb-nodns") as HTMLInputElement).checked,
+        blockInbound: (document.getElementById("edit-nb-block-in") as HTMLInputElement).checked
+      };
+      const netbirdSetupKey = (document.getElementById("edit-nb-setupkey") as HTMLInputElement).value.trim() || undefined;
       state.modal = null;
       renderModal();
       try {
@@ -1465,7 +1544,10 @@ function renderModal(): void {
           startupCommand,
           tailscale,
           ...(tailscaleAuthKey ? { tailscaleAuthKey } : {}),
-          ...(clearTailscaleAuthKey ? { clearTailscaleAuthKey: true } : {})
+          ...(clearTailscaleAuthKey ? { clearTailscaleAuthKey: true } : {}),
+          netbird,
+          ...(netbirdSetupKey ? { netbirdSetupKey } : {}),
+          ...(clearNetBirdSetupKey ? { clearNetBirdSetupKey: true } : {})
         });
         await refreshInstances(false);
         toast("Settings saved", "success");
@@ -2516,6 +2598,15 @@ function renderApp(connectIfRunning: boolean): void {
               ? `<span class="flag-chip green" title="Tailscale connected (${inst.tailscaleStatus.peerCount} peers)">TS ${escapeHtml(inst.tailscaleStatus.addresses[0])}</span>`
               : inst.tailscale?.enabled
                 ? `<span class="flag-chip" title="Tailscale (${escapeHtml(inst.tailscaleStatus?.state || "configured")})">TS</span>`
+                : ""
+        }
+        ${
+          inst.netbirdStatus?.authURL && !inst.netbirdStatus.ip
+            ? `<a class="flag-chip accent" href="${escapeHtml(inst.netbirdStatus.authURL)}" target="_blank" rel="noopener" style="text-decoration:none;" title="Complete NetBird SSO login">NB Login ↗</a>`
+            : inst.netbirdStatus?.ip
+              ? `<span class="flag-chip green" title="NetBird connected (${inst.netbirdStatus.peerCount}/${inst.netbirdStatus.totalPeers} peers)">NB ${escapeHtml(inst.netbirdStatus.ip)}</span>`
+              : inst.netbird?.enabled
+                ? `<span class="flag-chip" title="NetBird (${escapeHtml(inst.netbirdStatus?.state || "configured")})">NB</span>`
                 : ""
         }
       </div>

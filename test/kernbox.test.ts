@@ -141,6 +141,34 @@ describe("SSRF-safe Wisp relay & IP filtering", () => {
         ws.once("error", reject);
       });
       assert.equal(closeReason, 0x48, "Expected Wisp close reason 0x48 (blocked by proxy)");
+
+      // 3. UDP CONNECT (type=2) to cloud metadata IP 169.254.169.254:53 must also be blocked (0x48)
+      const udpCloseReason = await new Promise<number>((resolve, reject) => {
+        const ws = new WebSocket(wisp.url, { headers: wisp.headers });
+        let handshakeDone = false;
+        ws.on("message", (raw) => {
+          const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw as ArrayBuffer);
+          if (!handshakeDone) {
+            assert.equal(buf[0], 0x03);
+            handshakeDone = true;
+            const hostBytes = Buffer.from("169.254.169.254", "utf8");
+            const pkt = Buffer.alloc(5 + 3 + hostBytes.length);
+            pkt[0] = 0x01;
+            pkt.writeUInt32LE(2, 1);
+            pkt[5] = 0x02; // UDP
+            pkt.writeUInt16LE(53, 6);
+            hostBytes.copy(pkt, 8);
+            ws.send(pkt);
+            return;
+          }
+          if (buf[0] === 0x04 && buf.readUInt32LE(1) === 2) {
+            ws.close();
+            resolve(buf[5]);
+          }
+        });
+        ws.once("error", reject);
+      });
+      assert.equal(udpCloseReason, 0x48, "Expected Wisp UDP close reason 0x48 (blocked by proxy)");
     } finally {
       await wisp.close();
     }
@@ -1133,6 +1161,39 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
     const tsEncRaw = await fsp.readFile(path.join(instPaths.dir, "tailscale.enc.json"), "utf8");
     assert.equal(metaRaw.includes("tskey-auth-super-secret-value"), false);
     assert.equal(tsEncRaw.includes("tskey-auth-super-secret-value"), false);
+
+    // NetBird config SSRF guard, encrypted setupKey persistence, and reset endpoint
+    const ssrfNb = await alice.json(`/api/instances/${backendRes.data.instance.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ netbird: { enabled: true, managementURL: "https://169.254.169.254:443" } })
+    });
+    assert.equal(ssrfNb.status, 400);
+
+    const saveNb = await alice.json<{
+      instance: { hasNetBirdSetupKey: boolean; netbird: { enabled: boolean; hostname: string; forceRelay: boolean } };
+    }>(`/api/instances/${backendRes.data.instance.id}`, {
+      method: "PATCH",
+      body: JSON.stringify({
+        netbird: { enabled: true, hostname: "alice-nb-peer", forceRelay: true, blockInbound: false },
+        netbirdSetupKey: "NB-SETUP-KEY-TOP-SECRET-9999"
+      })
+    });
+    assert.equal(saveNb.status, 200);
+    assert.equal(saveNb.data.instance.hasNetBirdSetupKey, true);
+    assert.equal(saveNb.data.instance.netbird.hostname, "alice-nb-peer");
+    assert.equal(saveNb.data.instance.netbird.forceRelay, true);
+
+    const metaAfterNb = await fsp.readFile(instPaths.metaPath, "utf8");
+    const nbEncRaw = await fsp.readFile(path.join(instPaths.dir, "netbird.enc.json"), "utf8");
+    assert.equal(metaAfterNb.includes("NB-SETUP-KEY-TOP-SECRET-9999"), false);
+    assert.equal(nbEncRaw.includes("NB-SETUP-KEY-TOP-SECRET-9999"), false);
+
+    const resetNb = await alice.json<{ instance: { hasNetBirdState: boolean } }>(
+      `/api/instances/${backendRes.data.instance.id}/netbird/reset`,
+      { method: "POST" }
+    );
+    assert.equal(resetNb.status, 200);
+    assert.equal(resetNb.data.instance.hasNetBirdState, false);
 
     // Cleanup
     assert.equal((await alice.json(`/api/instances/${backendRes.data.instance.id}`, { method: "DELETE" })).status, 200);

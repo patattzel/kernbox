@@ -2,6 +2,17 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.11.0] - 2026-11-30
+
+### Added
+- **Per-Instance NetBird Mesh VPN (Cloud & Self-Hosted)**:
+  - Enable NetBird per instance directly in **Instance Settings**, supporting either an encrypted **Setup Key** (passed via `NB_SETUP_KEY`, never CLI argv) or 1-click interactive SSO browser login (`NB Login ↗`), custom self-hosted **Management URL** (SSRF-validated), **Force Relay** over HTTPS/WebSocket (default on for Cloudron/NAT compatibility), **Disable DNS**, **Block inbound**, and **Reset Node Identity** (`POST /api/instances/:id/netbird/reset`).
+  - Runs the official statically linked NetBird `v0.84.0` Linux ARM64 client over `unkernel`'s built-in `/dev/net/tun` kernel interface — downloaded once on demand with pinned SHA-256 verification into `/app/data/cache/bin/` and mounted read-only into VMs (zero disk usage in `kwdata.img`, plus `netbird` symlinked in `/usr/local/bin/netbird`).
+  - Mounts `/var/lib/netbird` on a RAM-only `MemoryFs` and persists all peer identity/WireGuard keys AES-256-GCM encrypted in `netbird.enc.json` (excluded from clones and `.kernbox.tar.gz` exports).
+  - Displays live NetBird status chips (`NB 100.x.y.z` / `NB Login ↗`) in the topbar. Bumped Service Worker cache to `kernbox-shell-v14`.
+- **SSRF-Safe UDP Forwarding in `SafeWispServer`**:
+  - Extended the in-process Wisp v1 relay to handle `STREAM_TYPE_UDP` (`0x02`) datagrams with the same numerical IPv4/IPv6 SSRF filter and idle cleanup, benefiting NetBird QUIC/STUN/WireGuard UDP and general guest UDP networking.
+
 ## [0.10.0] - 2026-11-30
 
 ### Added

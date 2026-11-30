@@ -70,8 +70,8 @@
 - **Termius-Style Mobile PWA**: Installable Progressive Web App (`manifest.webmanifest` + Service Worker + iOS/Android icons) with a sticky extra-keys bar (`⚡` Snippets, `Paste`, `Copy`, `ESC`, `TAB`, sticky `CTRL`/`ALT`, `^C`, arrow keys, shell symbols), iOS keyboard-aware `visualViewport` sizing, swipeable slide-over instance drawer, and native bottom-sheet menus.
 - **ARMv8.3 Binary Compatibility Helper (`kernbox-compat`)**: Built-in guest command that patches ARMv8.3-A `FEAT_LRCPC` (`ldapr`/`ldaprb`/`ldaprh`) instructions in third-party aarch64 ELF binaries to semantically equivalent ARMv8.0-A (`ldar`/`ldarb`/`ldarh`) instructions in-place with constant ~2 MiB streaming memory.
 - **Private Inter-VM Mesh (`<name>.kernbox.local`)**: Zero-config internal TCP networking strictly between a user's own running VMs over vsock (e.g. `curl http://api.kernbox.local:8080` or `redis.internal:6379`) — isolated per Cloudron user with no host port exposure.
-- **Per-Instance Tailscale / Headscale Mesh VPN**: Connect individual VMs directly to your Tailscale or self-hosted Headscale tailnet via interactive browser sign-in or encrypted AES-256-GCM Pre-Auth Keys (`tailscale.enc.json`, never exported or cloned), with persistent node identity, SSRF-checked custom `controlURL`, and live Exit Node switching.
-- **SSRF-Safe Outbound Networking**: In-process authenticated Wisp v1 relay blocking loopback, RFC1918, link-local/metadata, NAT64, IPv6 ULA, and Cloudron-internal IP ranges by default.
+- **Per-Instance Tailscale / Headscale & NetBird Mesh VPN**: Connect individual VMs directly to **Tailscale**, **Headscale**, or **NetBird** (Cloud or self-hosted) via interactive browser SSO login or AES-256-GCM encrypted auth/setup keys (`tailscale.enc.json` / `netbird.enc.json`, never exported or cloned), with persistent encrypted node identities, SSRF-checked custom control/management URLs, live Exit Node switching (Tailscale), and `Force Relay` over HTTPS/WebSocket (NetBird).
+- **SSRF-Safe Outbound Networking (TCP + UDP)**: In-process authenticated Wisp v1 relay forwarding TCP and UDP while blocking loopback, RFC1918, link-local/metadata, NAT64, IPv6 ULA, and Cloudron-internal IP ranges by default.
 
 ---
 
@@ -85,7 +85,7 @@ Browser / Mobile PWA (xterm.js + /work Files + Secret Vault + API/MCP UI)
 Kernbox Node.js >= 24 Server (unprivileged cloudron:cloudron)
   ├── AuthService         → Cloudron OIDC (PKCE + RS256 JWKS) + Scoped API Tokens
   ├── SecretVault         → AES-256-GCM + HKDF-SHA256 per-user vault
-  ├── TailscaleStore      → AES-256-GCM per-instance authKey & ControlState (tailscale.enc.json)
+  ├── Tailscale & NetBird → AES-256-GCM encrypted credentials/identities (tailscale.enc.json / netbird.enc.json)
   ├── PublicShareStore    → Revocable /share/<token>/ vsock HTTP proxies (CSP sandbox)
   ├── Archive Engine      → Streaming sparse .kernbox.tar.gz export + 4 MiB chunked import
   ├── MCP & OpenAPI       → Streamable HTTP JSON-RPC 2.0 (/mcp) + /api/openapi.json
@@ -144,7 +144,7 @@ cloudron install --location kernbox.yourdomain.com
 > **Optional: Pre-bundle Debian too**
 > By default, the Docker build pre-bundles Alpine (~4 MB) into `/app/code/distros` so Alpine boots instantly offline, while Debian (~57 MB) downloads on first use into `/app/data/cache/distros`. To bake both into the image:
 > ```bash
-> docker build --build-arg PREFETCH_DISTROS="alpine debian" -t ghcr.io/<your-user>/kernbox:0.10.0 .
+> docker build --build-arg PREFETCH_DISTROS="alpine debian" -t ghcr.io/<your-user>/kernbox:0.11.0 .
 > ```
 
 ### Configuration on Cloudron
@@ -198,7 +198,7 @@ On first boot, `start.sh` creates `/app/data/env.sh`. Edit it via the Cloudron F
 
 ---
 
-## Private Inter-VM Mesh & Tailscale / Headscale VPN
+## Private Inter-VM Mesh, Tailscale / Headscale & NetBird VPN
 
 ### Internal VM-to-VM Networking (`<name>.kernbox.local`)
 
@@ -219,6 +219,14 @@ Open **Settings → 🌐 Tailscale / Headscale Mesh VPN** on any instance to joi
 - **Interactive Login**: Enable Tailscale, start the VM, and click the **`TS Login ↗`** chip in the top bar (or **Sign in to Tailscale ↗** in Settings).
 - **Pre-Auth Key (Headless / Always-On)**: Paste a reusable or one-off Tailscale/Headscale auth key — stored write-only and encrypted with AES-256-GCM in `tailscale.enc.json` (excluded from clones and `.kernbox.tar.gz` exports).
 - **Headscale & Exit Nodes**: Configure a custom `https://` Control URL (SSRF-validated), toggle **Accept routes** / **Ephemeral**, switch **Exit Nodes** live without restarting the VM, or reset the node identity at any time.
+
+### Per-Instance NetBird Mesh VPN (Cloud & Self-Hosted)
+
+Open **Settings → 🐦 NetBird Mesh VPN** on any instance to connect it to NetBird Cloud or your self-hosted NetBird management server over `unkernel`'s built-in `/dev/net/tun` kernel interface:
+
+- **Zero Bloat & Verified Binary**: On first use, Kernbox downloads and caches the official static `netbird` Linux ARM64 binary once into `/app/data/cache/bin/` (pinned SHA-256 verified) and mounts it read-only into VMs — taking zero space inside `kwdata.img` and making `netbird status` available directly in your shell.
+- **Interactive SSO Login or Encrypted Setup Key**: Leave Setup Key blank for 1-click **`NB Login ↗`** browser SSO login, or paste a Setup Key (encrypted AES-256-GCM in `netbird.enc.json` and passed via `NB_SETUP_KEY`, never CLI argv). Peer identity & WireGuard keys live RAM-only in `/var/lib/netbird` and persist encrypted at rest (never exported or cloned).
+- **Self-Hosted & Cloudron-Friendly**: Supports custom `https://` Management URLs (SSRF-validated), **Force Relay** over HTTPS/WebSocket (on by default), **Disable DNS**, **Block inbound**, and **Reset Node Identity**.
 
 ---
 

@@ -294,6 +294,8 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       const startupCommand = typeof req.body?.startupCommand === "string" ? req.body.startupCommand : "";
       const tailscale = req.body?.tailscale && typeof req.body.tailscale === "object" ? req.body.tailscale : undefined;
       const tailscaleAuthKey = typeof req.body?.tailscaleAuthKey === "string" ? req.body.tailscaleAuthKey : undefined;
+      const netbird = req.body?.netbird && typeof req.body.netbird === "object" ? req.body.netbird : undefined;
+      const netbirdSetupKey = typeof req.body?.netbirdSetupKey === "string" ? req.body.netbirdSetupKey : undefined;
       const autoStart = req.body?.autoStart === true;
 
       let instance = await vmManager.createInstance({
@@ -307,7 +309,9 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         autoStartOnBoot,
         startupCommand,
         tailscale,
-        tailscaleAuthKey
+        tailscaleAuthKey,
+        netbird,
+        netbirdSetupKey
       });
       if (autoStart) {
         instance = await vmManager.startInstance(req.user!.id, instance.id);
@@ -504,7 +508,10 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         startupCommand: typeof req.body?.startupCommand === "string" ? req.body.startupCommand : undefined,
         tailscale: req.body?.tailscale && typeof req.body.tailscale === "object" ? req.body.tailscale : undefined,
         tailscaleAuthKey: typeof req.body?.tailscaleAuthKey === "string" ? req.body.tailscaleAuthKey : undefined,
-        clearTailscaleAuthKey: req.body?.clearTailscaleAuthKey === true
+        clearTailscaleAuthKey: req.body?.clearTailscaleAuthKey === true,
+        netbird: req.body?.netbird && typeof req.body.netbird === "object" ? req.body.netbird : undefined,
+        netbirdSetupKey: typeof req.body?.netbirdSetupKey === "string" ? req.body.netbirdSetupKey : undefined,
+        clearNetBirdSetupKey: req.body?.clearNetBirdSetupKey === true
       });
       res.json({ instance });
     } catch (err) {
@@ -520,6 +527,20 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
     try {
       const instance = await vmManager.resetTailscaleIdentity(req.user!.id, id);
+      res.json({ instance });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.post("/instances/:id/netbird/reset", auth.requireScope("full"), async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    if (!isValidInstanceId(id)) {
+      res.status(400).json({ error: "Invalid instance ID" });
+      return;
+    }
+    try {
+      const instance = await vmManager.resetNetBirdIdentity(req.user!.id, id);
       res.json({ instance });
     } catch (err) {
       res.status(statusForError(err)).json({ error: errorMessage(err) });

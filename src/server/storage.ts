@@ -2,7 +2,8 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
-import type { DistroId, InstanceMeta, InstanceTailscaleConfig, WorkFileEntry } from "./types.js";
+import type { DistroId, InstanceMeta, InstanceNetBirdConfig, InstanceTailscaleConfig, WorkFileEntry } from "./types.js";
+import { sanitizeNetBirdConfig } from "./netbird-store.js";
 import { sanitizeTailscaleConfig } from "./tailscale-store.js";
 
 const INSTANCE_ID_RE = /^[a-z0-9][a-z0-9-]{2,47}$/;
@@ -136,7 +137,8 @@ export class InstanceStorage {
             keepAlive: Boolean(parsed.keepAlive),
             autoStartOnBoot: Boolean(parsed.autoStartOnBoot),
             startupCommand: typeof parsed.startupCommand === "string" ? parsed.startupCommand : "",
-            tailscale: sanitizeTailscaleConfig(parsed.tailscale)
+            tailscale: sanitizeTailscaleConfig(parsed.tailscale),
+            netbird: sanitizeNetBirdConfig(parsed.netbird)
           });
         } catch {
           // ignore unreadable or partial metadata
@@ -158,7 +160,8 @@ export class InstanceStorage {
         keepAlive: Boolean(parsed.keepAlive),
         autoStartOnBoot: Boolean(parsed.autoStartOnBoot),
         startupCommand: typeof parsed.startupCommand === "string" ? parsed.startupCommand : "",
-        tailscale: sanitizeTailscaleConfig(parsed.tailscale)
+        tailscale: sanitizeTailscaleConfig(parsed.tailscale),
+        netbird: sanitizeNetBirdConfig(parsed.netbird)
       };
     } catch (err: unknown) {
       if ((err as NodeJS.ErrnoException).code === "ENOENT") return null;
@@ -221,6 +224,7 @@ export class InstanceStorage {
     autoStartOnBoot?: boolean;
     startupCommand?: string;
     tailscale?: Partial<InstanceTailscaleConfig>;
+    netbird?: Partial<InstanceNetBirdConfig>;
   }): Promise<InstanceMeta> {
     const now = new Date().toISOString();
     const id = generateInstanceId(params.name);
@@ -236,6 +240,7 @@ export class InstanceStorage {
       autoStartOnBoot: Boolean(params.autoStartOnBoot),
       startupCommand: (params.startupCommand ?? "").trim().slice(0, 2000),
       tailscale: sanitizeTailscaleConfig(params.tailscale),
+      netbird: sanitizeNetBirdConfig(params.netbird),
       createdAt: now,
       updatedAt: now,
       lastStartedAt: null

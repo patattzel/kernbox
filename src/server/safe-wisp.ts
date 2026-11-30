@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import dgram from "node:dgram";
 import dns from "node:dns/promises";
 import http from "node:http";
 import net from "node:net";
@@ -12,6 +13,9 @@ const PACKET_CONTINUE = 0x03;
 const PACKET_CLOSE = 0x04;
 
 const STREAM_TYPE_TCP = 0x01;
+const STREAM_TYPE_UDP = 0x02;
+
+const UDP_IDLE_TIMEOUT_MS = 90_000;
 
 const CLOSE_REASON_UNKNOWN = 0x01;
 const CLOSE_REASON_VOLUNTARY = 0x02;
@@ -138,6 +142,9 @@ function makeClosePacket(streamId: number, reason: number): Buffer {
 
 interface StreamEntry {
   socket: net.Socket | null;
+  udpSocket: dgram.Socket | null;
+  udpTarget: { ip: string; port: number } | null;
+  udpTimer: NodeJS.Timeout | null;
   guestSocket: GuestSocket | null;
   guestWriter: WritableStreamDefaultWriter<Uint8Array> | null;
   closed: boolean;
@@ -300,6 +307,19 @@ export class SafeWispServer {
         entry.socket.destroy();
         entry.socket = null;
       }
+      if (entry.udpTimer) {
+        clearTimeout(entry.udpTimer);
+        entry.udpTimer = null;
+      }
+      if (entry.udpSocket) {
+        try {
+          entry.udpSocket.close();
+        } catch {
+          // ignore
+        }
+        entry.udpSocket = null;
+        entry.udpTarget = null;
+      }
       if (entry.guestWriter) {
         try {
           entry.guestWriter.releaseLock();
@@ -340,18 +360,35 @@ export class SafeWispServer {
         const streamType = payload[0];
         const port = payload.readUInt16LE(1);
         const hostname = payload.subarray(3).toString("utf8").trim();
-        if (streamType !== STREAM_TYPE_TCP || port < 1 || port > 65535 || !hostname || hostname.length > 255) {
+        if (
+          (streamType !== STREAM_TYPE_TCP && streamType !== STREAM_TYPE_UDP) ||
+          port < 1 ||
+          port > 65535 ||
+          !hostname ||
+          hostname.length > 255
+        ) {
           sendSafe(makeClosePacket(streamId, CLOSE_REASON_INVALID_INFO));
           return;
         }
         const entry: StreamEntry = {
           socket: null,
+          udpSocket: null,
+          udpTarget: null,
+          udpTimer: null,
           guestSocket: null,
           guestWriter: null,
           closed: false,
           pendingWrites: []
         };
         streams.set(streamId, entry);
+        if (streamType === STREAM_TYPE_UDP) {
+          if (parseMeshTarget(hostname) !== null) {
+            closeStream(streamId, CLOSE_REASON_UNREACHABLE, true);
+            return;
+          }
+          void this.openUdpStream(streamId, hostname, port, entry, sendSafe, closeStream);
+          return;
+        }
         const meshTarget = parseMeshTarget(hostname);
         if (meshTarget !== null) {
           void this.openMeshStream(clientCtx, streamId, meshTarget, port, entry, sendSafe, closeStream);
@@ -365,13 +402,20 @@ export class SafeWispServer {
         const entry = streams.get(streamId);
         if (!entry || entry.closed) return;
         const copy = Buffer.from(payload);
-        if (!entry.socket && !entry.guestWriter) {
+        if (!entry.socket && !entry.udpSocket && !entry.guestWriter) {
           if (entry.pendingWrites.length < INITIAL_BUFFER_PACKETS) {
             entry.pendingWrites.push(copy);
           }
         } else if (entry.socket) {
           entry.socket.write(copy);
           sendSafe(makeContinuePacket(streamId, INITIAL_BUFFER_PACKETS));
+        } else if (entry.udpSocket && entry.udpTarget) {
+          this.touchUdpTimer(entry, streamId, closeStream);
+          entry.udpSocket.send(copy, entry.udpTarget.port, entry.udpTarget.ip, (err) => {
+            if (err && !entry.closed) {
+              closeStream(streamId, CLOSE_REASON_NETWORK_ERROR, true);
+            }
+          });
         } else if (entry.guestWriter) {
           void entry.guestWriter
             .write(copy)
@@ -478,6 +522,93 @@ export class SafeWispServer {
     }
   }
 
+  private touchUdpTimer(
+    entry: StreamEntry,
+    streamId: number,
+    closeStream: (id: number, reason: number, notifyClient: boolean) => void
+  ): void {
+    if (entry.udpTimer) clearTimeout(entry.udpTimer);
+    entry.udpTimer = setTimeout(() => {
+      closeStream(streamId, CLOSE_REASON_VOLUNTARY, true);
+    }, UDP_IDLE_TIMEOUT_MS);
+    entry.udpTimer.unref?.();
+  }
+
+  private async resolveSafeTarget(
+    hostname: string,
+    port: number
+  ): Promise<{ ip: string; family: 4 | 6 } | { blocked: boolean }> {
+    try {
+      const literalFamily = net.isIP(hostname);
+      if (literalFamily === 4 || literalFamily === 6) {
+        if (!this.allowPrivateNetwork && isBlockedIp(hostname)) {
+          this.log(`[wisp] blocked direct connection to private IP ${hostname}:${port}`);
+          return { blocked: true };
+        }
+        return { ip: hostname, family: literalFamily };
+      }
+      const results = await dns.lookup(hostname, { all: true, verbatim: false });
+      if (!results.length) {
+        return { blocked: false };
+      }
+      const allowed = this.allowPrivateNetwork ? results : results.filter((r) => !isBlockedIp(r.address));
+      if (!allowed.length) {
+        this.log(`[wisp] blocked connection to ${hostname}:${port} (resolved to private IP)`);
+        return { blocked: true };
+      }
+      const preferred = allowed.find((r) => r.family === 4) ?? allowed[0];
+      return { ip: preferred.address, family: preferred.family === 6 ? 6 : 4 };
+    } catch {
+      return { blocked: false };
+    }
+  }
+
+  private async openUdpStream(
+    streamId: number,
+    hostname: string,
+    port: number,
+    entry: StreamEntry,
+    sendSafe: (buf: Buffer) => void,
+    closeStream: (id: number, reason: number, notifyClient: boolean) => void
+  ): Promise<void> {
+    const resolved = await this.resolveSafeTarget(hostname, port);
+    if (entry.closed) return;
+    if ("blocked" in resolved) {
+      closeStream(streamId, resolved.blocked ? CLOSE_REASON_BLOCKED : CLOSE_REASON_UNREACHABLE, true);
+      return;
+    }
+
+    const sock = dgram.createSocket(resolved.family === 6 ? "udp6" : "udp4");
+    entry.udpSocket = sock;
+    entry.udpTarget = { ip: resolved.ip, port };
+    this.touchUdpTimer(entry, streamId, closeStream);
+
+    sock.on("message", (msg) => {
+      if (entry.closed) return;
+      this.touchUdpTimer(entry, streamId, closeStream);
+      sendSafe(makePacket(PACKET_DATA, streamId, msg));
+    });
+
+    sock.on("error", () => {
+      closeStream(streamId, CLOSE_REASON_NETWORK_ERROR, true);
+    });
+
+    sock.on("close", () => {
+      if (!entry.closed) {
+        closeStream(streamId, CLOSE_REASON_VOLUNTARY, true);
+      }
+    });
+
+    for (const chunk of entry.pendingWrites) {
+      sock.send(chunk, port, resolved.ip, (err) => {
+        if (err && !entry.closed) {
+          closeStream(streamId, CLOSE_REASON_NETWORK_ERROR, true);
+        }
+      });
+    }
+    entry.pendingWrites.length = 0;
+  }
+
   private async openTcpStream(
     streamId: number,
     hostname: string,
@@ -486,44 +617,14 @@ export class SafeWispServer {
     sendSafe: (buf: Buffer) => void,
     closeStream: (id: number, reason: number, notifyClient: boolean) => void
   ): Promise<void> {
-    let targetIp: string;
-    let family: 4 | 6 = 4;
-
-    try {
-      const literalFamily = net.isIP(hostname);
-      if (literalFamily === 4 || literalFamily === 6) {
-        if (!this.allowPrivateNetwork && isBlockedIp(hostname)) {
-          this.log(`[wisp] blocked direct connection to private IP ${hostname}:${port}`);
-          closeStream(streamId, CLOSE_REASON_BLOCKED, true);
-          return;
-        }
-        targetIp = hostname;
-        family = literalFamily;
-      } else {
-        const results = await dns.lookup(hostname, { all: true, verbatim: false });
-        if (entry.closed) return;
-        if (!results.length) {
-          closeStream(streamId, CLOSE_REASON_UNREACHABLE, true);
-          return;
-        }
-        const allowed = this.allowPrivateNetwork
-          ? results
-          : results.filter((r) => !isBlockedIp(r.address));
-        if (!allowed.length) {
-          this.log(`[wisp] blocked connection to ${hostname}:${port} (resolved to private IP)`);
-          closeStream(streamId, CLOSE_REASON_BLOCKED, true);
-          return;
-        }
-        const preferred = allowed.find((r) => r.family === 4) ?? allowed[0];
-        targetIp = preferred.address;
-        family = preferred.family === 6 ? 6 : 4;
-      }
-    } catch {
-      closeStream(streamId, CLOSE_REASON_UNREACHABLE, true);
+    const resolved = await this.resolveSafeTarget(hostname, port);
+    if (entry.closed) return;
+    if ("blocked" in resolved) {
+      closeStream(streamId, resolved.blocked ? CLOSE_REASON_BLOCKED : CLOSE_REASON_UNREACHABLE, true);
       return;
     }
-
-    if (entry.closed) return;
+    const targetIp = resolved.ip;
+    const family = resolved.family;
 
     const sock = net.connect({
       host: targetIp,
