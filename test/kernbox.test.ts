@@ -1141,13 +1141,14 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
     });
     assert.equal(ssrfTs.status, 400);
 
+    const fakeTsKey = "dummy-tailnet-key-for-unit-test";
     const saveTs = await alice.json<{ instance: { hasTailscaleAuthKey: boolean; tailscale: { enabled: boolean; hostname: string } } }>(
       `/api/instances/${backendRes.data.instance.id}`,
       {
         method: "PATCH",
         body: JSON.stringify({
           tailscale: { enabled: true, hostname: "alice-backend", acceptRoutes: true },
-          tailscaleAuthKey: "tskey-auth-super-secret-value"
+          tailscaleAuthKey: fakeTsKey
         })
       }
     );
@@ -1159,8 +1160,8 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
     const instPaths = handle.storage.instancePaths("dev:alice-mesh", backendRes.data.instance.id);
     const metaRaw = await fsp.readFile(instPaths.metaPath, "utf8");
     const tsEncRaw = await fsp.readFile(path.join(instPaths.dir, "tailscale.enc.json"), "utf8");
-    assert.equal(metaRaw.includes("tskey-auth-super-secret-value"), false);
-    assert.equal(tsEncRaw.includes("tskey-auth-super-secret-value"), false);
+    assert.equal(metaRaw.includes(fakeTsKey), false);
+    assert.equal(tsEncRaw.includes(fakeTsKey), false);
 
     // NetBird config SSRF guard, encrypted setupKey persistence, and reset endpoint
     const ssrfNb = await alice.json(`/api/instances/${backendRes.data.instance.id}`, {
