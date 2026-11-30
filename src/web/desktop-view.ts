@@ -45,6 +45,7 @@ export class DesktopViewController {
   private statusEl: HTMLElement | null = null;
   private idleEl: HTMLElement | null = null;
   private kbdSelect: HTMLSelectElement | null = null;
+  private pasteCleanup: (() => void) | null = null;
   private ws: WebSocket | null = null;
   private rafId: number | null = null;
   private frameCount = 0;
@@ -227,6 +228,10 @@ export class DesktopViewController {
     if (this.wrapObserver) {
       this.wrapObserver.disconnect();
       this.wrapObserver = null;
+    }
+    if (this.pasteCleanup) {
+      this.pasteCleanup();
+      this.pasteCleanup = null;
     }
     if (this.ws) {
       this.ws.onclose = null;
@@ -441,7 +446,42 @@ export class DesktopViewController {
     }
   }
 
+  private async sendClipboardTextToDesktop(text: string, paste: boolean): Promise<void> {
+    if (!text) return;
+    this.sendReleaseAll();
+    if (this.activeMode === "browser" && this.activeInstanceId) {
+      const id = this.activeInstanceId;
+      try {
+        await this.browserVms.exec(
+          id,
+          "/bin/sh",
+          ["-c", "cat > /tmp/.kb-clip && xclip -selection clipboard /tmp/.kb-clip && xclip -selection primary /tmp/.kb-clip"],
+          { env: { DISPLAY: ":0" }, input: text }
+        );
+        const ev = this.browserVms.getEvdev(id);
+        if (paste && ev) {
+          ev.releaseAll();
+          await new Promise((r) => setTimeout(r, 40));
+          ev.key(42, true);
+          await new Promise((r) => setTimeout(r, 20));
+          ev.key(110, true);
+          await new Promise((r) => setTimeout(r, 25));
+          ev.key(110, false);
+          await new Promise((r) => setTimeout(r, 20));
+          ev.key(42, false);
+        }
+        this.callbacks.onNotify(`Pasted ${text.length} chars to desktop`, "success");
+      } catch {
+        this.callbacks.onNotify("xclip not installed in guest yet", "error");
+      }
+    } else if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: "clipboardSet", text, paste }));
+    }
+    this.canvas?.focus();
+  }
+
   private async pasteHostToDesktop(): Promise<void> {
+    this.sendReleaseAll();
     let text = "";
     try {
       if (navigator.clipboard && typeof navigator.clipboard.readText === "function") {
@@ -455,30 +495,7 @@ export class DesktopViewController {
       if (!manual) return;
       text = manual;
     }
-    if (this.activeMode === "browser" && this.activeInstanceId) {
-      const id = this.activeInstanceId;
-      try {
-        await this.browserVms.exec(
-          id,
-          "/bin/sh",
-          ["-c", "cat > /tmp/.kb-clip && xclip -selection clipboard /tmp/.kb-clip && xclip -selection primary /tmp/.kb-clip"],
-          { env: { DISPLAY: ":0" }, input: text }
-        );
-        const ev = this.browserVms.getEvdev(id);
-        if (ev) {
-          ev.key(42, true);
-          ev.key(110, true);
-          ev.key(110, false);
-          ev.key(42, false);
-        }
-        this.callbacks.onNotify(`Pasted ${text.length} chars to desktop`, "success");
-      } catch {
-        this.callbacks.onNotify("xclip not installed in guest yet", "error");
-      }
-    } else if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ type: "clipboardSet", text, paste: true }));
-    }
-    this.canvas?.focus();
+    await this.sendClipboardTextToDesktop(text, true);
   }
 
   private async copyDesktopToHost(): Promise<void> {
@@ -614,19 +631,31 @@ export class DesktopViewController {
       { passive: false }
     );
 
+    // Native browser paste event (works directly in Safari/Chrome/Firefox on Cmd+V without permission popups)
+    const onPaste = (e: ClipboardEvent) => {
+      if (document.activeElement !== canvas) return;
+      const text = e.clipboardData?.getData("text/plain") || "";
+      if (!text) return;
+      e.preventDefault();
+      e.stopPropagation();
+      void this.sendClipboardTextToDesktop(text, true);
+    };
+    window.addEventListener("paste", onPaste);
+    this.pasteCleanup = () => window.removeEventListener("paste", onPaste);
+
     canvas.addEventListener("keydown", (e) => {
-      // Natural macOS Cmd+V (paste host -> desktop) and Cmd+C (copy desktop -> host)
+      // Never leak Meta+V / Meta+C keydowns into Linux evdev (prevents stuck repeating 'v' in Safari!)
       if (e.metaKey && !e.ctrlKey && !e.altKey) {
         if (e.code === "KeyV") {
-          e.preventDefault();
-          e.stopPropagation();
-          void this.pasteHostToDesktop();
+          this.sendReleaseAll();
+          // Do NOT preventDefault here so Safari/Chrome/Firefox fires the native `paste` event above!
           return;
         }
         if (e.code === "KeyC") {
+          this.sendReleaseAll();
           e.preventDefault();
           e.stopPropagation();
-          void this.copyDesktopToHost();
+          if (!e.repeat) void this.copyDesktopToHost();
           return;
         }
       }
@@ -638,6 +667,11 @@ export class DesktopViewController {
     });
 
     canvas.addEventListener("keyup", (e) => {
+      if (e.code === "MetaLeft" || e.code === "MetaRight") {
+        // Always release stuck keys cleanly when Meta is lifted on macOS/Safari
+        this.sendReleaseAll();
+        return;
+      }
       if (e.metaKey && (e.code === "KeyV" || e.code === "KeyC")) return;
       const code = domCodeToLinuxKey(e.code);
       if (code === null) return;

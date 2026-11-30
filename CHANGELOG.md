@@ -2,6 +2,11 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.12.6] - 2026-11-30
+
+### Fixed
+- **Safari `⌘V` Paste & Stuck Key Fix in Desktop Tab**: Handles `⌘V` via the browser's native `paste` event (`clipboardData.getData("text/plain")`) with zero permission dialogs, releases held `evdev` keys cleanly on `Meta` lift/paste (preventing stuck repeating `v` keys in Safari), and adds proper `40ms`/`20ms` timing around `xclip` + `Shift+Insert`. Bumped Service Worker cache to `kernbox-shell-v21`.
+
 ## [0.12.5] - 2026-11-30
 
 ### Added

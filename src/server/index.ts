@@ -1468,11 +1468,17 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
                     })
                     .catch(() => null);
                   if (doPaste && vm.evdev) {
-                    // Shift+Insert pastes reliably in xterm, PCManFM, Mousepad, NetSurf, and Chromium
-                    vm.evdev.key(42, true); // ShiftLeft
-                    vm.evdev.key(110, true); // Insert
-                    vm.evdev.key(110, false);
-                    vm.evdev.key(42, false);
+                    const ev = vm.evdev;
+                    ev.releaseAll();
+                    // Short delay so xclip owns the X11 selection before Shift+Insert fires
+                    await new Promise((r) => setTimeout(r, 40));
+                    ev.key(42, true); // ShiftLeft
+                    await new Promise((r) => setTimeout(r, 20));
+                    ev.key(110, true); // Insert
+                    await new Promise((r) => setTimeout(r, 25));
+                    ev.key(110, false);
+                    await new Promise((r) => setTimeout(r, 20));
+                    ev.key(42, false);
                   }
                   if (ws.readyState === WebSocket.OPEN) {
                     ws.send(JSON.stringify({ type: "clipboardSetResult", ok: true, length: text.length, pasted: doPaste }));
