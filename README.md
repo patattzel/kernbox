@@ -58,8 +58,9 @@
   - Scoped Personal Access Tokens (`kbx_...` with `read`, `exec`, or `full` scopes, stored SHA-256 hashed in `/app/data/tokens.json`, unable to read/modify secrets or mint new tokens).
   - Synchronous `POST /api/instances/:id/exec` with `shell`, `cwd`, `autoStart`, configurable `timeoutMs`, and output truncation caps.
   - Built-in JSON-RPC 2.0 Streamable HTTP MCP server at `POST /mcp` exposing 10 scope-filtered sandbox tools, plus OpenAPI 3.1 spec at `GET /api/openapi.json`.
+  - Address instances by either their copyable full ID (`devbox-1a2b3c4d`, shown directly in the sidebar & Settings) or their unique box name (`devbox`) across REST API, `/preview`, and MCP.
 - **Always-On, Auto-Boot & Startup Commands**: Per-instance **Keep running** (exempt from idle auto-stop), **Auto-start after Cloudron/app restart**, and an optional **Startup Command** (with 1-click `/work/boot.sh` and **Gitea Runner** presets) executed in `/work` inside a dedicated `⚡ Startup` tab.
-- **Sparse Instance Export & Import (`.kernbox.tar.gz`)**: Stream any instance (`manifest.json`, sparse-encoded `kwdata.img` OS overlay, and `/work`, intentionally excluding secrets) as a compact `.kernbox.tar.gz` archive and re-import it on any account or Cloudron server with Zip-Slip and symlink escape protection.
+- **Sparse Instance Export & Chunked Import (`.kernbox.tar.gz`)**: Stream any instance (`manifest.json`, sparse-encoded `kwdata.img` OS overlay, and `/work`, intentionally excluding secrets & Tailscale credentials) as a compact `.kernbox.tar.gz` archive and re-import it via 4 MiB chunked uploads (Cloudflare 100 MB proxy-safe) with Zip-Slip and symlink escape protection.
 - **Private Port Preview & Public Share Links (`/share/<token>/`)**: Preview guest loopback HTTP ports privately over vsock or publish revocable, optionally expiring public links with strict `CSP: sandbox` (no `allow-same-origin`), `X-Robots-Tag: noindex`, cookie stripping, and Cloudflare-friendly offline pages.
 - **Multi-Core SMP & Wasm JIT Performance**: Runs each VM in its own `SharedArrayBuffer`-backed worker thread with 1–4 SMP vCPUs, runtime aarch64-to-Wasm JIT compilation, `TCP_NODELAY` zero-latency WebSockets, and Node.js V8 compile cache.
 - **AES-256-GCM Encrypted Secret Vault**: Per-user encrypted secrets (HKDF-SHA256 derived keys + authenticated GCM with user/scope/name AAD). Write-only UI with global secrets, per-instance overrides, and bulk `.env` paste import. Injected RAM-only as `$ENV_VAR` in shells and live read-only files at `/run/kernbox/secrets/<NAME>` — never stored in `kwdata.img`, cloned, or exported.
@@ -84,17 +85,18 @@ Browser / Mobile PWA (xterm.js + /work Files + Secret Vault + API/MCP UI)
 Kernbox Node.js >= 24 Server (unprivileged cloudron:cloudron)
   ├── AuthService         → Cloudron OIDC (PKCE + RS256 JWKS) + Scoped API Tokens
   ├── SecretVault         → AES-256-GCM + HKDF-SHA256 per-user vault
+  ├── TailscaleStore      → AES-256-GCM per-instance authKey & ControlState (tailscale.enc.json)
   ├── PublicShareStore    → Revocable /share/<token>/ vsock HTTP proxies (CSP sandbox)
-  ├── Archive Engine      → Pure-Node streaming sparse .kernbox.tar.gz export/import
+  ├── Archive Engine      → Streaming sparse .kernbox.tar.gz export + 4 MiB chunked import
   ├── MCP & OpenAPI       → Streamable HTTP JSON-RPC 2.0 (/mcp) + /api/openapi.json
-  ├── VmManager           → 1 SMP WorkerKernel thread per running VM + auto-boot
+  ├── VmManager           → 1 SMP WorkerKernel thread per running VM + auto-boot + Tailscale VPN
   │     ├── Base distro   → Read-only /app/code/distros/alpine.erofs (shared)
   │     ├── OS overlay    → /app/data/users/<uid>/instances/<id>/kwdata.img
   │     ├── 9p /work      → /app/data/users/<uid>/instances/<id>/work/
   │     ├── 9p secrets    → RAM-only read-only MemoryFs at /run/kernbox/secrets
   │     ├── Host commands → kernbox-compat (ARMv8.3 LDAPR -> ARMv8.0 LDAR)
   │     └── PTY & Exec    → Startup tab + shell tabs (128 KiB scrollback) + /exec
-  └── SafeWispServer      → 127.0.0.1 ephemeral Wisp proxy blocking private IPs
+  └── SafeWispServer      → Authenticated Wisp relay: SSRF-safe internet + per-user *.kernbox.local mesh
 ```
 
 ---
@@ -142,7 +144,7 @@ cloudron install --location kernbox.yourdomain.com
 > **Optional: Pre-bundle Debian too**
 > By default, the Docker build pre-bundles Alpine (~4 MB) into `/app/code/distros` so Alpine boots instantly offline, while Debian (~57 MB) downloads on first use into `/app/data/cache/distros`. To bake both into the image:
 > ```bash
-> docker build --build-arg PREFETCH_DISTROS="alpine debian" -t ghcr.io/<your-user>/kernbox:0.8.0 .
+> docker build --build-arg PREFETCH_DISTROS="alpine debian" -t ghcr.io/<your-user>/kernbox:0.10.0 .
 > ```
 
 ### Configuration on Cloudron
@@ -168,13 +170,13 @@ On first boot, `start.sh` creates `/app/data/env.sh`. Edit it via the Cloudron F
 
 ## REST API & MCP Server (AI Agents, n8n, iOS Shortcuts)
 
-1. Open **API** in the sidebar footer (or **`⋯ → API Tokens & MCP`** on mobile) and generate a scoped Personal Access Token (`kbx_...`):
+1. Open **🔌 API / MCP** in the sidebar footer (or **`⋯ → API Tokens & MCP`** on mobile) and generate a scoped Personal Access Token (`kbx_...`):
    - `read` — list/inspect instances, read `/work` files, export `.kernbox.tar.gz` archives
    - `exec` — start/stop instances, run `POST /api/instances/:id/exec`, upload/delete `/work` files, create/revoke public share links
    - `full` — full instance lifecycle (create, update, clone, reset, import, delete)
-2. Run commands over HTTP (with optional `autoStart: true`):
+2. Run commands over HTTP using either the instance's full ID (`devbox-1a2b3c4d`) or its unique name (`devbox`), with optional `autoStart: true`:
    ```bash
-   curl -s -X POST "https://kernbox.yourdomain.com/api/instances/<ID>/exec" \
+   curl -s -X POST "https://kernbox.yourdomain.com/api/instances/devbox/exec" \
      -H "Authorization: Bearer kbx_YOUR_TOKEN" \
      -H "Content-Type: application/json" \
      -d '{"command":"uname -a && nproc","shell":true,"cwd":"/work","autoStart":true}'
@@ -196,9 +198,33 @@ On first boot, `start.sh` creates `/app/data/env.sh`. Edit it via the Cloudron F
 
 ---
 
+## Private Inter-VM Mesh & Tailscale / Headscale VPN
+
+### Internal VM-to-VM Networking (`<name>.kernbox.local`)
+
+Every running instance with networking enabled can connect directly over TCP to your other running instances — strictly isolated to your own Cloudron account, with zero port forwarding or configuration:
+
+```sh
+# From your "frontend" VM, call an API or database running on your "backend" VM:
+curl http://backend.kernbox.local:8080/health
+nc -zv redis.internal 6379
+```
+
+Both `<name>.kernbox.local` (slugified box name or full instance ID) and `<name>.internal` are supported; copy the exact hostname from **Settings → Private Mesh DNS**.
+
+### Per-Instance Tailscale / Headscale Mesh VPN
+
+Open **Settings → 🌐 Tailscale / Headscale Mesh VPN** on any instance to join it directly to your tailnet (powered by `unkernel`'s pure-JS Tailscale engine over WebSocket + DERP — no UDP or privileged container required):
+
+- **Interactive Login**: Enable Tailscale, start the VM, and click the **`TS Login ↗`** chip in the top bar (or **Sign in to Tailscale ↗** in Settings).
+- **Pre-Auth Key (Headless / Always-On)**: Paste a reusable or one-off Tailscale/Headscale auth key — stored write-only and encrypted with AES-256-GCM in `tailscale.enc.json` (excluded from clones and `.kernbox.tar.gz` exports).
+- **Headscale & Exit Nodes**: Configure a custom `https://` Control URL (SSRF-validated), toggle **Accept routes** / **Ephemeral**, switch **Exit Nodes** live without restarting the VM, or reset the node identity at any time.
+
+---
+
 ## Using the Encrypted Secret Vault
 
-1. Open **Secrets** in the sidebar footer for **global secrets** (shared across all your instances) or **Secrets** in the top bar for **instance-specific secrets/overrides**.
+1. Open **🔑 Secrets** in the sidebar footer for **global secrets** (shared across all your instances) or **`⋯ → Secrets`** in the top bar for **instance-specific secrets/overrides**.
 2. Add keys individually or expand **Bulk import from `.env` snippet** to paste multiple `KEY=VALUE` lines at once.
 3. Inside any shell in your playground:
    ```sh
@@ -248,9 +274,9 @@ npm test
 
 - **Read-Only Root Filesystem**: All runtime writes go strictly to `DATA_DIR` (`/app/data`) and `/tmp`.
 - **Non-Root Container Process**: `start.sh` drops privileges via `gosu cloudron:cloudron` before launching Node.js.
-- **Per-User Isolation, Scoped Tokens & Encrypted Secrets**: Every API route, file operation, secret vault entry, port preview, MCP call, and WebSocket upgrade enforces authentication and strict per-user scoping with symlink-aware path traversal checks. API tokens are stored SHA-256 hashed and cannot read/modify secrets or mint new tokens.
+- **Per-User Isolation, Scoped Tokens & Encrypted Credentials**: Every API route, file operation, secret vault entry, inter-VM mesh route (`*.kernbox.local`), port preview, MCP call, and WebSocket upgrade enforces authentication and strict per-user scoping with symlink-aware path traversal checks. API tokens are stored SHA-256 hashed and cannot read/modify secrets or mint new tokens; secrets and Tailscale auth keys/state (`tailscale.enc.json`) are AES-256-GCM encrypted and excluded from clones and `.kernbox.tar.gz` exports.
 - **CSWSH, CSRF & Preview/Share Sandbox Protection**: Strict `Origin` validation on cookie-authenticated mutating HTTP requests and WebSocket upgrades; guest `/preview/:id/:port/*` and public `/share/:token/*` responses run in a `Content-Security-Policy: sandbox` opaque origin (without `allow-same-origin`) with cookies stripped.
-- **SSRF Protection**: Guest networking uses an internal loopback Wisp v1 relay protected by a per-process 256-bit secret token, numerically blocking IPv4 & IPv6 private, loopback, metadata (`169.254.169.254`), NAT64, 6to4, and Cloudron-internal IP ranges before opening sockets.
+- **SSRF Protection**: Guest networking uses an internal loopback Wisp v1 relay protected by a per-process 256-bit secret token, numerically blocking IPv4 & IPv6 private, loopback, metadata (`169.254.169.254`), NAT64, 6to4, and Cloudron-internal IP ranges before opening sockets — and applies the same SSRF checks to custom Tailscale/Headscale `controlURL` endpoints.
 - **Clean Shutdowns**: Stopping an instance or receiving `SIGTERM` (e.g. before a Cloudron backup) calls `vm.sync()` followed by guest `poweroff` so `ext4` overlays flush cleanly.
 
 ---
