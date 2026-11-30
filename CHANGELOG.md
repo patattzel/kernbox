@@ -2,6 +2,12 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.12.1] - 2026-11-30
+
+### Fixed
+- **1-Click Alpine & Debian Lightweight Desktop Installer**: Automatically enables Alpine's `community` repository in `/etc/apk/repositories`, runs `apk`/`apt-get`/`Xorg` via `sudo`, wraps installation in a subshell so errors never close the interactive shell tab, and launches `Xorg :0` directly on `/dev/fb0` + `/dev/input/event0..2` with Openbox + `xterm` + `pcmanfm` (live-verified rendering 480,000 non-zero pixels on `unkernel`).
+- **Safari / Non-JSPI Browser-Compute UX**: Detects missing WebAssembly JSPI (`WebAssembly.Suspending` / `WebAssembly.promising`) proactively, labels the `💻 Browser` option clearly as `Chrome / Firefox`, and adds a 1-click **Switch to ☁️ Server & Start** button when opening a Browser-VM in Safari/iOS. Bumped Service Worker cache to `kernbox-shell-v16`.
+
 ## [0.12.0] - 2026-11-30
 
 ### Added

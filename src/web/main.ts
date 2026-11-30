@@ -23,7 +23,7 @@ import {
   type WorkFileEntry
 } from "./api";
 import { BrowserVmManager } from "./browser-vm";
-import { buildDesktopInstallScript, buildDesktopStartScript } from "./desktop-keys";
+import { buildDesktopInstallScript, buildDesktopStartScript, isBrowserComputeSupported } from "./desktop-keys";
 import { DesktopViewController } from "./desktop-view";
 
 const DESKTOP_TAB_ID = "__desktop__";
@@ -1069,9 +1069,9 @@ function renderModal(): void {
                 <button type="button" class="runtime-card" data-compute="browser">
                   <div class="runtime-card-head">
                     <span>💻 Browser</span>
-                    <span class="badge badge-debian">Local CPU</span>
+                    <span class="badge ${isBrowserComputeSupported().ok ? "badge-debian" : "badge-muted"}">${isBrowserComputeSupported().ok ? "Local CPU" : "Chrome / Firefox"}</span>
                   </div>
-                  <div class="runtime-card-desc">0% server load, local 60 FPS desktop, OPFS storage &amp; /work sync</div>
+                  <div class="runtime-card-desc">${isBrowserComputeSupported().ok ? "0% server load, local 60 FPS desktop, OPFS storage &amp; /work sync" : "Needs WebAssembly JSPI (Chrome 137+ / Firefox 139+; not Safari yet)"}</div>
                 </button>
               </div>
             </div>
@@ -1511,9 +1511,9 @@ function renderModal(): void {
                 <button type="button" class="runtime-card ${inst.computeMode === "browser" ? "selected" : ""}" data-edit-compute="browser">
                   <div class="runtime-card-head">
                     <span>💻 Browser</span>
-                    <span class="badge badge-debian">Local CPU</span>
+                    <span class="badge ${isBrowserComputeSupported().ok ? "badge-debian" : "badge-muted"}">${isBrowserComputeSupported().ok ? "Local CPU" : "Chrome / Firefox"}</span>
                   </div>
-                  <div class="runtime-card-desc">0% server load, local 60 FPS desktop</div>
+                  <div class="runtime-card-desc">${isBrowserComputeSupported().ok ? "0% server load, local 60 FPS desktop" : "Needs JSPI (Chrome / Firefox; not Safari yet)"}</div>
                 </button>
               </div>
             </div>
@@ -3173,6 +3173,8 @@ function renderApp(connectIfRunning: boolean): void {
     xtermHostEl.style.display = "block";
     tabbarEl.style.display = "none";
     document.getElementById("term-keybar")?.classList.remove("visible");
+    const browserSupport = isBrowserComputeSupported();
+    const browserBlockedHere = inst.computeMode === "browser" && !browserSupport.ok;
     const statusLabel =
       inst.status === "starting"
         ? inst.computeMode === "browser"
@@ -3184,9 +3186,11 @@ function renderApp(connectIfRunning: boolean): void {
             : "Syncing disks & shutting down…"
           : inst.status === "error"
             ? `Failed to start: ${inst.errorMessage || "Unknown error"}`
-            : inst.computeMode === "browser"
-              ? "Browser-VM is stopped (runs locally on your CPU & RAM)"
-              : "Instance is stopped";
+            : browserBlockedHere
+              ? browserSupport.reason || "Browser-Compute is not supported in this browser."
+              : inst.computeMode === "browser"
+                ? "Browser-VM is stopped (runs locally on your CPU & RAM)"
+                : "Instance is stopped";
 
     overlayEl.innerHTML = `
       <div class="stopped-overlay">
@@ -3196,15 +3200,31 @@ function renderApp(connectIfRunning: boolean): void {
           ${inst.desktop ? `<span class="flag-chip">🖥️ ${inst.desktopSize}</span>` : ""}
         </div>
         <h2 style="margin:4px 0 0;">${escapeHtml(inst.name)}</h2>
-        <p style="color:var(--text-secondary);margin:0;">${escapeHtml(statusLabel)}</p>
-        ${
-          inst.status === "stopped" || inst.status === "error"
-            ? `<button class="btn btn-primary" id="overlay-start-btn" style="margin-top:8px;">${inst.computeMode === "browser" ? "Start in Browser" : "Start Instance"}</button>`
-            : ""
-        }
+        <p style="color:var(--text-secondary);margin:0;max-width:480px;">${escapeHtml(statusLabel)}</p>
+        <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-top:8px;">
+          ${
+            (inst.status === "stopped" || inst.status === "error") && !browserBlockedHere
+              ? `<button class="btn btn-primary" id="overlay-start-btn">${inst.computeMode === "browser" ? "Start in Browser" : "Start Instance"}</button>`
+              : ""
+          }
+          ${
+            browserBlockedHere
+              ? `<button class="btn btn-primary" id="overlay-switch-server-btn">Switch to ☁️ Server &amp; Start</button>`
+              : ""
+          }
+        </div>
       </div>
     `;
     document.getElementById("overlay-start-btn")?.addEventListener("click", () => void handleStart(inst.id));
+    document.getElementById("overlay-switch-server-btn")?.addEventListener("click", async () => {
+      try {
+        await api.updateInstance(inst.id, { computeMode: "server" });
+        await refreshInstances(false);
+        await handleStart(inst.id);
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), "error");
+      }
+    });
   }
 }
 

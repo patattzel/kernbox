@@ -125,12 +125,33 @@ export function domButtonToLinuxBtn(button: number): number | null {
 }
 
 /**
- * Generates a 1-click shell script to install & start a lightweight Xorg + Openbox
- * desktop configured directly for unkernel's `/dev/fb0` + `/dev/input/event*` devices
- * (no udev/elogind required).
+ * Checks whether the current browser supports running local `unkernel/web` VMs
+ * (requires WebAssembly JSPI + SharedArrayBuffer / crossOriginIsolated).
+ */
+export function isBrowserComputeSupported(): { ok: boolean; reason?: string } {
+  const wa = typeof WebAssembly !== "undefined" ? (WebAssembly as unknown as Record<string, unknown>) : null;
+  if (!wa || typeof wa.Suspending !== "function" || typeof wa.promising !== "function") {
+    return {
+      ok: false,
+      reason: "This browser does not support WebAssembly JSPI (use Chrome 137+, Edge, Brave, or Firefox 139+ — or switch this box to ☁️ Server mode)."
+    };
+  }
+  if (typeof SharedArrayBuffer === "undefined" || !self.crossOriginIsolated) {
+    return {
+      ok: false,
+      reason: "SharedArrayBuffer is unavailable (requires HTTPS + COOP/COEP headers)."
+    };
+  }
+  return { ok: true };
+}
+
+/**
+ * Generates a 1-click shell script (wrapped in a subshell so interactive shells never exit on error)
+ * to install & start a lightweight Xorg + Openbox desktop configured directly for unkernel's
+ * `/dev/fb0` + `/dev/input/event*` devices (no udev/elogind required).
  */
 export function buildDesktopInstallScript(distro: "alpine" | "debian" | "base"): string {
-  const xorgConf = `cat <<'EOF' > /etc/X11/xorg.conf.d/10-kernbox.conf
+  const writeConfigAndLaunch = `sudo mkdir -p /etc/X11/xorg.conf.d && sudo tee /etc/X11/xorg.conf.d/10-kernbox.conf >/dev/null <<'EOF'
 Section "ServerFlags"
     Option "AutoAddDevices" "false"
     Option "DontVTSwitch" "true"
@@ -169,38 +190,48 @@ Section "ServerLayout"
     InputDevice "KernboxTablet" "CorePointer"
 EndSection
 EOF
-cat <<'EOF' > ~/.xinitrc
+cat > ~/.xinitrc <<'EOF'
 #!/bin/sh
 xsetroot -solid "#0f172a" 2>/dev/null || true
 xterm -geometry 86x24+32+32 -bg "#0a0e14" -fg "#e6edf6" &
 exec openbox-session
 EOF
-chmod +x ~/.xinitrc`;
+chmod +x ~/.xinitrc
+echo ">>> Starting Xorg desktop on /dev/fb0 — switch to the Desktop tab!"
+sudo pkill -x Xorg 2>/dev/null || true
+sudo Xorg :0 -nolisten tcp -noreset -logfile /tmp/xorg.log >/tmp/xorg-stdout.log 2>&1 &
+sleep 1.5
+DISPLAY=:0 sh ~/.xinitrc`;
 
   if (distro === "debian") {
-    return [
-      "set -e",
-      'echo ">>> Installing lightweight Debian desktop (Xorg fbdev + Openbox + xterm + PCManFM)..."',
-      "export DEBIAN_FRONTEND=noninteractive",
-      "apt-get update && apt-get install -y --no-install-recommends xserver-xorg-core xserver-xorg-video-fbdev xserver-xorg-input-evdev xinit openbox xterm x11-xserver-utils fonts-dejavu-core pcmanfm",
-      "mkdir -p /etc/X11/xorg.conf.d",
-      xorgConf,
-      'echo ">>> Starting Xorg desktop on /dev/fb0..."',
-      "exec startx -- :0 -nolisten tcp -nocursor"
-    ].join("\n");
+    return `(
+set -e
+echo ">>> Installing lightweight Debian desktop (Xorg fbdev + Openbox + xterm + PCManFM)..."
+sudo apt-get update
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xserver-xorg-core xserver-xorg-video-fbdev xserver-xorg-input-evdev openbox xterm x11-xserver-utils fonts-dejavu-core pcmanfm
+${writeConfigAndLaunch}
+)`;
   }
 
-  return [
-    "set -e",
-    'echo ">>> Installing lightweight Alpine desktop (Xorg fbdev + Openbox + xterm + PCManFM)..."',
-    "apk add --no-cache xorg-server xf86-video-fbdev xf86-input-evdev xinit openbox xterm xsetroot font-dejavu pcmanfm",
-    "mkdir -p /etc/X11/xorg.conf.d",
-    xorgConf,
-    'echo ">>> Starting Xorg desktop on /dev/fb0..."',
-    "exec startx -- :0 -nolisten tcp"
-  ].join("\n");
+  return `(
+set -e
+echo ">>> Enabling Alpine community repository & installing Xorg fbdev + Openbox + xterm + PCManFM..."
+grep -q "/community" /etc/apk/repositories || sudo sh -c 'sed -n "s#/main#/community#p" /etc/apk/repositories >> /etc/apk/repositories'
+sudo apk add --no-cache xorg-server xf86-video-fbdev xf86-input-evdev xinit openbox xterm xsetroot font-dejavu pcmanfm
+${writeConfigAndLaunch}
+)`;
 }
 
 export function buildDesktopStartScript(): string {
-  return 'if command -v startx >/dev/null 2>&1; then exec startx -- :0 -nolisten tcp; else echo "Desktop not installed yet — click Install Desktop first."; fi';
+  return `(
+if command -v Xorg >/dev/null 2>&1; then
+  sudo pkill -x Xorg 2>/dev/null || true
+  sudo Xorg :0 -nolisten tcp -noreset -logfile /tmp/xorg.log >/tmp/xorg-stdout.log 2>&1 &
+  sleep 1.5
+  DISPLAY=:0 sh ~/.xinitrc >/tmp/xinit.log 2>&1 &
+  echo ">>> Xorg desktop started on /dev/fb0"
+else
+  echo "Desktop not installed yet — click Install & Start Desktop first."
+fi
+)`;
 }
