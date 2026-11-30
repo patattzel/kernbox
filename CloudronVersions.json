@@ -1136,6 +1136,57 @@
       "creationDate": "Mon, 30 Nov 2026 16:30:00 GMT",
       "ts": "Mon, 30 Nov 2026 16:30:00 GMT",
       "publishState": "published"
+    },
+    "0.12.5": {
+      "manifest": {
+        "id": "org.kernbox.cloudronapp",
+        "title": "Kernbox",
+        "author": "Kernbox Contributors",
+        "tagline": "Multi-user personal Linux playgrounds powered by unkernel",
+        "description": "**Kernbox** gives every Cloudron user their own personal Linux playgrounds — booting real Alpine Linux, Debian 13, or BusyBox environments in under a second inside an isolated WebAssembly Linux 7.x kernel powered by [unkernel](https://github.com/pithings/unkernel).\n\n### Highlights\n\n- **Hybrid Compute (☁️ Server + 💻 Browser-VM)**: Run instances on your Cloudron server (always-on, MCP, REST `/exec`, public shares, NetBird) **or** offload 100% of CPU & RAM directly to the user's browser via `unkernel/web` (OPFS/IndexedDB persistence, SSRF-safe Cloudron Wisp networking, and Cloudron `/work` sync).\n- **Graphical Linux Desktop View (`🖥️ Desktop` via `/dev/fb0`)**: Enable a native framebuffer display (`800×600`, `1024×640`, `1280×720`) + 1:1 mouse/keyboard input, automatic keyboard layout detection (`CH`, `DE`, `US`, `FR`, `UK`), bidirectional clipboard Copy/Paste, and a 1-click Xorg + Openbox + `tint2` dark taskbar installer.\n- **Cloudron SSO & Multi-User Isolation**: Every Cloudron user signs in via OpenID Connect (OIDC) and manages their own private instances.\n- **Private Inter-VM Mesh, Tailscale / Headscale & NetBird VPN**: Connect your own running VMs directly over TCP via `<name>.kernbox.local:<port>` (strictly isolated per user), or join individual instances to **Tailscale**, **Headscale**, or **NetBird** (Cloud or self-hosted) with AES-256-GCM encrypted credentials/identities and interactive browser login.\n- **REST API, `/exec`, OpenAPI 3.1 & Built-in MCP Server (`/mcp`)**: Create scoped Personal Access Tokens (`kbx_...`) to run isolated commands via `POST /api/instances/:id/exec` or connect AI agents (Antigravity, Claude, Cursor, n8n) directly to your self-hosted Linux sandboxes over MCP.\n- **Instance Export/Import (`.kernbox.tar.gz`), Public Share Links & Mobile-First PWA**: Cloudflare-safe chunked imports, revocable `CSP: sandbox` share links, Termius-style mobile PWA, and AES-256-GCM encrypted secrets.",
+        "version": "0.12.5",
+        "healthCheckPath": "/health",
+        "httpPort": 3000,
+        "manifestVersion": 2,
+        "memoryLimit": 2147483648,
+        "minBoxVersion": "10.0.0",
+        "addons": {
+          "localstorage": {},
+          "oidc": {
+            "loginRedirectUri": "/auth/callback",
+            "logoutRedirectUri": "/"
+          }
+        },
+        "tags": [
+          "linux",
+          "terminal",
+          "desktop",
+          "sandbox",
+          "playground",
+          "developer",
+          "wasm",
+          "pwa",
+          "mcp"
+        ],
+        "website": "https://github.com/patattzel/kernbox",
+        "documentationUrl": "https://github.com/patattzel/kernbox#readme",
+        "packageUrl": "https://github.com/patattzel/kernbox",
+        "packagerName": "patattzel",
+        "packagerUrl": "https://github.com/patattzel",
+        "contactEmail": "patattzel@users.noreply.github.com",
+        "iconUrl": "https://raw.githubusercontent.com/patattzel/kernbox/main/logo.png",
+        "mediaLinks": [
+          "https://raw.githubusercontent.com/patattzel/kernbox/main/docs/screenshot.png",
+          "https://raw.githubusercontent.com/patattzel/kernbox/main/docs/screenshot-mobile.png",
+          "https://raw.githubusercontent.com/patattzel/kernbox/main/docs/screenshot-secrets.png"
+        ],
+        "changelog": "Added a dark Kernbox-themed tint2 taskbar (open window tabs + 24h clock) and custom Openbox right-click menu (Terminal, Files /work, Restart Taskbar, Reconfigure) to the 1-click Alpine & Debian Desktop installer.",
+        "postInstallMessage": "### Welcome to Kernbox\n\n1. Open the app URL and sign in with your **Cloudron account** (OpenID Connect is pre-configured automatically).\n2. Choose **☁️ Server** (always-on, MCP, `/exec`, NetBird) or **💻 Browser** (runs 100% on your device CPU & RAM in Chrome/Firefox with 0% server load and `/work` sync) when creating any playground.\n3. Enable **🖥️ Graphical Desktop (`/dev/fb0`)** in Create or Settings for a native Linux desktop tab with auto keyboard layout, clipboard copy/paste, dark `tint2` taskbar, and a 1-click Xorg + Openbox setup.\n4. Your running instances can reach each other privately over TCP via `<name>.kernbox.local:<port>`, or join a **Tailscale / Headscale** or **NetBird** mesh VPN via **Settings**.\n\n### Tuning Quotas & Limits\n\nYou can customize per-user quotas, guest RAM/CPU limits, idle auto-stop timeouts, and private network rules by editing `/app/data/env.sh` via the Cloudron File Manager and restarting the app.",
+        "dockerImage": "ghcr.io/patattzel/kernbox:0.12.5"
+      },
+      "creationDate": "Mon, 30 Nov 2026 18:35:00 GMT",
+      "ts": "Mon, 30 Nov 2026 18:35:00 GMT",
+      "publishState": "published"
     }
   }
 }

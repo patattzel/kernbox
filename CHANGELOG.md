@@ -2,6 +2,11 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.12.5] - 2026-11-30
+
+### Added
+- **Dark `tint2` Taskbar & Openbox Right-Click Menu**: The 1-click Alpine & Debian Desktop installer now installs and configures a dark Kernbox-themed `tint2` bottom taskbar (open windows + 24h clock) and a clean `~/.config/openbox/menu.xml` right-click menu (`Terminal`, `Files (/work)`, `Restart Taskbar`, `Reconfigure Openbox`). Bumped Service Worker cache to `kernbox-shell-v20`.
+
 ## [0.12.4] - 2026-11-30
 
 ### Added

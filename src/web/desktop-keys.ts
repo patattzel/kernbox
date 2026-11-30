@@ -271,10 +271,84 @@ Section "ServerLayout"
     InputDevice "KernboxTablet" "CorePointer"
 EndSection
 EOF
+mkdir -p ~/.config/tint2 ~/.config/openbox
+cat > ~/.config/tint2/tint2rc <<'EOF'
+# Kernbox dark taskbar for tint2
+rounded = 0
+border_width = 1
+background_color = #111722 100
+border_color = #222e42 100
+
+rounded = 4
+border_width = 1
+background_color = #182030 100
+border_color = #32435e 100
+
+rounded = 4
+border_width = 1
+background_color = #1d2d44 100
+border_color = #38bdf8 100
+
+panel_items = TC
+panel_size = 100% 32
+panel_margin = 0 0
+panel_padding = 6 4 6
+panel_background_id = 1
+panel_position = bottom center horizontal
+panel_layer = top
+panel_monitor = all
+wm_menu = 1
+
+taskbar_mode = single_desktop
+taskbar_padding = 2 0 4
+taskbar_background_id = 0
+taskbar_active_background_id = 0
+
+task_icon = 1
+task_text = 1
+task_centered = 0
+task_maximum_size = 180 24
+task_padding = 8 2 6
+task_font = DejaVu Sans 9
+task_font_color = #94a3b8 100
+task_active_font_color = #e6edf6 100
+task_background_id = 2
+task_active_background_id = 3
+mouse_left = toggle_iconify
+mouse_middle = close
+mouse_right = toggle
+
+time1_format = %H:%M
+time1_font = DejaVu Sans Bold 9
+clock_font_color = #e6edf6 100
+clock_padding = 8 2
+clock_background_id = 0
+EOF
+cat > ~/.config/openbox/menu.xml <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<openbox_menu xmlns="http://openbox.org/3.4/menu">
+  <menu id="root-menu" label="Kernbox">
+    <item label="Terminal (xterm)">
+      <action name="Execute"><command>xterm -fa "DejaVu Sans Mono" -fs 11 -bg "#0a0e14" -fg "#e6edf6"</command></action>
+    </item>
+    <item label="Files (/work)">
+      <action name="Execute"><command>pcmanfm /work</command></action>
+    </item>
+    <separator />
+    <item label="Restart Taskbar (tint2)">
+      <action name="Execute"><command>sh -c "pkill -x tint2 2>/dev/null; tint2 &amp;"</command></action>
+    </item>
+    <item label="Reconfigure Openbox">
+      <action name="Reconfigure" />
+    </item>
+  </menu>
+</openbox_menu>
+EOF
 cat > ~/.xinitrc <<'EOF'
 #!/bin/sh
 ${xkbCmd}
 xsetroot -solid "#0f172a" 2>/dev/null || true
+tint2 >/tmp/tint2.log 2>&1 &
 xterm -fa "DejaVu Sans Mono" -fs 11 -geometry 86x24+32+32 -bg "#0a0e14" -fg "#e6edf6" &
 exec openbox
 EOF
@@ -290,18 +364,18 @@ DISPLAY=:0 sh ~/.xinitrc`;
   if (distro === "debian") {
     return `(
 set -e
-echo ">>> Installing lightweight Debian desktop (Xorg fbdev + Openbox + xterm + PCManFM + xclip)..."
+echo ">>> Installing lightweight Debian desktop (Xorg fbdev + Openbox + tint2 + xterm + PCManFM + xclip)..."
 sudo apt-get update
-sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xserver-xorg-core xserver-xorg-video-fbdev xserver-xorg-input-evdev x11-xkb-utils xclip openbox xterm x11-xserver-utils fonts-dejavu-core pcmanfm
+sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xserver-xorg-core xserver-xorg-video-fbdev xserver-xorg-input-evdev x11-xkb-utils xclip openbox tint2 xterm x11-xserver-utils fonts-dejavu-core pcmanfm
 ${writeConfigAndLaunch}
 )`;
   }
 
   return `(
 set -e
-echo ">>> Enabling Alpine community repository & installing Xorg fbdev + Openbox + xterm + PCManFM + xclip..."
+echo ">>> Enabling Alpine community repository & installing Xorg fbdev + Openbox + tint2 + xterm + PCManFM + xclip..."
 grep -q "/community" /etc/apk/repositories || sudo sh -c 'sed -n "s#/main#/community#p" /etc/apk/repositories >> /etc/apk/repositories'
-sudo apk add --no-cache xorg-server xf86-video-fbdev xf86-input-evdev xinit setxkbmap xclip openbox xterm xsetroot font-dejavu pcmanfm
+sudo apk add --no-cache xorg-server xf86-video-fbdev xf86-input-evdev xinit setxkbmap xclip openbox tint2 xterm xsetroot font-dejavu pcmanfm
 ${writeConfigAndLaunch}
 )`;
 }
