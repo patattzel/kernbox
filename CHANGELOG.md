@@ -2,6 +2,13 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.9.3] - 2026-11-30
+
+### Upgraded
+- **Upgraded `unkernel` to `0.3.0-261129-61519ce`** (from `0.2.0-261127-3b71fa5`):
+  - **9p `/work` Improvements**: Hard-link support (`Tlink`) on host filesystems (helps `git`, `npm`, `pip`, `cargo`) and consistent 9p FID handling across removes and renames.
+  - **SMP & Kernel Fixes**: Fixes an SMP workqueue/kernel-thread park race, faster aligned user-memory accesses, faster Debian cold boots, unprivileged `ping`, and built-in kernel support for `squashfs` (zlib/lz4/xz/zstd), `erofs` microLZMA, `FAT`, `exFAT`, and `iso9660`.
+
 ## [0.9.2] - 2026-11-30
 
 ### Improved
