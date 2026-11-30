@@ -2,6 +2,19 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.12.0] - 2026-11-30
+
+### Added
+- **Hybrid Compute Engine (☁️ Server + 💻 Browser-VM Mode)**:
+  - Choose per instance whether to run on your **Cloudron Server** (always-on, MCP, REST `/exec`, public shares, NetBird) or **locally in your Browser** via `unkernel/web` (0% Cloudron CPU/RAM load, local OPFS/IndexedDB overlay persistence, instant local PTY, and automatic + on-demand **`⇅ Sync`** of `/work` files with Cloudron `/app/data`).
+  - Added COOP/COEP headers (`same-origin` / `require-corp`, exempting sandboxed `/preview/` and `/share/`), `/unkernel/*` static Wasm runtime serving, authenticated HTTP `Range` streaming for base distros (`GET /api/distros/:id/image`), and an authenticated Wisp WebSocket bridge (`WS /ws/instances/:id/wisp`) giving Browser-VMs SSRF-safe internet and private `<name>.kernbox.local` mesh access to Server-VMs.
+- **Native Graphical Linux Desktop View (`🖥️ Desktop` via `/dev/fb0` + `/dev/input`)**:
+  - Enable **Graphical Desktop** (`800×600`, `1024×640`, or `1280×720`) per instance in Create or Settings.
+  - Dedicated **`🖥️ Desktop`** tab with HTML5 `<canvas>`, fullscreen mode, 1:1 absolute tablet mouse/wheel & keyboard input, and a **1-click Lightweight Desktop Installer** (Alpine/Debian Xorg `fbdev` + `evdev` + Openbox + xterm + PCManFM).
+  - **60 FPS local rendering** straight from `SharedArrayBuffer` in Browser-VMs, and **compressed deflate-raw WebSocket framebuffer streaming** (`WS /ws/instances/:id/display`, delta-hashed ~15 FPS) in Server-VMs.
+- **UI/UX Upgrades**:
+  - Visual **Compute Runtime** selector cards in Create & Settings modals, sidebar quick-filter search bar (auto-appears at 4+ instances), `💻 Local` & `🖥️` badges/chips across sidebar & topbar, and refined depth/backdrop polish. Bumped Service Worker cache to `kernbox-shell-v15`.
+
 ## [0.11.0] - 2026-11-30
 
 ### Added

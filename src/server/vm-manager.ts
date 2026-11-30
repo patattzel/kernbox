@@ -22,9 +22,18 @@ import { NetBirdCredentialStore, sanitizeNetBirdConfig } from "./netbird-store.j
 import type { SafeWispServer } from "./safe-wisp.js";
 import type { SecretVault } from "./secrets.js";
 import type { PublicShareStore } from "./shares.js";
-import { meshHostnameForMeta, meshSlugForName, type InstanceStorage } from "./storage.js";
+import {
+  meshHostnameForMeta,
+  meshSlugForName,
+  parseDesktopSize,
+  sanitizeComputeMode,
+  sanitizeDesktopSize,
+  type InstanceStorage
+} from "./storage.js";
 import { sanitizeTailscaleConfig, TailscaleCredentialStore, validateControlUrl } from "./tailscale-store.js";
 import type {
+  ComputeMode,
+  DesktopSizePreset,
   DistroId,
   InstanceMeta,
   InstanceNetBirdConfig,
@@ -396,6 +405,7 @@ export class VmManager {
       hasNetBirdSetupKey: Boolean(nbCreds.setupKey),
       hasNetBirdState: Boolean(nbCreds.stateFiles && Object.keys(nbCreds.stateFiles).length > 0),
       netbirdStatus: rt?.netbirdStatus,
+      displayActive: Boolean(rt?.vm?.display?.mode),
       terminals: rt ? [...rt.terminals.values()].map((t) => t.summary()) : [],
       stats: statsView
     };
@@ -405,6 +415,9 @@ export class VmManager {
     userId: string;
     name: string;
     distro: DistroId;
+    computeMode?: ComputeMode;
+    desktop?: boolean;
+    desktopSize?: DesktopSizePreset;
     memoryMiB?: number;
     cpus?: number;
     network?: boolean;
@@ -426,14 +439,17 @@ export class VmManager {
       throw new Error("Instance name is required");
     }
 
+    const computeMode = sanitizeComputeMode(params.computeMode);
+    const desktop = Boolean(params.desktop);
+    const desktopSize = sanitizeDesktopSize(params.desktopSize);
     const memoryMiB = Math.max(
       this.config.minMemoryMiB,
       Math.min(this.config.maxMemoryMiB, Math.floor(params.memoryMiB ?? this.config.defaultMemoryMiB))
     );
     const cpus = Math.max(1, Math.min(this.config.maxCpusPerInstance, Math.floor(params.cpus ?? this.config.defaultCpus)));
     const network = params.network ?? true;
-    const keepAlive = Boolean(params.keepAlive);
-    const autoStartOnBoot = Boolean(params.autoStartOnBoot);
+    const keepAlive = computeMode === "server" ? Boolean(params.keepAlive) : false;
+    const autoStartOnBoot = computeMode === "server" ? Boolean(params.autoStartOnBoot) : false;
     const startupCommand = (params.startupCommand ?? "").trim().slice(0, 2000);
     const tailscale = sanitizeTailscaleConfig(params.tailscale);
     if (tailscale.controlURL) {
@@ -448,6 +464,9 @@ export class VmManager {
       userId: params.userId,
       name: cleanName,
       distro: params.distro,
+      computeMode,
+      desktop,
+      desktopSize,
       memoryMiB,
       cpus,
       network,
@@ -475,6 +494,9 @@ export class VmManager {
     instanceId: string,
     patch: {
       name?: string;
+      computeMode?: ComputeMode;
+      desktop?: boolean;
+      desktopSize?: DesktopSizePreset;
       memoryMiB?: number;
       cpus?: number;
       network?: boolean;
@@ -496,6 +518,19 @@ export class VmManager {
       const cleanName = patch.name.trim().slice(0, 48);
       if (!cleanName) throw new Error("Instance name cannot be empty");
       meta.name = cleanName;
+    }
+    if (patch.computeMode === "server" || patch.computeMode === "browser") {
+      meta.computeMode = patch.computeMode;
+      if (meta.computeMode === "browser") {
+        meta.keepAlive = false;
+        meta.autoStartOnBoot = false;
+      }
+    }
+    if (typeof patch.desktop === "boolean") {
+      meta.desktop = patch.desktop;
+    }
+    if (typeof patch.desktopSize === "string") {
+      meta.desktopSize = sanitizeDesktopSize(patch.desktopSize);
     }
     if (typeof patch.memoryMiB === "number" && Number.isFinite(patch.memoryMiB)) {
       meta.memoryMiB = Math.max(
@@ -573,6 +608,9 @@ export class VmManager {
   async startInstance(userId: string, instanceId: string): Promise<InstanceView> {
     const meta = await this.storage.readMeta(userId, instanceId);
     if (!meta) throw new Error("Instance not found");
+    if (meta.computeMode === "browser") {
+      throw new Error("Browser-compute instances run locally in your browser. Switch compute mode to Server in Settings to start on the server.");
+    }
 
     const k = this.key(userId, instanceId);
     const existing = this.runtime.get(k);
@@ -692,6 +730,7 @@ export class VmManager {
           memoryMiB: meta.memoryMiB,
           cpus: Math.max(1, Math.min(this.config.maxCpusPerInstance, meta.cpus || 1)),
           jit: true,
+          display: meta.desktop ? parseDesktopSize(meta.desktopSize) : false,
           log: (msg) => {
             if (process.env.DEBUG_VM === "1") {
               console.log(`[vm:${meta.id}] ${msg}`);
@@ -892,6 +931,9 @@ export class VmManager {
       userId,
       name: cloneName,
       distro: source.distro,
+      computeMode: source.computeMode,
+      desktop: source.desktop,
+      desktopSize: source.desktopSize,
       memoryMiB: source.memoryMiB,
       cpus: source.cpus,
       network: source.network,
@@ -1349,6 +1391,13 @@ export class VmManager {
     if (rt) rt.lastActivityMs = Date.now();
   }
 
+  getRunningVm(userId: string, instanceId: string): WorkerKernel | null {
+    const rt = this.runtime.get(this.key(userId, instanceId));
+    if (!rt || rt.status !== "running" || !rt.vm) return null;
+    rt.lastActivityMs = Date.now();
+    return rt.vm;
+  }
+
   async execInInstance(
     userId: string,
     instanceId: string,
@@ -1468,7 +1517,7 @@ export class VmManager {
 
   async bootAutoStartInstances(): Promise<number> {
     const all = await this.storage.listAllInstances();
-    const candidates = all.filter((m) => m.autoStartOnBoot);
+    const candidates = all.filter((m) => m.autoStartOnBoot && m.computeMode !== "browser");
     let started = 0;
     for (const meta of candidates) {
       if (this.shuttingDown) break;

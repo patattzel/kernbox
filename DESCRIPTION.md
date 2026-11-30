@@ -2,6 +2,8 @@
 
 ### Highlights
 
+- **Hybrid Compute (☁️ Server + 💻 Browser-VM)**: Run playgrounds on your Cloudron server (always-on, MCP, `/exec`, public shares, NetBird) or offload 100% of CPU & RAM directly to your browser via `unkernel/web` with OPFS/IndexedDB persistence, Wisp networking, and Cloudron `/work` sync.
+- **Native Graphical Linux Desktop (`🖥️ Desktop` via `/dev/fb0`)**: Enable an interactive Linux framebuffer display (`800×600`–`1280×720`) with 1:1 mouse/keyboard input, 60 FPS local rendering in Browser-VMs or compressed WebSocket streaming from Server-VMs, plus a 1-click Xorg + Openbox installer.
 - **Cloudron SSO & Multi-User Isolation**: Every Cloudron user signs in via OpenID Connect (OIDC) and manages their own private instances.
 - **REST API, `/exec`, OpenAPI 3.1 & Built-in MCP Server (`/mcp`)**: Create scoped Personal Access Tokens (`kbx_...`) to execute commands via `POST /api/instances/:id/exec` or connect AI agents (Antigravity, Claude, Cursor, n8n) directly to your self-hosted Linux sandboxes over MCP.
 - **Instance Export & Import (`.kernbox.tar.gz`)**: Export any Linux playground (sparse OS overlay + `/work` + settings, secrets excluded) as a compact archive and import it on any account or Cloudron server.

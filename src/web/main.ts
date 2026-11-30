@@ -10,6 +10,8 @@ import {
   api,
   type ApiTokenSummary,
   type AuthStatus,
+  type ComputeMode,
+  type DesktopSizePreset,
   type DistroId,
   type DistroOption,
   type EffectiveSecretSummary,
@@ -20,6 +22,11 @@ import {
   type UserLimits,
   type WorkFileEntry
 } from "./api";
+import { BrowserVmManager } from "./browser-vm";
+import { buildDesktopInstallScript, buildDesktopStartScript } from "./desktop-keys";
+import { DesktopViewController } from "./desktop-view";
+
+const DESKTOP_TAB_ID = "__desktop__";
 
 const BRAND_SVG = `<svg class="brand-icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <rect width="64" height="64" rx="14" fill="#0f172a"/>
@@ -84,6 +91,7 @@ interface AppState {
   filesLoading: boolean;
   searchOpen: boolean;
   sidebarOpen: boolean;
+  sidebarFilter: string;
   moreMenuOpen: boolean;
   keybarVisible: boolean;
   ctrlArmed: boolean;
@@ -130,6 +138,7 @@ const state: AppState = {
   filesLoading: false,
   searchOpen: false,
   sidebarOpen: false,
+  sidebarFilter: "",
   moreMenuOpen: false,
   keybarVisible: isMobileViewport() || window.matchMedia("(pointer: coarse)").matches,
   ctrlArmed: false,
@@ -155,7 +164,16 @@ let searchAddon: SearchAddon | null = null;
 let resizeObserver: ResizeObserver | null = null;
 let activeWs: WebSocket | null = null;
 let activeWsKey: string | null = null;
+let activeLocalTermKey: string | null = null;
+let activeLocalUnsub: (() => void) | null = null;
+let desktopCtrl: DesktopViewController | null = null;
 let pollTimer: number | null = null;
+
+const browserVms = new BrowserVmManager(() => {
+  if (state.auth?.authenticated) {
+    renderApp(false);
+  }
+});
 
 function toast(message: string, kind: "info" | "success" | "error" = "info"): void {
   if (!toastStackEl) {
@@ -196,8 +214,22 @@ function formatUptime(ms: number): string {
   return `${h}h ${m % 60}m`;
 }
 
+function effectiveInstance(raw: InstanceView): InstanceView {
+  if (raw.computeMode !== "browser") return raw;
+  const rec = browserVms.getRecord(raw.id);
+  return {
+    ...raw,
+    status: rec?.status ?? "stopped",
+    errorMessage: rec?.errorMessage,
+    terminals: browserVms.getTerminalSummaries(raw.id),
+    stats: browserVms.getStats(raw.id),
+    displayActive: browserVms.isDisplayActive(raw.id)
+  };
+}
+
 function selectedInstance(): InstanceView | null {
-  return state.instances.find((i) => i.id === state.selectedId) ?? null;
+  const raw = state.instances.find((i) => i.id === state.selectedId) ?? null;
+  return raw ? effectiveInstance(raw) : null;
 }
 
 function initials(name: string): string {
@@ -215,6 +247,12 @@ function disconnectWs(): void {
     activeWs = null;
   }
   activeWsKey = null;
+  if (activeLocalUnsub) {
+    activeLocalUnsub();
+    activeLocalUnsub = null;
+  }
+  activeLocalTermKey = null;
+  desktopCtrl?.unmount();
   state.connState = "disconnected";
 }
 
@@ -233,6 +271,13 @@ function disposeTerminal(): void {
 }
 
 function sendTerminalBytes(text: string): void {
+  if (activeLocalTermKey) {
+    const sep = activeLocalTermKey.indexOf(":");
+    const instId = activeLocalTermKey.slice(0, sep);
+    const tabId = activeLocalTermKey.slice(sep + 1);
+    browserVms.writeTerminal(instId, tabId, text);
+    return;
+  }
   if (activeWs && activeWs.readyState === WebSocket.OPEN) {
     activeWs.send(new TextEncoder().encode(text));
   }
@@ -334,6 +379,11 @@ function mountTerminal(hostEl: HTMLElement): void {
   });
 
   term.onResize(({ cols, rows }) => {
+    if (activeLocalTermKey) {
+      const sep = activeLocalTermKey.indexOf(":");
+      browserVms.resizeTerminal(activeLocalTermKey.slice(0, sep), activeLocalTermKey.slice(sep + 1), cols, rows);
+      return;
+    }
     if (activeWs && activeWs.readyState === WebSocket.OPEN) {
       activeWs.send(JSON.stringify({ type: "resize", cols, rows }));
     }
@@ -347,6 +397,27 @@ function mountTerminal(hostEl: HTMLElement): void {
     }
   });
   resizeObserver.observe(hostEl);
+}
+
+function connectLocalTerminal(instanceId: string, tabId: string, force = false): void {
+  const key = `${instanceId}:${tabId}`;
+  if (!force && activeLocalTermKey === key && activeLocalUnsub) {
+    return;
+  }
+  disconnectWs();
+  if (!term) return;
+  term.reset();
+  const cols = term.cols || 100;
+  const rows = term.rows || 30;
+  browserVms.resizeTerminal(instanceId, tabId, cols, rows);
+  activeLocalTermKey = key;
+  state.connState = "connected";
+  updateConnBadge();
+  activeLocalUnsub = browserVms.attachTerminal(instanceId, tabId, (chunk) => {
+    term?.write(chunk);
+  });
+  fitAddon?.fit();
+  term.focus();
 }
 
 function connectTerminalWs(instanceId: string, tabId: string, force = false): void {
@@ -441,11 +512,12 @@ async function refreshInstances(reconnectIfNeeded = true): Promise<void> {
     const active = selectedInstance();
     if (active) {
       if (active.status === "running") {
-        if (!state.activeTabId || !active.terminals.some((t) => t.id === state.activeTabId)) {
-          state.activeTabId = active.terminals[0]?.id ?? "default";
+        const isDesktop = state.activeTabId === DESKTOP_TAB_ID && active.desktop;
+        if (!isDesktop && (!state.activeTabId || !active.terminals.some((t) => t.id === state.activeTabId))) {
+          state.activeTabId = active.terminals[0]?.id ?? (active.computeMode === "browser" ? null : "default");
         }
       } else {
-        if (activeWsKey?.startsWith(`${active.id}:`)) {
+        if (activeWsKey?.startsWith(`${active.id}:`) || activeLocalTermKey?.startsWith(`${active.id}:`)) {
           disconnectWs();
         }
       }
@@ -492,14 +564,23 @@ async function selectInstance(id: string): Promise<void> {
 }
 
 async function handleStart(id: string): Promise<void> {
+  const raw = state.instances.find((i) => i.id === id);
   state.busyAction = `start:${id}`;
   renderApp(false);
   try {
-    await api.startInstance(id);
-    state.selectedId = id;
-    state.activeTabId = "default";
-    await refreshInstances(true);
-    toast("Instance booted", "success");
+    if (raw?.computeMode === "browser") {
+      await browserVms.start(raw);
+      state.selectedId = id;
+      const tabs = browserVms.getTerminalSummaries(id);
+      state.activeTabId = raw.desktop ? DESKTOP_TAB_ID : tabs[0]?.id ?? null;
+      toast("Local Browser-VM booted (0% server load)", "success");
+    } else {
+      await api.startInstance(id);
+      state.selectedId = id;
+      state.activeTabId = "default";
+      await refreshInstances(true);
+      toast("Instance booted", "success");
+    }
   } catch (err) {
     toast(err instanceof Error ? err.message : String(err), "error");
     await refreshInstances(false);
@@ -510,13 +591,20 @@ async function handleStart(id: string): Promise<void> {
 }
 
 async function handleStop(id: string): Promise<void> {
+  const raw = state.instances.find((i) => i.id === id);
   state.busyAction = `stop:${id}`;
   disconnectWs();
   renderApp(false);
   try {
-    await api.stopInstance(id);
-    await refreshInstances(false);
-    toast("Instance stopped cleanly", "success");
+    if (raw?.computeMode === "browser") {
+      await browserVms.stop(id);
+      if (state.filesOpen) void refreshFiles();
+      toast("Browser-VM stopped & /work synced", "success");
+    } else {
+      await api.stopInstance(id);
+      await refreshInstances(false);
+      toast("Instance stopped cleanly", "success");
+    }
   } catch (err) {
     toast(err instanceof Error ? err.message : String(err), "error");
   } finally {
@@ -526,14 +614,23 @@ async function handleStop(id: string): Promise<void> {
 }
 
 async function handleRestart(id: string): Promise<void> {
+  const raw = state.instances.find((i) => i.id === id);
   state.busyAction = `restart:${id}`;
   disconnectWs();
   renderApp(false);
   try {
-    await api.restartInstance(id);
-    state.activeTabId = "default";
-    await refreshInstances(true);
-    toast("Instance restarted", "success");
+    if (raw?.computeMode === "browser") {
+      await browserVms.stop(id);
+      await browserVms.start(raw);
+      const tabs = browserVms.getTerminalSummaries(id);
+      state.activeTabId = tabs[0]?.id ?? null;
+      toast("Browser-VM restarted", "success");
+    } else {
+      await api.restartInstance(id);
+      state.activeTabId = "default";
+      await refreshInstances(true);
+      toast("Instance restarted", "success");
+    }
   } catch (err) {
     toast(err instanceof Error ? err.message : String(err), "error");
   } finally {
@@ -569,6 +666,9 @@ async function handleDelete(inst: InstanceView): Promise<void> {
   renderApp(false);
   try {
     disconnectWs();
+    if (inst.computeMode === "browser") {
+      await browserVms.resetLocalDisk(inst.id);
+    }
     await api.deleteInstance(inst.id);
     await refreshInstances(false);
     toast(`Deleted "${inst.name}"`, "success");
@@ -581,25 +681,82 @@ async function handleDelete(inst: InstanceView): Promise<void> {
 }
 
 async function handleNewTab(id: string): Promise<void> {
+  const inst = selectedInstance();
   try {
     const cols = term?.cols || 100;
     const rows = term?.rows || 30;
-    const { terminal } = await api.spawnTerminal(id, cols, rows);
-    state.activeTabId = terminal.id;
-    await refreshInstances(true);
+    if (inst?.computeMode === "browser") {
+      const tab = await browserVms.spawnTerminal(inst, cols, rows);
+      state.activeTabId = tab.id;
+      renderApp(true);
+    } else {
+      const { terminal } = await api.spawnTerminal(id, cols, rows);
+      state.activeTabId = terminal.id;
+      await refreshInstances(true);
+    }
   } catch (err) {
     toast(err instanceof Error ? err.message : String(err), "error");
   }
 }
 
 async function handleCloseTab(id: string, tabId: string): Promise<void> {
+  const inst = selectedInstance();
   try {
-    await api.closeTerminal(id, tabId);
-    if (state.activeTabId === tabId) {
-      state.activeTabId = null;
-      disconnectWs();
+    if (inst?.computeMode === "browser") {
+      browserVms.closeTerminal(id, tabId);
+      if (state.activeTabId === tabId) {
+        const remaining = browserVms.getTerminalSummaries(id);
+        state.activeTabId = remaining[0]?.id ?? (inst.desktop ? DESKTOP_TAB_ID : null);
+        disconnectWs();
+      }
+      renderApp(true);
+    } else {
+      await api.closeTerminal(id, tabId);
+      if (state.activeTabId === tabId) {
+        state.activeTabId = null;
+        disconnectWs();
+      }
+      await refreshInstances(true);
     }
-    await refreshInstances(true);
+  } catch (err) {
+    toast(err instanceof Error ? err.message : String(err), "error");
+  }
+}
+
+async function launchDesktopSession(inst: InstanceView, install: boolean): Promise<void> {
+  const script = install ? buildDesktopInstallScript(inst.distro) : buildDesktopStartScript();
+  try {
+    if (inst.computeMode === "browser") {
+      const tab = await browserVms.runCommandInNewTab(inst, "🖥️ Xorg", script);
+      if (install) {
+        state.activeTabId = tab.id;
+        renderApp(true);
+        toast("Installing lightweight desktop — switch back to 🖥️ Desktop once Xorg starts!", "info");
+      } else {
+        toast("Launching Xorg on /dev/fb0…", "info");
+      }
+    } else {
+      const { terminal } = await api.spawnTerminal(inst.id, 100, 30);
+      if (install) {
+        state.activeTabId = terminal.id;
+        await refreshInstances(true);
+        window.setTimeout(() => {
+          sendTerminalBytes(`${script}\n`);
+        }, 450);
+        toast("Installing lightweight desktop in Shell — switch back to 🖥️ Desktop when Xorg starts!", "info");
+      } else {
+        // Connect briefly to send startx, keeping user on Desktop tab
+        const proto = location.protocol === "https:" ? "wss:" : "ws:";
+        const tmpWs = new WebSocket(
+          `${proto}//${location.host}/ws/instances/${encodeURIComponent(inst.id)}/terminals/${encodeURIComponent(terminal.id)}?cols=100&rows=30`
+        );
+        tmpWs.onopen = () => {
+          tmpWs.send(new TextEncoder().encode(`${script}\n`));
+          window.setTimeout(() => tmpWs.close(), 600);
+        };
+        toast("Launching Xorg on /dev/fb0…", "info");
+      }
+    }
   } catch (err) {
     toast(err instanceof Error ? err.message : String(err), "error");
   }
@@ -899,6 +1056,25 @@ function renderModal(): void {
                   .join("")}
               </div>
             </div>
+            <div class="field">
+              <label>Compute Runtime</label>
+              <div class="runtime-grid">
+                <button type="button" class="runtime-card selected" data-compute="server">
+                  <div class="runtime-card-head">
+                    <span>☁️ Server</span>
+                    <span class="badge badge-alpine">Cloudron</span>
+                  </div>
+                  <div class="runtime-card-desc">Always-on, MCP, REST /exec, public shares, NetBird &amp; auto-backups</div>
+                </button>
+                <button type="button" class="runtime-card" data-compute="browser">
+                  <div class="runtime-card-head">
+                    <span>💻 Browser</span>
+                    <span class="badge badge-debian">Local CPU</span>
+                  </div>
+                  <div class="runtime-card-desc">0% server load, local 60 FPS desktop, OPFS storage &amp; /work sync</div>
+                </button>
+              </div>
+            </div>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
               <div class="field">
                 <label for="new-mem">Guest Memory (RAM)</label>
@@ -923,27 +1099,40 @@ function renderModal(): void {
                 </select>
               </div>
             </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin:4px 0 8px;">
+              <label class="checkbox-row" style="margin:0;">
+                <input type="checkbox" id="new-desktop" />
+                <span>🖥️ Enable Graphical Desktop (<code>/dev/fb0</code> + mouse/keyboard)</span>
+              </label>
+              <select id="new-desktop-size" class="input" style="width:auto;padding:4px 8px;font-size:12px;">
+                <option value="800x600">800×600</option>
+                <option value="1024x640" selected>1024×640</option>
+                <option value="1280x720">1280×720</option>
+              </select>
+            </div>
             <label class="checkbox-row">
               <input type="checkbox" id="new-net" checked />
               <span>Enable internet access (via SSRF-safe proxy)</span>
             </label>
-            <label class="checkbox-row">
-              <input type="checkbox" id="new-keepalive" />
-              <span>Keep running (never auto-stop while idle)</span>
-            </label>
-            <label class="checkbox-row">
-              <input type="checkbox" id="new-autostart-boot" />
-              <span>Auto-start after app / Cloudron restart</span>
-            </label>
-            <div class="field" style="margin-top:8px;">
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px;">
-                <label for="new-startup-cmd" style="margin:0;">Startup Command (optional)</label>
-                <div style="display:flex;gap:4px;">
-                  <button type="button" class="btn btn-sm" id="new-preset-bootsh" title="Run /work/boot.sh">/work/boot.sh</button>
-                  <button type="button" class="btn btn-sm" id="new-preset-runner" title="Start Gitea act_runner">Gitea Runner</button>
+            <div id="new-server-only-opts">
+              <label class="checkbox-row">
+                <input type="checkbox" id="new-keepalive" />
+                <span>Keep running (never auto-stop while idle)</span>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="new-autostart-boot" />
+                <span>Auto-start after app / Cloudron restart</span>
+              </label>
+              <div class="field" style="margin-top:8px;">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px;">
+                  <label for="new-startup-cmd" style="margin:0;">Startup Command (optional)</label>
+                  <div style="display:flex;gap:4px;">
+                    <button type="button" class="btn btn-sm" id="new-preset-bootsh" title="Run /work/boot.sh">/work/boot.sh</button>
+                    <button type="button" class="btn btn-sm" id="new-preset-runner" title="Start Gitea act_runner">Gitea Runner</button>
+                  </div>
                 </div>
+                <textarea id="new-startup-cmd" class="input" rows="2" placeholder="e.g. sh /work/boot.sh" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false"></textarea>
               </div>
-              <textarea id="new-startup-cmd" class="input" rows="2" placeholder="e.g. sh /work/boot.sh" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false"></textarea>
             </div>
             <label class="checkbox-row">
               <input type="checkbox" id="new-autostart" checked />
@@ -957,6 +1146,17 @@ function renderModal(): void {
         </div>
       </div>
     `;
+
+    let chosenCompute: ComputeMode = "server";
+    layer.querySelectorAll<HTMLButtonElement>(".runtime-card").forEach((card) => {
+      card.addEventListener("click", () => {
+        chosenCompute = (card.dataset.compute as ComputeMode) || "server";
+        layer!.querySelectorAll(".runtime-card").forEach((c) => c.classList.remove("selected"));
+        card.classList.add("selected");
+        const srvOnly = document.getElementById("new-server-only-opts");
+        if (srvOnly) srvOnly.style.display = chosenCompute === "browser" ? "none" : "block";
+      });
+    });
 
     layer.querySelectorAll<HTMLButtonElement>(".distro-card").forEach((card) => {
       card.addEventListener("click", () => {
@@ -986,10 +1186,12 @@ function renderModal(): void {
       const name = (document.getElementById("new-name") as HTMLInputElement).value.trim();
       const memoryMiB = Number((document.getElementById("new-mem") as HTMLSelectElement).value);
       const cpus = Number((document.getElementById("new-cpus") as HTMLSelectElement).value);
+      const desktop = (document.getElementById("new-desktop") as HTMLInputElement).checked;
+      const desktopSize = (document.getElementById("new-desktop-size") as HTMLSelectElement).value as DesktopSizePreset;
       const network = (document.getElementById("new-net") as HTMLInputElement).checked;
-      const keepAlive = (document.getElementById("new-keepalive") as HTMLInputElement).checked;
-      const autoStartOnBoot = (document.getElementById("new-autostart-boot") as HTMLInputElement).checked;
-      const startupCommand = (document.getElementById("new-startup-cmd") as HTMLTextAreaElement).value.trim();
+      const keepAlive = chosenCompute === "server" && (document.getElementById("new-keepalive") as HTMLInputElement).checked;
+      const autoStartOnBoot = chosenCompute === "server" && (document.getElementById("new-autostart-boot") as HTMLInputElement).checked;
+      const startupCommand = chosenCompute === "server" ? (document.getElementById("new-startup-cmd") as HTMLTextAreaElement).value.trim() : "";
       const autoStart = (document.getElementById("new-autostart") as HTMLInputElement).checked;
 
       submitBtn.disabled = true;
@@ -998,22 +1200,29 @@ function renderModal(): void {
         const { instance } = await api.createInstance({
           name,
           distro: chosenDistro,
+          computeMode: chosenCompute,
+          desktop,
+          desktopSize,
           memoryMiB,
           cpus,
           network,
           keepAlive,
           autoStartOnBoot,
           startupCommand,
-          autoStart
+          autoStart: chosenCompute === "server" ? autoStart : false
         });
         state.modal = null;
         renderModal();
         state.selectedId = instance.id;
         localStorage.setItem("kernbox:selectedId", instance.id);
-        state.activeTabId = autoStart ? "default" : null;
+        state.activeTabId = autoStart ? (desktop ? DESKTOP_TAB_ID : "default") : null;
         disconnectWs();
-        await refreshInstances(autoStart);
-        toast(`Created "${instance.name}"`, "success");
+        await refreshInstances(chosenCompute === "server" && autoStart);
+        if (chosenCompute === "browser" && autoStart) {
+          await handleStart(instance.id);
+        } else {
+          toast(`Created "${instance.name}"`, "success");
+        }
       } catch (err) {
         toast(err instanceof Error ? err.message : String(err), "error");
         submitBtn.disabled = false;
@@ -1049,6 +1258,9 @@ function renderModal(): void {
       renderModal();
       disconnectWs();
       try {
+        if (inst.computeMode === "browser") {
+          await browserVms.resetLocalDisk(inst.id);
+        }
         await api.resetInstance(inst.id, keepWork);
         await refreshInstances(false);
         if (state.filesOpen) void refreshFiles();
@@ -1286,6 +1498,25 @@ function renderModal(): void {
               <label for="edit-name">Instance Name</label>
               <input id="edit-name" class="input" type="text" required maxlength="48" value="${escapeHtml(inst.name)}" />
             </div>
+            <div class="field">
+              <label>Compute Runtime (applies on next start)</label>
+              <div class="runtime-grid">
+                <button type="button" class="runtime-card ${inst.computeMode !== "browser" ? "selected" : ""}" data-edit-compute="server">
+                  <div class="runtime-card-head">
+                    <span>☁️ Server</span>
+                    <span class="badge badge-alpine">Cloudron</span>
+                  </div>
+                  <div class="runtime-card-desc">Always-on, MCP, /exec, Shares, NetBird</div>
+                </button>
+                <button type="button" class="runtime-card ${inst.computeMode === "browser" ? "selected" : ""}" data-edit-compute="browser">
+                  <div class="runtime-card-head">
+                    <span>💻 Browser</span>
+                    <span class="badge badge-debian">Local CPU</span>
+                  </div>
+                  <div class="runtime-card-desc">0% server load, local 60 FPS desktop</div>
+                </button>
+              </div>
+            </div>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
               <div class="field">
                 <label for="edit-mem">Guest Memory (RAM)</label>
@@ -1300,9 +1531,20 @@ function renderModal(): void {
                 </select>
               </div>
             </div>
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin:4px 0 8px;">
+              <label class="checkbox-row" style="margin:0;">
+                <input type="checkbox" id="edit-desktop" ${inst.desktop ? "checked" : ""} />
+                <span>🖥️ Enable Graphical Desktop (<code>/dev/fb0</code> + mouse/keyboard)</span>
+              </label>
+              <select id="edit-desktop-size" class="input" style="width:auto;padding:4px 8px;font-size:12px;">
+                <option value="800x600" ${inst.desktopSize === "800x600" ? "selected" : ""}>800×600</option>
+                <option value="1024x640" ${inst.desktopSize === "1024x640" || !inst.desktopSize ? "selected" : ""}>1024×640</option>
+                <option value="1280x720" ${inst.desktopSize === "1280x720" ? "selected" : ""}>1280×720</option>
+              </select>
+            </div>
             <label class="checkbox-row">
               <input type="checkbox" id="edit-net" ${inst.network ? "checked" : ""} />
-              <span>Enable internet access (RAM/CPU/net changes apply on next start)</span>
+              <span>Enable internet access (RAM/CPU/net/desktop changes apply on next start)</span>
             </label>
             <label class="checkbox-row">
               <input type="checkbox" id="edit-keepalive" ${inst.keepAlive ? "checked" : ""} />
@@ -1440,6 +1682,14 @@ function renderModal(): void {
     `;
     let clearTailscaleAuthKey = false;
     let clearNetBirdSetupKey = false;
+    let editComputeMode: ComputeMode = inst.computeMode || "server";
+    layer.querySelectorAll<HTMLButtonElement>("[data-edit-compute]").forEach((card) => {
+      card.addEventListener("click", () => {
+        editComputeMode = (card.dataset.editCompute as ComputeMode) || "server";
+        layer!.querySelectorAll("[data-edit-compute]").forEach((c) => c.classList.remove("selected"));
+        card.classList.add("selected");
+      });
+    });
     layer.querySelector("#modal-cancel")?.addEventListener("click", () => {
       state.modal = null;
       renderModal();
@@ -1509,6 +1759,8 @@ function renderModal(): void {
       const name = (document.getElementById("edit-name") as HTMLInputElement).value.trim();
       const memoryMiB = Number((document.getElementById("edit-mem") as HTMLSelectElement).value);
       const cpus = Number((document.getElementById("edit-cpus") as HTMLSelectElement).value);
+      const desktop = (document.getElementById("edit-desktop") as HTMLInputElement).checked;
+      const desktopSize = (document.getElementById("edit-desktop-size") as HTMLSelectElement).value as DesktopSizePreset;
       const network = (document.getElementById("edit-net") as HTMLInputElement).checked;
       const keepAlive = (document.getElementById("edit-keepalive") as HTMLInputElement).checked;
       const autoStartOnBoot = (document.getElementById("edit-autostart-boot") as HTMLInputElement).checked;
@@ -1536,6 +1788,9 @@ function renderModal(): void {
       try {
         await api.updateInstance(inst.id, {
           name,
+          computeMode: editComputeMode,
+          desktop,
+          desktopSize,
           memoryMiB,
           cpus,
           network,
@@ -2220,6 +2475,9 @@ function ensureWorkspaceShell(): void {
             <button class="sidebar-mini-btn" id="btn-import-instance" title="Import .kernbox.tar.gz">⬆ Import</button>
           </div>
         </div>
+        <div class="sidebar-filter-wrap" id="sidebar-filter-wrap" style="display:none;">
+          <input id="sidebar-filter-input" class="sidebar-filter-input" type="search" placeholder="Filter instances..." autocomplete="off" />
+        </div>
         <div class="instance-list" id="instance-list"></div>
         <div class="sidebar-footer" id="sidebar-footer"></div>
       </aside>
@@ -2235,6 +2493,7 @@ function ensureWorkspaceShell(): void {
               <button class="btn-ghost btn-sm" id="search-close">✕</button>
             </div>
             <div class="xterm-host" id="xterm-host"></div>
+            <div class="desktop-host" id="desktop-host"></div>
             <div class="term-keybar" id="term-keybar" aria-label="Terminal extra keys">
               <button type="button" class="key-pill key-accent" id="key-snippets" title="Quick Snippets">⚡</button>
               <button type="button" class="key-pill" id="key-paste" title="Paste into terminal">Paste</button>
@@ -2276,6 +2535,24 @@ function ensureWorkspaceShell(): void {
     setSidebarOpen(false);
     state.modal = "import";
     renderModal();
+  });
+
+  const filterInput = document.getElementById("sidebar-filter-input") as HTMLInputElement;
+  filterInput.addEventListener("input", () => {
+    state.sidebarFilter = filterInput.value;
+    renderApp(false);
+  });
+
+  const desktopHostEl = document.getElementById("desktop-host")!;
+  desktopCtrl = new DesktopViewController(desktopHostEl, browserVms, {
+    onInstallDesktop: (target) => void launchDesktopSession(target, true),
+    onStartDesktop: (target) => void launchDesktopSession(target, false),
+    onSwitchToShell: () => {
+      const cur = selectedInstance();
+      if (!cur) return;
+      state.activeTabId = cur.terminals[0]?.id ?? (cur.computeMode === "browser" ? null : "default");
+      renderApp(true);
+    }
   });
 
   document.getElementById("btn-close-sidebar")!.addEventListener("click", () => setSidebarOpen(false));
@@ -2418,10 +2695,23 @@ function renderApp(connectIfRunning: boolean): void {
 
   // Quota counter
   const quotaEl = document.getElementById("instance-quota")!;
-  const runningCount = state.instances.filter((i) => i.status === "running" || i.status === "starting").length;
+  const effectiveInstances = state.instances.map(effectiveInstance);
+  const runningCount = effectiveInstances.filter((i) => i.status === "running" || i.status === "starting").length;
   quotaEl.textContent = state.limits
     ? `${state.instances.length}/${state.limits.maxInstancesPerUser} · ${runningCount} on`
     : `${state.instances.length}`;
+
+  // Show quick search filter when user has 4+ instances
+  const filterWrap = document.getElementById("sidebar-filter-wrap");
+  if (filterWrap) {
+    filterWrap.style.display = state.instances.length >= 4 ? "block" : "none";
+  }
+  const needle = state.sidebarFilter.trim().toLowerCase();
+  const visibleInstances = needle
+    ? effectiveInstances.filter(
+        (i) => i.name.toLowerCase().includes(needle) || i.id.toLowerCase().includes(needle) || i.distro.includes(needle)
+      )
+    : effectiveInstances;
 
   // Sidebar instance list
   const listEl = document.getElementById("instance-list")!;
@@ -2429,16 +2719,25 @@ function renderApp(connectIfRunning: boolean): void {
     listEl.innerHTML = `<div style="padding:18px 10px;color:var(--text-muted);font-size:12.5px;text-align:center;">
       No instances yet. Click <strong>+ New</strong> to spin up your first Linux sandbox.
     </div>`;
+  } else if (visibleInstances.length === 0) {
+    listEl.innerHTML = `<div style="padding:18px 10px;color:var(--text-muted);font-size:12.5px;text-align:center;">
+      No instances match "${escapeHtml(state.sidebarFilter)}".
+    </div>`;
   } else {
-    listEl.innerHTML = state.instances
+    listEl.innerHTML = visibleInstances
       .map((inst) => {
         const active = inst.id === state.selectedId;
         const totalDisk = formatBytes(inst.diskUsageBytes + inst.workUsageBytes);
+        const computeBadge =
+          inst.computeMode === "browser"
+            ? `<span class="compute-pill browser" title="Runs locally in your browser (0% server load)">💻 Local</span>`
+            : "";
         return `
           <div class="instance-item ${active ? "active" : ""}" role="button" tabindex="0" data-select-id="${escapeHtml(inst.id)}">
             <div class="instance-item-top">
               <span class="status-dot ${inst.status}"></span>
               <span class="instance-name">${escapeHtml(inst.name)}</span>
+              ${computeBadge}
               <span class="badge badge-${inst.distro}">${inst.distro}</span>
             </div>
             <div class="instance-id-row">
@@ -2448,9 +2747,10 @@ function renderApp(connectIfRunning: boolean): void {
             <div class="instance-meta-row">
               <span>${inst.memoryMiB} MiB</span>
               <span>·</span>
-              <span>${totalDisk}</span>
+              <span>${inst.computeMode === "browser" ? "OPFS/IDB" : totalDisk}</span>
               ${inst.stats ? `<span>·</span><span>${formatUptime(inst.stats.uptimeMs)}</span>` : ""}
-              ${inst.keepAlive ? `<span>·</span><span title="Keep running (idle auto-stop disabled)" style="color:var(--accent);">∞</span>` : ""}
+              ${inst.desktop ? `<span title="Graphical Desktop enabled (/dev/fb0)">🖥️</span>` : ""}
+              ${inst.keepAlive ? `<span title="Keep running (idle auto-stop disabled)" style="color:var(--accent);">∞</span>` : ""}
               ${inst.autoStartOnBoot ? `<span title="Auto-starts on app restart" style="color:var(--success);">↻</span>` : ""}
               ${inst.publicShareCount > 0 ? `<span title="${inst.publicShareCount} public share link(s)">🌐</span>` : ""}
             </div>
@@ -2587,6 +2887,12 @@ function renderApp(connectIfRunning: boolean): void {
       <span class="badge badge-${inst.distro}">${inst.distro}</span>
       <span class="topbar-meta" title="OS ${formatBytes(inst.diskUsageBytes)} · /work ${formatBytes(inst.workUsageBytes)}${inst.stats ? ` · JIT ${inst.stats.jitCompiled}` : ""}">${escapeHtml(metaSummaryParts.join(" · "))}</span>
       <div class="topbar-flags">
+        ${
+          inst.computeMode === "browser"
+            ? `<span class="flag-chip purple" title="Running locally on your browser CPU & RAM (0% Cloudron server load)">💻 Local</span>`
+            : ""
+        }
+        ${inst.desktop ? `<span class="flag-chip ${inst.displayActive ? "green" : ""}" title="Graphical Desktop (/dev/fb0 · ${inst.desktopSize})">🖥️</span>` : ""}
         ${inst.keepAlive ? `<span class="flag-chip accent" title="Keep running (idle auto-stop disabled)">∞</span>` : ""}
         ${inst.autoStartOnBoot ? `<span class="flag-chip green" title="Auto-starts on Cloudron/app restart">↻</span>` : ""}
         ${inst.startupCommand ? `<span class="flag-chip" title="Startup command: ${escapeHtml(inst.startupCommand)}">⚡</span>` : ""}
@@ -2617,8 +2923,17 @@ function renderApp(connectIfRunning: boolean): void {
           ? `<button class="btn btn-sm" id="act-stop" ${isBusy ? "disabled" : ""}>Stop</button>`
           : `<button class="btn btn-primary btn-sm" id="act-start" ${isBusy ? "disabled" : ""}>Start</button>`
       }
+      ${
+        inst.computeMode === "browser" && isRunning
+          ? `<button class="btn btn-sm" id="act-sync-work" title="Sync browser /work files to Cloudron /app/data">⇅ Sync</button>`
+          : ""
+      }
       <button class="btn btn-sm ${state.filesOpen ? "is-active" : ""}" id="act-files">/work</button>
-      <button class="btn btn-sm desktop-only" id="act-preview" title="Preview or publicly share a guest HTTP port">Preview${inst.publicShareCount > 0 ? ` · ${inst.publicShareCount}` : ""}</button>
+      ${
+        inst.computeMode !== "browser"
+          ? `<button class="btn btn-sm desktop-only" id="act-preview" title="Preview or publicly share a guest HTTP port">Preview${inst.publicShareCount > 0 ? ` · ${inst.publicShareCount}` : ""}</button>`
+          : ""
+      }
       <button class="btn btn-sm desktop-only" id="act-snippets" title="Quick Snippets">⚡</button>
       <div class="more-menu-wrap desktop-only">
         <button class="btn btn-sm ${state.moreMenuOpen ? "is-active" : ""}" id="act-desktop-more" title="Instance actions & settings">⋯</button>
@@ -2665,6 +2980,15 @@ function renderApp(connectIfRunning: boolean): void {
   document.getElementById("act-stop")?.addEventListener("click", () => {
     state.moreMenuOpen = false;
     void handleStop(inst.id);
+  });
+  document.getElementById("act-sync-work")?.addEventListener("click", async () => {
+    try {
+      const count = await browserVms.syncWorkToServer(inst.id);
+      if (state.filesOpen) void refreshFiles();
+      toast(`Synced ${count} file(s) from browser /work to Cloudron`, "success");
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), "error");
+    }
   });
   document.getElementById("dm-restart")?.addEventListener("click", () => {
     state.moreMenuOpen = false;
@@ -2732,9 +3056,18 @@ function renderApp(connectIfRunning: boolean): void {
     renderFilesDrawer();
   }
 
-  // Terminal tabs bar
+  const desktopHostEl = document.getElementById("desktop-host")!;
+
+  // Terminal & Desktop tabs bar
   if (isRunning) {
     tabbarEl.style.display = "flex";
+    const isDesktopActive = inst.desktop && state.activeTabId === DESKTOP_TAB_ID;
+    const desktopTabHtml = inst.desktop
+      ? `<div class="term-tab desktop-tab ${isDesktopActive ? "active" : ""}" data-tab-id="${DESKTOP_TAB_ID}" title="Graphical Linux Desktop (/dev/fb0)">
+           ${inst.displayActive ? `<span class="desktop-live-dot"></span>` : ""}
+           <span>🖥️ Desktop</span>
+         </div>`
+      : "";
     const tabsHtml = inst.terminals
       .map(
         (t) => `
@@ -2751,16 +3084,21 @@ function renderApp(connectIfRunning: boolean): void {
 
     tabbarEl.innerHTML = `
       <div class="tabs-scroll">
+        ${desktopTabHtml}
         ${tabsHtml}
         <button class="btn-ghost btn-sm" id="btn-add-tab" title="New shell tab">+ Shell</button>
       </div>
       <div class="tabbar-tools">
-        <button class="btn-ghost btn-sm" id="btn-keybar-toggle" title="Toggle extra keys bar">⌨</button>
-        <button class="btn-ghost btn-sm" id="btn-search-toggle" title="Find in terminal">Find</button>
-        <button class="btn-ghost btn-sm" id="btn-font-dec" title="Smaller font">A-</button>
-        <button class="btn-ghost btn-sm" id="btn-font-inc" title="Larger font">A+</button>
-        <button class="btn-ghost btn-sm" id="btn-reconnect" title="Reconnect terminal">↻</button>
-        <span id="conn-pill" class="conn-pill ${state.connState}">${state.connState}</span>
+        ${
+          !isDesktopActive
+            ? `<button class="btn-ghost btn-sm" id="btn-keybar-toggle" title="Toggle extra keys bar">⌨</button>
+               <button class="btn-ghost btn-sm" id="btn-search-toggle" title="Find in terminal">Find</button>
+               <button class="btn-ghost btn-sm" id="btn-font-dec" title="Smaller font">A-</button>
+               <button class="btn-ghost btn-sm" id="btn-font-inc" title="Larger font">A+</button>
+               <button class="btn-ghost btn-sm" id="btn-reconnect" title="Reconnect terminal">↻</button>`
+            : ""
+        }
+        <span id="conn-pill" class="conn-pill ${inst.computeMode === "browser" ? "connected" : state.connState}">${inst.computeMode === "browser" ? "local" : state.connState}</span>
       </div>
     `;
 
@@ -2784,7 +3122,12 @@ function renderApp(connectIfRunning: boolean): void {
       window.setTimeout(() => fitAddon?.fit(), 40);
     });
     document.getElementById("btn-reconnect")?.addEventListener("click", () => {
-      connectTerminalWs(inst.id, state.activeTabId || "default", true);
+      if (inst.computeMode === "browser") {
+        const tid = state.activeTabId && state.activeTabId !== DESKTOP_TAB_ID ? state.activeTabId : inst.terminals[0]?.id;
+        if (tid) connectLocalTerminal(inst.id, tid, true);
+      } else {
+        connectTerminalWs(inst.id, state.activeTabId || "default", true);
+      }
     });
     document.getElementById("btn-font-dec")?.addEventListener("click", () => adjustFont(-1));
     document.getElementById("btn-font-inc")?.addEventListener("click", () => adjustFont(1));
@@ -2800,31 +3143,63 @@ function renderApp(connectIfRunning: boolean): void {
     });
 
     overlayEl.innerHTML = "";
-    document.getElementById("term-keybar")?.classList.toggle("visible", state.keybarVisible);
-    mountTerminal(xtermHostEl);
-    if (connectIfRunning) {
-      connectTerminalWs(inst.id, state.activeTabId || "default");
+    if (isDesktopActive) {
+      xtermHostEl.style.display = "none";
+      document.getElementById("term-keybar")?.classList.remove("visible");
+      document.getElementById("search-bar")!.style.display = "none";
+      desktopHostEl.classList.add("visible");
+      desktopCtrl?.mount(inst);
+    } else {
+      desktopCtrl?.unmount();
+      desktopHostEl.classList.remove("visible");
+      xtermHostEl.style.display = "block";
+      document.getElementById("term-keybar")?.classList.toggle("visible", state.keybarVisible);
+      mountTerminal(xtermHostEl);
+      if (connectIfRunning) {
+        if (inst.computeMode === "browser") {
+          const tid = state.activeTabId && state.activeTabId !== DESKTOP_TAB_ID ? state.activeTabId : inst.terminals[0]?.id;
+          if (tid) {
+            state.activeTabId = tid;
+            connectLocalTerminal(inst.id, tid);
+          }
+        } else {
+          connectTerminalWs(inst.id, state.activeTabId || "default");
+        }
+      }
     }
   } else {
+    desktopCtrl?.unmount();
+    desktopHostEl.classList.remove("visible");
+    xtermHostEl.style.display = "block";
     tabbarEl.style.display = "none";
     document.getElementById("term-keybar")?.classList.remove("visible");
     const statusLabel =
       inst.status === "starting"
-        ? "Booting Linux kernel..."
+        ? inst.computeMode === "browser"
+          ? "Booting Linux kernel locally in your browser…"
+          : "Booting Linux kernel…"
         : inst.status === "stopping"
-          ? "Syncing disks & shutting down..."
+          ? inst.computeMode === "browser"
+            ? "Syncing /work to Cloudron & stopping…"
+            : "Syncing disks & shutting down…"
           : inst.status === "error"
             ? `Failed to start: ${inst.errorMessage || "Unknown error"}`
-            : "Instance is stopped";
+            : inst.computeMode === "browser"
+              ? "Browser-VM is stopped (runs locally on your CPU & RAM)"
+              : "Instance is stopped";
 
     overlayEl.innerHTML = `
       <div class="stopped-overlay">
-        <div class="badge badge-${inst.distro}" style="font-size:12px;padding:3px 10px;">${inst.distro}</div>
+        <div style="display:flex;gap:6px;align-items:center;">
+          <div class="badge badge-${inst.distro}" style="font-size:12px;padding:3px 10px;">${inst.distro}</div>
+          ${inst.computeMode === "browser" ? `<span class="compute-pill browser">💻 Browser-Compute</span>` : `<span class="compute-pill server">☁️ Server</span>`}
+          ${inst.desktop ? `<span class="flag-chip">🖥️ ${inst.desktopSize}</span>` : ""}
+        </div>
         <h2 style="margin:4px 0 0;">${escapeHtml(inst.name)}</h2>
         <p style="color:var(--text-secondary);margin:0;">${escapeHtml(statusLabel)}</p>
         ${
           inst.status === "stopped" || inst.status === "error"
-            ? `<button class="btn btn-primary" id="overlay-start-btn" style="margin-top:8px;">Start Instance</button>`
+            ? `<button class="btn btn-primary" id="overlay-start-btn" style="margin-top:8px;">${inst.computeMode === "browser" ? "Start in Browser" : "Start Instance"}</button>`
             : ""
         }
       </div>

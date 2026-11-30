@@ -1,4 +1,6 @@
 export type DistroId = "alpine" | "debian" | "base";
+export type ComputeMode = "server" | "browser";
+export type DesktopSizePreset = "800x600" | "1024x640" | "1280x720";
 export type InstanceStatus = "stopped" | "starting" | "running" | "stopping" | "error";
 export type TokenScope = "read" | "exec" | "full";
 
@@ -107,6 +109,10 @@ export interface InstanceView {
   userId: string;
   name: string;
   distro: DistroId;
+  computeMode: ComputeMode;
+  desktop: boolean;
+  desktopSize: DesktopSizePreset;
+  displayActive?: boolean;
   memoryMiB: number;
   cpus: number;
   network: boolean;
@@ -216,6 +222,9 @@ export const api = {
   createInstance: (payload: {
     name: string;
     distro: DistroId;
+    computeMode?: ComputeMode;
+    desktop?: boolean;
+    desktopSize?: DesktopSizePreset;
     memoryMiB: number;
     cpus: number;
     network: boolean;
@@ -232,6 +241,9 @@ export const api = {
     id: string,
     patch: {
       name?: string;
+      computeMode?: ComputeMode;
+      desktop?: boolean;
+      desktopSize?: DesktopSizePreset;
       memoryMiB?: number;
       cpus?: number;
       network?: boolean;

@@ -53,6 +53,8 @@
 
 ## Key Features
 
+- **Hybrid Compute (☁️ Server + 💻 Browser-VM)**: Choose per instance to run on your Cloudron server (always-on, MCP, REST `/exec`, public shares, NetBird) **or** offload 100% of CPU & RAM locally to the user's browser via `unkernel/web` (OPFS/IndexedDB persistence, HTTP Range distro streaming from Cloudron, SSRF-safe Wisp WebSocket bridge, and bidirectional `/work` sync).
+- **Native Graphical Linux Desktop (`🖥️ Desktop` via `/dev/fb0`)**: Enable a native framebuffer display (`800×600`, `1024×640`, `1280×720`) and 1:1 mouse/keyboard input per instance — rendering at 60 FPS directly from local `SharedArrayBuffer` in Browser-VMs or streaming compressed deflate-raw deltas over WebSocket (`WS /ws/instances/:id/display`) from Server-VMs, with a built-in 1-click Alpine/Debian Xorg + Openbox installer.
 - **Cloudron SSO & Strict Multi-User Isolation**: Uses Cloudron's native `oidc` addon (OpenID Connect with PKCE + RS256 JWKS verification). Every user has their own isolated directory under `/app/data/users/<user>/instances/`.
 - **REST API, `/exec`, OpenAPI 3.1 & Built-in MCP Server (`/mcp`)**:
   - Scoped Personal Access Tokens (`kbx_...` with `read`, `exec`, or `full` scopes, stored SHA-256 hashed in `/app/data/tokens.json`, unable to read/modify secrets or mint new tokens).
@@ -144,7 +146,7 @@ cloudron install --location kernbox.yourdomain.com
 > **Optional: Pre-bundle Debian too**
 > By default, the Docker build pre-bundles Alpine (~4 MB) into `/app/code/distros` so Alpine boots instantly offline, while Debian (~57 MB) downloads on first use into `/app/data/cache/distros`. To bake both into the image:
 > ```bash
-> docker build --build-arg PREFETCH_DISTROS="alpine debian" -t ghcr.io/<your-user>/kernbox:0.11.0 .
+> docker build --build-arg PREFETCH_DISTROS="alpine debian" -t ghcr.io/<your-user>/kernbox:0.12.0 .
 > ```
 
 ### Configuration on Cloudron

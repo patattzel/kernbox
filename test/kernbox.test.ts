@@ -1200,6 +1200,120 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
     assert.equal((await alice.json(`/api/instances/${frontendRes.data.instance.id}`, { method: "DELETE" })).status, 200);
     assert.equal((await bob.json(`/api/instances/${bobVm.data.instance.id}`, { method: "DELETE" })).status, 200);
   });
+
+  it("supports hybrid Browser-Compute endpoints (COOP/COEP, /unkernel wasm, Range distro, WS wisp) and Server Desktop (/dev/fb0 + display WS)", async () => {
+    const alice = new CookieClient(baseUrl);
+    await alice.json("/auth/dev-login", { method: "POST", body: JSON.stringify({ username: "alice-hybrid" }) });
+
+    // 1. COOP/COEP headers for SharedArrayBuffer in browser + /unkernel/unkernel.wasm
+    const healthRes = await alice.fetch("/health");
+    assert.equal(healthRes.headers.get("cross-origin-opener-policy"), "same-origin");
+    assert.equal(healthRes.headers.get("cross-origin-embedder-policy"), "require-corp");
+
+    const wasmRes = await alice.fetch("/unkernel/unkernel.wasm", { method: "HEAD" });
+    assert.equal(wasmRes.status, 200);
+    assert.equal(wasmRes.headers.get("cross-origin-resource-policy"), "same-origin");
+
+    // 2. Authenticated HTTP Range streaming for distro image
+    const rangeRes = await alice.fetch("/api/distros/alpine/image", { headers: { Range: "bytes=0-63" } });
+    assert.equal(rangeRes.status, 206);
+    const rangeBuf = Buffer.from(await rangeRes.arrayBuffer());
+    assert.equal(rangeBuf.byteLength, 64);
+
+    // 3. Create Browser-Compute instance with Desktop enabled
+    const bRes = await alice.json<{
+      instance: { id: string; computeMode: string; desktop: boolean; desktopSize: string };
+    }>("/api/instances", {
+      method: "POST",
+      body: JSON.stringify({
+        name: "local-desktop",
+        distro: "alpine",
+        computeMode: "browser",
+        desktop: true,
+        desktopSize: "1280x720",
+        memoryMiB: 256,
+        cpus: 2,
+        network: true,
+        autoStart: false
+      })
+    });
+    assert.equal(bRes.status, 201);
+    assert.equal(bRes.data.instance.computeMode, "browser");
+    assert.equal(bRes.data.instance.desktop, true);
+    assert.equal(bRes.data.instance.desktopSize, "1280x720");
+
+    // Server-side /start must reject browser-compute instances cleanly
+    const startBrowserErr = await alice.json(`/api/instances/${bRes.data.instance.id}/start`, { method: "POST" });
+    assert.equal(startBrowserErr.status, 400);
+
+    // Authenticated WS /ws/instances/:id/wisp bridges to SafeWispServer and enforces SSRF blocking
+    const wispCloseReason = await new Promise<number>((resolve, reject) => {
+      const ws = new WebSocket(`${wsBaseUrl}/ws/instances/${bRes.data.instance.id}/wisp`, {
+        headers: { Cookie: alice.cookieHeader }
+      });
+      let handshake = false;
+      ws.on("message", (raw) => {
+        const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw as ArrayBuffer);
+        if (!handshake) {
+          assert.equal(buf[0], 0x03); // Wisp CONTINUE
+          handshake = true;
+          const host = Buffer.from("127.0.0.1", "utf8");
+          const pkt = Buffer.alloc(5 + 3 + host.length);
+          pkt[0] = 0x01;
+          pkt.writeUInt32LE(1, 1);
+          pkt[5] = 0x01;
+          pkt.writeUInt16LE(3000, 6);
+          host.copy(pkt, 8);
+          ws.send(pkt);
+          return;
+        }
+        if (buf[0] === 0x04 && buf.readUInt32LE(1) === 1) {
+          ws.close();
+          resolve(buf[5]);
+        }
+      });
+      ws.once("error", reject);
+    });
+    assert.equal(wispCloseReason, 0x48);
+
+    // 4. Server-Compute instance with Desktop enabled exposes /dev/fb0 + /dev/input and /ws/.../display
+    const dRes = await alice.json<{ instance: { id: string; desktop: boolean } }>("/api/instances", {
+      method: "POST",
+      body: JSON.stringify({
+        name: "server-desktop",
+        distro: "alpine",
+        computeMode: "server",
+        desktop: true,
+        desktopSize: "800x600",
+        memoryMiB: 256,
+        cpus: 1,
+        network: false,
+        autoStart: true
+      })
+    });
+    assert.equal(dRes.status, 201);
+    const devCheck = await handle.vmManager.execInInstance("dev:alice-hybrid", dRes.data.instance.id, "sh", [
+      "-c",
+      "test -c /dev/fb0 && test -c /dev/input/event0 && test -c /dev/input/event2 && echo FB_AND_INPUT_OK"
+    ]);
+    assert.equal(devCheck.stdout.trim(), "FB_AND_INPUT_OK");
+
+    const firstDisplayMsg = await new Promise<Buffer>((resolve, reject) => {
+      const ws = new WebSocket(`${wsBaseUrl}/ws/instances/${dRes.data.instance.id}/display`, {
+        headers: { Cookie: alice.cookieHeader }
+      });
+      ws.once("message", (raw) => {
+        ws.close();
+        resolve(Buffer.isBuffer(raw) ? raw : Buffer.from(raw as ArrayBuffer));
+      });
+      ws.once("error", reject);
+    });
+    assert.equal(firstDisplayMsg[0], 0x02, "Expected initial idle display frame packet (0x02)");
+
+    // Cleanup
+    assert.equal((await alice.json(`/api/instances/${bRes.data.instance.id}`, { method: "DELETE" })).status, 200);
+    assert.equal((await alice.json(`/api/instances/${dRes.data.instance.id}`, { method: "DELETE" })).status, 200);
+  });
 });
 
 describe("Cloudron OIDC Authentication Flow", () => {

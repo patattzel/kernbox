@@ -1,5 +1,9 @@
 export type DistroId = "alpine" | "debian" | "base";
 
+export type ComputeMode = "server" | "browser";
+
+export type DesktopSizePreset = "800x600" | "1024x640" | "1280x720";
+
 export type InstanceStatus = "stopped" | "starting" | "running" | "stopping" | "error";
 
 export type TokenScope = "read" | "exec" | "full";
@@ -79,6 +83,9 @@ export interface InstanceMeta {
   userId: string;
   name: string;
   distro: DistroId;
+  computeMode: ComputeMode;
+  desktop: boolean;
+  desktopSize: DesktopSizePreset;
   memoryMiB: number;
   cpus: number;
   network: boolean;
@@ -125,6 +132,7 @@ export interface InstanceView extends InstanceMeta {
   hasNetBirdSetupKey: boolean;
   hasNetBirdState: boolean;
   netbirdStatus?: InstanceNetBirdStatusView;
+  displayActive?: boolean;
   terminals: TerminalTabSummary[];
   stats?: InstanceStatsView;
 }

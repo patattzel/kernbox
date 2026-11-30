@@ -1,4 +1,4 @@
-const CACHE_NAME = "kernbox-shell-v14";
+const CACHE_NAME = "kernbox-shell-v15";
 const SHELL_ASSETS = ["/", "/manifest.webmanifest", "/icons/icon-192.png", "/icons/icon-512.png"];
 
 self.addEventListener("install", (event) => {
@@ -31,6 +31,8 @@ self.addEventListener("fetch", (event) => {
     url.pathname.startsWith("/auth/") ||
     url.pathname.startsWith("/ws/") ||
     url.pathname.startsWith("/preview/") ||
+    url.pathname.startsWith("/share/") ||
+    url.pathname.startsWith("/unkernel/") ||
     url.pathname === "/health"
   ) {
     return;

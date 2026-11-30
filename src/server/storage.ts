@@ -2,11 +2,33 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
-import type { DistroId, InstanceMeta, InstanceNetBirdConfig, InstanceTailscaleConfig, WorkFileEntry } from "./types.js";
+import type {
+  ComputeMode,
+  DesktopSizePreset,
+  DistroId,
+  InstanceMeta,
+  InstanceNetBirdConfig,
+  InstanceTailscaleConfig,
+  WorkFileEntry
+} from "./types.js";
 import { sanitizeNetBirdConfig } from "./netbird-store.js";
 import { sanitizeTailscaleConfig } from "./tailscale-store.js";
 
 const INSTANCE_ID_RE = /^[a-z0-9][a-z0-9-]{2,47}$/;
+
+export function sanitizeComputeMode(input: unknown): ComputeMode {
+  return input === "browser" ? "browser" : "server";
+}
+
+export function sanitizeDesktopSize(input: unknown): DesktopSizePreset {
+  if (input === "800x600" || input === "1024x640" || input === "1280x720") return input;
+  return "1024x640";
+}
+
+export function parseDesktopSize(preset: DesktopSizePreset): { width: number; height: number } {
+  const [w, h] = preset.split("x").map((n) => Number.parseInt(n, 10));
+  return { width: w || 1024, height: h || 640 };
+}
 
 /**
  * Deterministic, filesystem-safe directory name for a user ID (OIDC `sub` or dev user).
@@ -134,6 +156,9 @@ export class InstanceStorage {
           if (safeUserDirName(parsed.userId) !== userEntry.name) continue;
           metas.push({
             ...(parsed as InstanceMeta),
+            computeMode: sanitizeComputeMode(parsed.computeMode),
+            desktop: Boolean(parsed.desktop),
+            desktopSize: sanitizeDesktopSize(parsed.desktopSize),
             keepAlive: Boolean(parsed.keepAlive),
             autoStartOnBoot: Boolean(parsed.autoStartOnBoot),
             startupCommand: typeof parsed.startupCommand === "string" ? parsed.startupCommand : "",
@@ -157,6 +182,9 @@ export class InstanceStorage {
       if (parsed.userId !== userId || parsed.id !== instanceId) return null;
       return {
         ...(parsed as InstanceMeta),
+        computeMode: sanitizeComputeMode(parsed.computeMode),
+        desktop: Boolean(parsed.desktop),
+        desktopSize: sanitizeDesktopSize(parsed.desktopSize),
         keepAlive: Boolean(parsed.keepAlive),
         autoStartOnBoot: Boolean(parsed.autoStartOnBoot),
         startupCommand: typeof parsed.startupCommand === "string" ? parsed.startupCommand : "",
@@ -217,6 +245,9 @@ export class InstanceStorage {
     userId: string;
     name: string;
     distro: DistroId;
+    computeMode?: ComputeMode;
+    desktop?: boolean;
+    desktopSize?: DesktopSizePreset;
     memoryMiB: number;
     cpus: number;
     network: boolean;
@@ -233,6 +264,9 @@ export class InstanceStorage {
       userId: params.userId,
       name: params.name,
       distro: params.distro,
+      computeMode: sanitizeComputeMode(params.computeMode),
+      desktop: Boolean(params.desktop),
+      desktopSize: sanitizeDesktopSize(params.desktopSize),
       memoryMiB: params.memoryMiB,
       cpus: params.cpus,
       network: params.network,

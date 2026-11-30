@@ -5,9 +5,10 @@ import http from "node:http";
 import * as nodeModule from "node:module";
 import os from "node:os";
 import path from "node:path";
+import zlib from "node:zlib";
 import express from "express";
 import { checkSupport } from "unkernel/node";
-import { WebSocketServer } from "ws";
+import { WebSocket, WebSocketServer } from "ws";
 
 nodeModule.enableCompileCache?.();
 import { AuthService, type AuthenticatedRequest } from "./auth.js";
@@ -37,6 +38,18 @@ export interface KernboxServerHandle {
 }
 
 const WS_TERM_PATH_RE = /^\/ws\/instances\/([a-z0-9-]+)\/terminals\/([a-zA-Z0-9_-]+)$/;
+const WS_DISPLAY_PATH_RE = /^\/ws\/instances\/([a-z0-9-]+)\/display$/;
+const WS_WISP_PATH_RE = /^\/ws\/instances\/([a-z0-9-]+)\/wisp$/;
+
+function hashFrameSample(data: Uint8ClampedArray): number {
+  let h = 2166136261 >>> 0;
+  const step = Math.max(4, Math.floor(data.byteLength / 4096) & ~3);
+  for (let i = 0; i < data.byteLength; i += step) {
+    h ^= data[i] | (data[i + 1] << 8) | (data[i + 2] << 16);
+    h = Math.imul(h, 16777619) >>> 0;
+  }
+  return h;
+}
 
 export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): Promise<KernboxServerHandle> {
   const support = await checkSupport();
@@ -67,6 +80,12 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("X-Frame-Options", "SAMEORIGIN");
     res.setHeader("Referrer-Policy", "same-origin");
+    // Enable SharedArrayBuffer in modern browsers for local Browser-Compute VMs (exempt sandboxed previews/shares)
+    if (!req.path.startsWith("/preview/") && !req.path.startsWith("/share/")) {
+      res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
+      res.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
+      res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+    }
     // Enforce Origin check on cookie-authenticated state-changing requests
     // (exempt unauthenticated /share/ proxies and explicit Bearer-token requests)
     const hasBearer = typeof req.headers.authorization === "string" && req.headers.authorization.startsWith("Bearer ");
@@ -84,6 +103,27 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       }
     }
     next();
+  });
+
+  // Serve unkernel browser wasm/gl runtime assets for Browser-Compute VMs
+  const unkernelDistDir = path.resolve(process.cwd(), "node_modules/unkernel/dist");
+  const UNKERNEL_BROWSER_ASSETS = new Set(["unkernel.wasm", "virgl.mjs", "virgl.wasm", "kwvk-naga.wasm"]);
+  app.get("/unkernel/:asset", (req, res) => {
+    const asset = paramStr(req.params.asset);
+    if (!UNKERNEL_BROWSER_ASSETS.has(asset)) {
+      res.status(404).end();
+      return;
+    }
+    const full = path.join(unkernelDistDir, asset);
+    if (!fs.existsSync(full)) {
+      res.status(404).end();
+      return;
+    }
+    res.setHeader("Cache-Control", "public, max-age=86400");
+    res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+    if (asset.endsWith(".wasm")) res.type("application/wasm");
+    else if (asset.endsWith(".mjs")) res.type("application/javascript");
+    res.sendFile(full);
   });
 
   // Cloudron health check & OpenAPI spec (unauthenticated)
@@ -148,6 +188,28 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
 
   api.get("/distros", (_req, res) => {
     res.json({ distros: distros.listDistros() });
+  });
+
+  // Stream base distro .erofs images (with Range support) to authenticated Browser-Compute VMs
+  api.get("/distros/:distroId/image", auth.requireScope("read"), async (req: AuthenticatedRequest, res) => {
+    const distroId = paramStr(req.params.distroId);
+    if (!isValidDistroId(distroId)) {
+      res.status(400).json({ error: "Invalid distro ID" });
+      return;
+    }
+    try {
+      const filePath = await distros.resolveDistroPath(distroId);
+      if (!filePath) {
+        res.status(404).json({ error: "Distro uses built-in initramfs (no external image)" });
+        return;
+      }
+      res.setHeader("Cache-Control", "private, max-age=86400");
+      res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+      res.type("application/octet-stream");
+      res.sendFile(filePath);
+    } catch (err) {
+      res.status(502).json({ error: errorMessage(err) });
+    }
   });
 
   // Personal Access Tokens (browser-session-only management; tokens cannot mint/revoke tokens)
@@ -286,6 +348,12 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     try {
       const name = typeof req.body?.name === "string" ? req.body.name : "";
       const distro = isValidDistroId(req.body?.distro) ? req.body.distro : "alpine";
+      const computeMode = req.body?.computeMode === "browser" ? "browser" : "server";
+      const desktop = req.body?.desktop === true;
+      const desktopSize =
+        req.body?.desktopSize === "800x600" || req.body?.desktopSize === "1024x640" || req.body?.desktopSize === "1280x720"
+          ? req.body.desktopSize
+          : undefined;
       const memoryMiB = typeof req.body?.memoryMiB === "number" ? req.body.memoryMiB : undefined;
       const cpus = typeof req.body?.cpus === "number" ? req.body.cpus : undefined;
       const network = typeof req.body?.network === "boolean" ? req.body.network : true;
@@ -296,12 +364,15 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       const tailscaleAuthKey = typeof req.body?.tailscaleAuthKey === "string" ? req.body.tailscaleAuthKey : undefined;
       const netbird = req.body?.netbird && typeof req.body.netbird === "object" ? req.body.netbird : undefined;
       const netbirdSetupKey = typeof req.body?.netbirdSetupKey === "string" ? req.body.netbirdSetupKey : undefined;
-      const autoStart = req.body?.autoStart === true;
+      const autoStart = req.body?.autoStart === true && computeMode === "server";
 
       let instance = await vmManager.createInstance({
         userId: req.user!.id,
         name,
         distro,
+        computeMode,
+        desktop,
+        desktopSize,
         memoryMiB,
         cpus,
         network,
@@ -500,6 +571,12 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     try {
       const instance = await vmManager.updateInstance(req.user!.id, id, {
         name: typeof req.body?.name === "string" ? req.body.name : undefined,
+        computeMode: req.body?.computeMode === "server" || req.body?.computeMode === "browser" ? req.body.computeMode : undefined,
+        desktop: typeof req.body?.desktop === "boolean" ? req.body.desktop : undefined,
+        desktopSize:
+          req.body?.desktopSize === "800x600" || req.body?.desktopSize === "1024x640" || req.body?.desktopSize === "1280x720"
+            ? req.body.desktopSize
+            : undefined,
         memoryMiB: typeof req.body?.memoryMiB === "number" ? req.body.memoryMiB : undefined,
         cpus: typeof req.body?.cpus === "number" ? req.body.cpus : undefined,
         network: typeof req.body?.network === "boolean" ? req.body.network : undefined,
@@ -1162,8 +1239,10 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         socket.setNoDelay(true);
       }
       const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
-      const match = WS_TERM_PATH_RE.exec(url.pathname);
-      if (!match) {
+      const termMatch = WS_TERM_PATH_RE.exec(url.pathname);
+      const displayMatch = !termMatch ? WS_DISPLAY_PATH_RE.exec(url.pathname) : null;
+      const wispMatch = !termMatch && !displayMatch ? WS_WISP_PATH_RE.exec(url.pathname) : null;
+      if (!termMatch && !displayMatch && !wispMatch) {
         socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
         socket.destroy();
         return;
@@ -1184,8 +1263,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         return;
       }
 
-      const instanceId = match[1];
-      const tabId = match[2];
+      const instanceId = (termMatch || displayMatch || wispMatch)![1];
       if (!isValidInstanceId(instanceId)) {
         socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
         socket.destroy();
@@ -1198,6 +1276,153 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         socket.destroy();
         return;
       }
+
+      // 1. Authenticated Wisp binary relay bridge for Browser-Compute VMs (SSRF-safe + private inter-VM mesh)
+      if (wispMatch) {
+        if (!meta.network) {
+          socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+        wss.handleUpgrade(req, socket, head, (clientWs) => {
+          const upstream = new WebSocket(wisp.url, {
+            headers: wisp.headersForInstance(user.id, instanceId)
+          });
+          const pendingToUpstream: Array<{ data: Buffer; isBinary: boolean }> = [];
+          upstream.on("open", () => {
+            for (const item of pendingToUpstream) {
+              if (upstream.readyState === WebSocket.OPEN) upstream.send(item.data, { binary: item.isBinary });
+            }
+            pendingToUpstream.length = 0;
+          });
+          upstream.on("message", (data, isBinary) => {
+            if (clientWs.readyState === WebSocket.OPEN) {
+              clientWs.send(data, { binary: isBinary });
+            }
+          });
+          upstream.on("close", () => {
+            if (clientWs.readyState === WebSocket.OPEN) clientWs.close();
+          });
+          upstream.on("error", () => {
+            if (clientWs.readyState === WebSocket.OPEN) clientWs.close(1011, "Wisp upstream error");
+          });
+          clientWs.on("message", (data, isBinary) => {
+            const buf = Buffer.isBuffer(data) ? data : Buffer.from(data as ArrayBuffer);
+            if (upstream.readyState === WebSocket.OPEN) {
+              upstream.send(buf, { binary: isBinary });
+            } else if (upstream.readyState === WebSocket.CONNECTING && pendingToUpstream.length < 128) {
+              pendingToUpstream.push({ data: buf, isBinary });
+            }
+          });
+          clientWs.on("close", () => {
+            if (upstream.readyState === WebSocket.OPEN || upstream.readyState === WebSocket.CONNECTING) {
+              upstream.close();
+            }
+          });
+        });
+        return;
+      }
+
+      // 2. Native /dev/fb0 framebuffer streaming + /dev/input evdev forwarding for Server-Compute VMs
+      if (displayMatch) {
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          let lastHash = -1;
+          let lastW = 0;
+          let lastH = 0;
+          let wasActive = false;
+          let pumping = false;
+
+          const sendIdle = () => {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.send(Buffer.from([0x02, 0, 0, 0, 0]), { binary: true });
+            }
+          };
+
+          sendIdle();
+
+          const timer = setInterval(() => {
+            if (pumping || ws.readyState !== WebSocket.OPEN) return;
+            if (ws.bufferedAmount > 2 * 1024 * 1024) return; // backpressure guard
+            const vm = vmManager.getRunningVm(user.id, instanceId);
+            if (!vm || !vm.display?.mode) {
+              if (wasActive) {
+                wasActive = false;
+                lastHash = -1;
+                sendIdle();
+              }
+              return;
+            }
+            pumping = true;
+            void vm
+              .readFrame()
+              .then((frame) => {
+                if (!frame || ws.readyState !== WebSocket.OPEN) return;
+                const h = hashFrameSample(frame.data);
+                if (wasActive && h === lastHash && frame.width === lastW && frame.height === lastH) {
+                  return;
+                }
+                wasActive = true;
+                lastHash = h;
+                lastW = frame.width;
+                lastH = frame.height;
+                const rawBytes = Buffer.from(frame.data.buffer, frame.data.byteOffset, frame.data.byteLength);
+                const compressed = zlib.deflateRawSync(rawBytes, { level: 1 });
+                const pkt = Buffer.allocUnsafe(5 + compressed.byteLength);
+                pkt[0] = 0x01;
+                pkt.writeUInt16LE(frame.width, 1);
+                pkt.writeUInt16LE(frame.height, 3);
+                compressed.copy(pkt, 5);
+                ws.send(pkt, { binary: true });
+              })
+              .catch(() => {})
+              .finally(() => {
+                pumping = false;
+              });
+          }, 66); // ~15 FPS max when framebuffer changes
+
+          ws.on("message", (data, isBinary) => {
+            if (isBinary) return;
+            const vm = vmManager.getRunningVm(user.id, instanceId);
+            if (!vm?.evdev) return;
+            try {
+              const msg = JSON.parse(data.toString("utf8")) as {
+                type?: string;
+                code?: number;
+                down?: boolean;
+                x?: number;
+                y?: number;
+                clicks?: number;
+              };
+              if (msg.type === "key" && typeof msg.code === "number" && typeof msg.down === "boolean") {
+                vm.evdev.key(msg.code, msg.down);
+              } else if (msg.type === "move" && typeof msg.x === "number" && typeof msg.y === "number") {
+                vm.evdev.moveTo(Math.max(0, Math.min(32767, Math.round(msg.x))), Math.max(0, Math.min(32767, Math.round(msg.y))));
+              } else if (msg.type === "button" && typeof msg.code === "number" && typeof msg.down === "boolean") {
+                vm.evdev.tabletButton(msg.code, msg.down);
+              } else if (msg.type === "wheel" && typeof msg.clicks === "number") {
+                vm.evdev.tabletWheel(Math.max(-10, Math.min(10, Math.round(msg.clicks))));
+              } else if (msg.type === "releaseAll") {
+                vm.evdev.releaseAll();
+              }
+            } catch {
+              // ignore malformed input messages
+            }
+          });
+
+          ws.on("close", () => {
+            clearInterval(timer);
+            const vm = vmManager.getRunningVm(user.id, instanceId);
+            try {
+              vm?.evdev?.releaseAll();
+            } catch {
+              // ignore
+            }
+          });
+        });
+        return;
+      }
+
+      const tabId = termMatch![2];
 
       const cols = Number.parseInt(url.searchParams.get("cols") || "100", 10) || 100;
       const rows = Number.parseInt(url.searchParams.get("rows") || "30", 10) || 30;
