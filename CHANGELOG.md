@@ -2,6 +2,12 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.12.3] - 2026-11-30
+
+### Fixed
+- **Desktop Mouse & Window Dragging (`evdev.moveTo`)**: Fixed coordinate scale passed to `unkernel`'s `evdev.moveTo(x, y)` (expects normalized `0..1` floats rather than `0..32767` integers) and added `setPointerCapture` on pointer drag so clicking, selecting, and dragging Openbox windows works 1:1.
+- **Full-Stage Responsive Desktop Canvas Scaling**: Added `ResizeObserver`-driven exact aspect-ratio scaling for `.desktop-canvas` so any framebuffer resolution (`512×320`, `800×600`, `1024×640`, `1280×720`) scales crisply to fill the available Desktop tab viewport while keeping 1:1 pointer coordinates. Bumped Service Worker cache to `kernbox-shell-v18`.
+
 ## [0.12.2] - 2026-11-30
 
 ### Fixed

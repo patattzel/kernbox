@@ -1396,7 +1396,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
               if (msg.type === "key" && typeof msg.code === "number" && typeof msg.down === "boolean") {
                 vm.evdev.key(msg.code, msg.down);
               } else if (msg.type === "move" && typeof msg.x === "number" && typeof msg.y === "number") {
-                vm.evdev.moveTo(Math.max(0, Math.min(32767, Math.round(msg.x))), Math.max(0, Math.min(32767, Math.round(msg.y))));
+                vm.evdev.moveTo(Math.max(0, Math.min(1, msg.x)), Math.max(0, Math.min(1, msg.y)));
               } else if (msg.type === "button" && typeof msg.code === "number" && typeof msg.down === "boolean") {
                 vm.evdev.tabletButton(msg.code, msg.down);
               } else if (msg.type === "wheel" && typeof msg.clicks === "number") {

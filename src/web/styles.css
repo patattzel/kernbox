@@ -1677,17 +1677,14 @@ textarea.input {
 }
 
 .desktop-canvas {
-  max-width: 100%;
-  max-height: 100%;
-  width: auto;
-  height: auto;
-  object-fit: contain;
+  display: block;
   border-radius: 8px;
   border: 1px solid var(--border);
   box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
   background: #000;
   outline: none;
-  cursor: crosshair;
+  cursor: default;
+  touch-action: none;
   transition: opacity 0.2s ease, border-color 0.15s ease;
 }
 

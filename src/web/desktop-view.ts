@@ -1,6 +1,6 @@
 import type { InstanceView } from "./api";
 import type { BrowserVmManager } from "./browser-vm";
-import { ABS_MAX, domButtonToLinuxBtn, domCodeToLinuxKey } from "./desktop-keys";
+import { domButtonToLinuxBtn, domCodeToLinuxKey } from "./desktop-keys";
 
 export interface DesktopViewCallbacks {
   onInstallDesktop: (inst: InstanceView) => void;
@@ -28,7 +28,9 @@ export class DesktopViewController {
   private activeInstanceId: string | null = null;
   private activeMode: "server" | "browser" | null = null;
   private canvas: HTMLCanvasElement | null = null;
+  private wrapEl: HTMLElement | null = null;
   private ctx: CanvasRenderingContext2D | null = null;
+  private wrapObserver: ResizeObserver | null = null;
   private statusEl: HTMLElement | null = null;
   private idleEl: HTMLElement | null = null;
   private ws: WebSocket | null = null;
@@ -113,10 +115,14 @@ export class DesktopViewController {
       </div>
     `;
 
+    this.wrapEl = this.hostEl.querySelector("#desktop-canvas-wrap") as HTMLElement;
     this.canvas = this.hostEl.querySelector("#desktop-canvas") as HTMLCanvasElement;
     this.ctx = this.canvas.getContext("2d");
     this.statusEl = this.hostEl.querySelector("#desktop-status-text");
     this.idleEl = this.hostEl.querySelector("#desktop-idle-overlay");
+
+    this.wrapObserver = new ResizeObserver(() => this.fitCanvasSize());
+    this.wrapObserver.observe(this.wrapEl);
 
     this.hostEl.querySelector("#desktop-btn-install")?.addEventListener("click", () => {
       this.callbacks.onInstallDesktop(inst);
@@ -159,6 +165,10 @@ export class DesktopViewController {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;
     }
+    if (this.wrapObserver) {
+      this.wrapObserver.disconnect();
+      this.wrapObserver = null;
+    }
     if (this.ws) {
       this.ws.onclose = null;
       this.ws.onmessage = null;
@@ -175,6 +185,7 @@ export class DesktopViewController {
     }
     this.activeInstanceId = null;
     this.activeMode = null;
+    this.wrapEl = null;
     this.canvas = null;
     this.ctx = null;
     this.statusEl = null;
@@ -201,14 +212,30 @@ export class DesktopViewController {
     this.statusEl.textContent = `${this.fbWidth}×${this.fbHeight}${this.currentFps > 0 ? ` · ${this.currentFps} fps` : ""}`;
   }
 
+  private fitCanvasSize(): void {
+    if (!this.canvas || !this.wrapEl) return;
+    const fw = this.fbWidth || this.canvas.width || 1024;
+    const fh = this.fbHeight || this.canvas.height || 640;
+    const pad = 16;
+    const availW = Math.max(160, this.wrapEl.clientWidth - pad);
+    const availH = Math.max(120, this.wrapEl.clientHeight - pad);
+    const scale = Math.min(availW / fw, availH / fh);
+    this.canvas.style.width = `${Math.max(1, Math.floor(fw * scale))}px`;
+    this.canvas.style.height = `${Math.max(1, Math.floor(fh * scale))}px`;
+  }
+
   private drawRgba(width: number, height: number, rgba: Uint8ClampedArray): void {
     if (!this.canvas || !this.ctx) return;
+    const sizeChanged = this.canvas.width !== width || this.canvas.height !== height || this.fbWidth !== width || this.fbHeight !== height;
     if (this.canvas.width !== width || this.canvas.height !== height) {
       this.canvas.width = width;
       this.canvas.height = height;
     }
     this.fbWidth = width;
     this.fbHeight = height;
+    if (sizeChanged) {
+      this.fitCanvasSize();
+    }
     const expected = width * height * 4;
     if (rgba.byteLength < expected) return;
     const imgData = new ImageData(
@@ -329,20 +356,21 @@ export class DesktopViewController {
   }
 
   private bindInputListeners(canvas: HTMLCanvasElement): void {
+    // unkernel's evdev.moveTo(x, y) takes normalized [0..1] floats (multiplies by 32768 internally)
     const mapPointer = (e: PointerEvent | MouseEvent): { x: number; y: number } => {
       const rect = canvas.getBoundingClientRect();
       const nx = rect.width > 0 ? (e.clientX - rect.left) / rect.width : 0;
       const ny = rect.height > 0 ? (e.clientY - rect.top) / rect.height : 0;
       return {
-        x: Math.max(0, Math.min(ABS_MAX, Math.round(nx * ABS_MAX))),
-        y: Math.max(0, Math.min(ABS_MAX, Math.round(ny * ABS_MAX)))
+        x: Math.max(0, Math.min(1, nx)),
+        y: Math.max(0, Math.min(1, ny))
       };
     };
 
     let lastMoveSent = 0;
     canvas.addEventListener("pointermove", (e) => {
       const now = performance.now();
-      if (this.activeMode === "server" && now - lastMoveSent < 20) return;
+      if (this.activeMode === "server" && now - lastMoveSent < 16) return;
       lastMoveSent = now;
       const { x, y } = mapPointer(e);
       this.sendMove(x, y);
@@ -351,6 +379,11 @@ export class DesktopViewController {
     canvas.addEventListener("pointerdown", (e) => {
       e.preventDefault();
       canvas.focus();
+      try {
+        canvas.setPointerCapture(e.pointerId);
+      } catch {
+        // ignore if unsupported
+      }
       const { x, y } = mapPointer(e);
       this.sendMove(x, y);
       const btn = domButtonToLinuxBtn(e.button);
@@ -358,6 +391,15 @@ export class DesktopViewController {
     });
 
     canvas.addEventListener("pointerup", (e) => {
+      try {
+        if (canvas.hasPointerCapture(e.pointerId)) {
+          canvas.releasePointerCapture(e.pointerId);
+        }
+      } catch {
+        // ignore
+      }
+      const { x, y } = mapPointer(e);
+      this.sendMove(x, y);
       const btn = domButtonToLinuxBtn(e.button);
       if (btn !== null) this.sendButton(btn, false);
     });
