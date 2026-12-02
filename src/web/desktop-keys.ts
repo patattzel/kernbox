@@ -258,6 +258,13 @@ Section "InputDevice"
 EndSection
 
 Section "InputDevice"
+    Identifier "KernboxMouse"
+    Driver "evdev"
+    Option "Device" "/dev/input/event1"
+    Option "SendCoreEvents" "true"
+EndSection
+
+Section "InputDevice"
     Identifier "KernboxTablet"
     Driver "evdev"
     Option "Device" "/dev/input/event2"
@@ -269,6 +276,7 @@ Section "ServerLayout"
     Screen "KernboxScreen"
     InputDevice "KernboxKeyboard" "CoreKeyboard"
     InputDevice "KernboxTablet" "CorePointer"
+    InputDevice "KernboxMouse" "SendCoreEvents"
 EndSection
 EOF
 mkdir -p ~/.config/tint2 ~/.config/openbox
@@ -350,16 +358,38 @@ ${xkbCmd}
 xsetroot -solid "#0f172a" 2>/dev/null || true
 tint2 >/tmp/tint2.log 2>&1 &
 xterm -fa "DejaVu Sans Mono" -fs 11 -geometry 86x24+32+32 -bg "#0a0e14" -fg "#e6edf6" &
-exec openbox
+restarts=0
+while [ -S /tmp/.X11-unix/X0 ]; do
+  openbox >>/tmp/openbox.log 2>&1
+  rc=$?
+  [ "$rc" -eq 0 ] && break
+  [ -S /tmp/.X11-unix/X0 ] || break
+  restarts=$((restarts + 1))
+  echo "[kernbox-desktop] openbox exited (code $rc), restart $restarts/5" >>/tmp/openbox.log
+  [ "$restarts" -ge 5 ] && break
+  sleep 0.4
+done
 EOF
 chmod +x ~/.xinitrc
 echo ">>> Syncing disk & compacting memory for /dev/fb0..."
 sudo sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true; echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true'
 echo ">>> Starting Xorg desktop on /dev/fb0 — switch to the Desktop tab!"
 sudo pkill -x Xorg 2>/dev/null || true
-sudo Xorg :0 -nolisten tcp -noreset -logfile /tmp/xorg.log >/tmp/xorg-stdout.log 2>&1 &
-sleep 1.5
-DISPLAY=:0 sh ~/.xinitrc`;
+sudo rm -f /tmp/.X0-lock /tmp/.X11-unix/X0 2>/dev/null || true
+sudo install -d -m 1777 /tmp/.X11-unix
+sudo nohup Xorg :0 -nolisten tcp -noreset -logfile /tmp/xorg.log >/tmp/xorg-stdout.log 2>&1 &
+i=0
+while [ ! -S /tmp/.X11-unix/X0 ] && [ "$i" -lt 30 ]; do
+  sleep 0.2
+  i=$((i + 1))
+done
+if [ -S /tmp/.X11-unix/X0 ]; then
+  DISPLAY=:0 nohup sh ~/.xinitrc >/tmp/xinit.log 2>&1 &
+  echo ">>> Xorg desktop ready on /dev/fb0 (logs: /tmp/xorg.log, /tmp/openbox.log)"
+else
+  echo ">>> Xorg did not start cleanly — last lines of /tmp/xorg.log:"
+  tail -n 25 /tmp/xorg.log 2>/dev/null || true
+fi`;
 
   if (distro === "debian") {
     return `(
@@ -384,11 +414,22 @@ export function buildDesktopStartScript(): string {
   return `(
 if command -v Xorg >/dev/null 2>&1; then
   sudo pkill -x Xorg 2>/dev/null || true
+  sudo rm -f /tmp/.X0-lock /tmp/.X11-unix/X0 2>/dev/null || true
+  sudo install -d -m 1777 /tmp/.X11-unix
   sudo sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true; echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true'
-  sudo Xorg :0 -nolisten tcp -noreset -logfile /tmp/xorg.log >/tmp/xorg-stdout.log 2>&1 &
-  sleep 1.5
-  DISPLAY=:0 sh ~/.xinitrc >/tmp/xinit.log 2>&1 &
-  echo ">>> Xorg desktop started on /dev/fb0"
+  sudo nohup Xorg :0 -nolisten tcp -noreset -logfile /tmp/xorg.log >/tmp/xorg-stdout.log 2>&1 &
+  i=0
+  while [ ! -S /tmp/.X11-unix/X0 ] && [ "$i" -lt 30 ]; do
+    sleep 0.2
+    i=$((i + 1))
+  done
+  if [ -S /tmp/.X11-unix/X0 ]; then
+    DISPLAY=:0 nohup sh ~/.xinitrc >/tmp/xinit.log 2>&1 &
+    echo ">>> Xorg desktop started on /dev/fb0"
+  else
+    echo ">>> Xorg did not start — check /tmp/xorg.log"
+    tail -n 25 /tmp/xorg.log 2>/dev/null || true
+  fi
 else
   echo "Desktop not installed yet — click Install & Start Desktop first."
 fi

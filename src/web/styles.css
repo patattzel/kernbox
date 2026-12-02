@@ -1676,6 +1676,39 @@ textarea.input {
     #05070c;
 }
 
+.desktop-canvas-wrap.is-fullscreen,
+.desktop-canvas-wrap:fullscreen,
+.desktop-canvas-wrap:-webkit-full-screen {
+  padding: 0;
+  width: 100vw;
+  height: 100vh;
+  background: #000;
+}
+
+.desktop-fs-exit {
+  display: none;
+  position: absolute;
+  top: 10px;
+  right: 12px;
+  z-index: 20;
+  opacity: 0.25;
+  background: rgba(10, 14, 20, 0.85);
+  border-color: rgba(148, 163, 184, 0.35);
+  backdrop-filter: blur(8px);
+  transition: opacity 0.15s ease;
+}
+
+.desktop-canvas-wrap.is-fullscreen .desktop-fs-exit,
+.desktop-canvas-wrap:fullscreen .desktop-fs-exit,
+.desktop-canvas-wrap:-webkit-full-screen .desktop-fs-exit {
+  display: inline-flex;
+}
+
+.desktop-fs-exit:hover,
+.desktop-fs-exit:focus-visible {
+  opacity: 1;
+}
+
 .desktop-canvas {
   display: block;
   border-radius: 8px;
@@ -1686,6 +1719,14 @@ textarea.input {
   cursor: default;
   touch-action: none;
   transition: opacity 0.2s ease, border-color 0.15s ease;
+}
+
+.desktop-canvas-wrap.is-fullscreen .desktop-canvas,
+.desktop-canvas-wrap:fullscreen .desktop-canvas,
+.desktop-canvas-wrap:-webkit-full-screen .desktop-canvas {
+  border: none;
+  border-radius: 0;
+  box-shadow: none;
 }
 
 .desktop-canvas:focus {

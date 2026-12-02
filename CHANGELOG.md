@@ -2,6 +2,36 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.13.0] - 2026-12-02
+
+### Upgraded
+- **Upgraded `unkernel` to `0.3.0-261130-3ef745b`** (from `0.3.0-261129-61519ce`):
+  - **1.35 MB smaller `unkernel.wasm` bundle** (stripped unused kernel symbols for faster cold starts and smaller Browser-VM downloads).
+  - **Kubernetes / `k3s` Support in SMP Kernel**: Built-in `cgroup v2` (`memory`, `cpu`, `cpuset`), `bridge`, `vxlan`, `nf_tables`/conntrack, and `bpf(2)` device filters, plus a new **☸️ k3s** 1-click Startup Command preset in Create & Settings.
+  - **Bundler `virgl.wasm` Fix & VA-API Video Decoding** improvements for browser GPU guests.
+
+### Added
+- **Live VM Snapshots & Instant Rollback (UI, REST API & MCP)**:
+  - Capture consistent live RAM + sparse timestamp-preserved `ext4` disk checkpoints (`POST /api/instances/:id/snapshots`) with optional suspend-on-capture (`stopAfter`), and restore/roll back in ~1–2s (`POST /api/instances/:id/snapshots/:snapId/restore`) with deterministic per-instance MAC addresses and preserved `/work` + `/run/kernbox/secrets` mounts.
+  - Added dedicated **📸 Snapshots** modal in the topbar `⋯` menu & mobile action sheet, clickable topbar snapshot counter chip, configurable `MAX_SNAPSHOTS_PER_INSTANCE` quota (default `8`), and 4 new MCP tools (`kernbox_list_snapshots`, `kernbox_create_snapshot`, `kernbox_restore_snapshot`, `kernbox_delete_snapshot`).
+- **Browser-VM GPU (WebGL2/virtio-gpu, Vulkan WebGPU, VA-API), Audio & Camera**:
+  - Per-instance toggles in Create & Settings for **⚡ WebGL2 GPU / Vulkan / VA-API**, **🔊 Sound Card (Web Audio playback + microphone)**, and **📷 V4L2 Webcam (`/dev/video0`)** — all loaded lazily on demand.
+  - Zero-readback WebGL2 `vm.gl.gpu.drawFrame(ctx)` rendering path and live **🔊 Audio / 🔇 Mute / Enable Audio** toggle directly in the Desktop toolbar.
+- **Per-Instance Outbound Domain Egress Policy (`SafeWispServer`)**:
+  - Configure **Allowlist** or **Denylist** domain rules (supporting exact hosts and `*.example.com` wildcards) per instance in **Settings → 🛡️ Outbound Domain Egress Policy** — applied live across both Server-VMs and Browser-VMs without rebooting, while keeping private `*.kernbox.local` mesh and SSRF protection intact.
+
+### Improved
+- **~3× Smaller Browser-VM Downloads via Brotli/Gzip & Versioned Immutable Caching**:
+  - Precompresses `unkernel.wasm` (12.1 MB → **4.2 MB Brotli** / **4.6 MB Gzip**), `virgl.mjs`, `virgl.wasm`, and `kwvk-naga.wasm` during `npm run build` with async in-memory fallback in dev mode, `Vary: Accept-Encoding`, and `?v=<unkernelVersion>` immutable cache-busting (eliminating stale-Wasm mismatches after upgrades).
+- **Non-Blocking Dirty-Rect Server-Desktop Streaming (`WS /ws/instances/:id/display`)**:
+  - Replaced synchronous `zlib.deflateRawSync` and lossy 4096-pixel sampling on Node.js's main event loop with exact 32-bit dirty bounding-box diffing (`0x03` sub-rectangle packets + `0x01` full-frame fallback) and async libuv threadpool `zlib.deflateRaw`.
+- **Browser-VM Reliability & Data Safety**:
+  - Added `memoryFallbackMiB` graceful RAM downgrade on memory-constrained browsers, `onDiskError` quota/flush alerting on both Server & Browser VMs, graceful `Xorg` + `sync` + `poweroff` shutdown in Browser-VMs, and `beforeunload` / `pagehide` tab-close protection for running Browser-VMs and unsynced `/work` files.
+  - Updated Debian distro size description to ~78 MB and bumped Service Worker cache to `kernbox-shell-v22`.
+- **Desktop Fullscreen & Xorg/Openbox Session Resilience**:
+  - Cross-browser/Safari fullscreen (`requestFullscreen` + `webkitRequestFullscreen`), `fullscreenchange` key release + borderless zero-padding canvas fit + hover-revealed exit-fullscreen button, and proper WebGL2 scanout mode sizing before `drawFrame()`.
+  - Hardened Xorg launcher with `/tmp/.X11-unix/X0` readiness polling, `nohup` SIGHUP-safe backgrounding, `evdev` mouse+tablet config, and automatic Openbox crash recovery loop (`/tmp/openbox.log`).
+
 ## [0.12.6] - 2026-11-30
 
 ### Fixed

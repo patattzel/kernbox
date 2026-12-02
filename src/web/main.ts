@@ -15,6 +15,8 @@ import {
   type DistroId,
   type DistroOption,
   type EffectiveSecretSummary,
+  type EgressPolicyMode,
+  type InstanceSnapshotSummary,
   type InstanceView,
   type PublicShare,
   type SecretSummary,
@@ -32,6 +34,9 @@ import {
 import { DesktopViewController } from "./desktop-view";
 
 const DESKTOP_TAB_ID = "__desktop__";
+
+const K3S_STARTUP_PRESET =
+  "sh -c 'if ! command -v k3s >/dev/null 2>&1; then curl -sfL https://get.k3s.io | INSTALL_K3S_SKIP_ENABLE=true sh -; fi; exec k3s server --disable=traefik --write-kubeconfig-mode=644'";
 
 const BRAND_SVG = `<svg class="brand-icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <rect width="64" height="64" rx="14" fill="#0f172a"/>
@@ -84,6 +89,7 @@ interface BeforeInstallPromptEvent extends Event {
 interface AppState {
   auth: AuthStatus | null;
   limits: UserLimits | null;
+  unkernelVersion: string;
   distros: DistroOption[];
   instances: InstanceView[];
   selectedId: string | null;
@@ -109,6 +115,7 @@ interface AppState {
     | "import"
     | "reset"
     | "preview"
+    | "snapshots"
     | "rename"
     | "user-secrets"
     | "instance-secrets"
@@ -120,6 +127,7 @@ interface AppState {
   userSecrets: SecretSummary[];
   instanceSecrets: EffectiveSecretSummary[];
   instanceShares: PublicShare[];
+  instanceSnapshots: InstanceSnapshotSummary[];
   apiTokens: ApiTokenSummary[];
   newlyCreatedToken: string | null;
   busyAction: string | null;
@@ -131,6 +139,7 @@ const defaultFont = storedFont || (window.innerWidth <= 520 ? 12 : 14);
 const state: AppState = {
   auth: null,
   limits: null,
+  unkernelVersion: "",
   distros: [],
   instances: [],
   selectedId: localStorage.getItem("kernbox:selectedId"),
@@ -154,6 +163,7 @@ const state: AppState = {
   userSecrets: [],
   instanceSecrets: [],
   instanceShares: [],
+  instanceSnapshots: [],
   apiTokens: [],
   newlyCreatedToken: null,
   busyAction: null
@@ -174,11 +184,14 @@ let activeLocalUnsub: (() => void) | null = null;
 let desktopCtrl: DesktopViewController | null = null;
 let pollTimer: number | null = null;
 
-const browserVms = new BrowserVmManager(() => {
-  if (state.auth?.authenticated) {
-    renderApp(false);
-  }
-});
+const browserVms = new BrowserVmManager(
+  () => {
+    if (state.auth?.authenticated) {
+      renderApp(false);
+    }
+  },
+  (msg, kind) => toast(msg, kind ?? "info")
+);
 
 function toast(message: string, kind: "info" | "success" | "error" = "info"): void {
   if (!toastStackEl) {
@@ -226,6 +239,7 @@ function effectiveInstance(raw: InstanceView): InstanceView {
     ...raw,
     status: rec?.status ?? "stopped",
     errorMessage: rec?.errorMessage,
+    diskError: rec?.diskError,
     terminals: browserVms.getTerminalSummaries(raw.id),
     stats: browserVms.getStats(raw.id),
     displayActive: browserVms.isDisplayActive(raw.id)
@@ -1123,6 +1137,21 @@ function renderModal(): void {
               <input type="checkbox" id="new-net" checked />
               <span>Enable internet access (via SSRF-safe proxy)</span>
             </label>
+            <div id="new-browser-only-opts" style="display:none;margin:6px 0 8px;padding:8px 10px;border-radius:8px;background:var(--bg-root);border:1px solid var(--border);">
+              <div style="font-size:11.5px;font-weight:600;color:var(--text-secondary);margin-bottom:4px;">💻 Browser Hardware &amp; Media (loaded lazily on demand)</div>
+              <label class="checkbox-row" style="margin:3px 0;">
+                <input type="checkbox" id="new-browser-gpu" />
+                <span>⚡ WebGL2 GPU / Vulkan (WebGPU) / VA-API video</span>
+              </label>
+              <label class="checkbox-row" style="margin:3px 0;">
+                <input type="checkbox" id="new-browser-audio" checked />
+                <span>🔊 Sound Card (Web Audio playback &amp; microphone)</span>
+              </label>
+              <label class="checkbox-row" style="margin:3px 0;">
+                <input type="checkbox" id="new-browser-camera" />
+                <span>📷 V4L2 Webcam (<code>/dev/video0</code>, prompted on use)</span>
+              </label>
+            </div>
             <div id="new-server-only-opts">
               <label class="checkbox-row">
                 <input type="checkbox" id="new-keepalive" />
@@ -1133,11 +1162,12 @@ function renderModal(): void {
                 <span>Auto-start after app / Cloudron restart</span>
               </label>
               <div class="field" style="margin-top:8px;">
-                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px;">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px;flex-wrap:wrap;">
                   <label for="new-startup-cmd" style="margin:0;">Startup Command (optional)</label>
-                  <div style="display:flex;gap:4px;">
+                  <div style="display:flex;gap:4px;flex-wrap:wrap;">
                     <button type="button" class="btn btn-sm" id="new-preset-bootsh" title="Run /work/boot.sh">/work/boot.sh</button>
                     <button type="button" class="btn btn-sm" id="new-preset-runner" title="Start Gitea act_runner">Gitea Runner</button>
+                    <button type="button" class="btn btn-sm" id="new-preset-k3s" title="Single-node k3s Kubernetes cluster (needs 2+ vCPUs &amp; >=1024 MiB RAM)">☸️ k3s</button>
                   </div>
                 </div>
                 <textarea id="new-startup-cmd" class="input" rows="2" placeholder="e.g. sh /work/boot.sh" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false"></textarea>
@@ -1164,6 +1194,8 @@ function renderModal(): void {
         card.classList.add("selected");
         const srvOnly = document.getElementById("new-server-only-opts");
         if (srvOnly) srvOnly.style.display = chosenCompute === "browser" ? "none" : "block";
+        const brwOnly = document.getElementById("new-browser-only-opts");
+        if (brwOnly) brwOnly.style.display = chosenCompute === "browser" ? "block" : "none";
       });
     });
 
@@ -1172,6 +1204,8 @@ function renderModal(): void {
         chosenDistro = card.dataset.distro as DistroId;
         layer!.querySelectorAll(".distro-card").forEach((c) => c.classList.remove("selected"));
         card.classList.add("selected");
+        const gpuCb = document.getElementById("new-browser-gpu") as HTMLInputElement | null;
+        if (gpuCb && chosenDistro === "debian") gpuCb.checked = true;
       });
     });
 
@@ -1198,6 +1232,20 @@ function renderModal(): void {
       (document.getElementById("new-keepalive") as HTMLInputElement).checked = true;
       (document.getElementById("new-autostart-boot") as HTMLInputElement).checked = true;
     });
+    layer.querySelector("#new-preset-k3s")?.addEventListener("click", () => {
+      (document.getElementById("new-startup-cmd") as HTMLTextAreaElement).value = K3S_STARTUP_PRESET;
+      (document.getElementById("new-keepalive") as HTMLInputElement).checked = true;
+      const memSel = document.getElementById("new-mem") as HTMLSelectElement | null;
+      if (memSel && Number(memSel.value) < 1024) {
+        const target = memOptions.find((m) => m >= 1024) ?? memOptions[memOptions.length - 1];
+        if (target) memSel.value = String(target);
+      }
+      const cpuSel = document.getElementById("new-cpus") as HTMLSelectElement | null;
+      if (cpuSel && Number(cpuSel.value) < 2) {
+        const target = cpuOptions.find((c) => c >= 2);
+        if (target) cpuSel.value = String(target);
+      }
+    });
 
     layer.querySelector("#create-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -1207,6 +1255,9 @@ function renderModal(): void {
       const cpus = Number((document.getElementById("new-cpus") as HTMLSelectElement).value);
       const desktop = (document.getElementById("new-desktop") as HTMLInputElement).checked;
       const desktopSize = (document.getElementById("new-desktop-size") as HTMLSelectElement).value as DesktopSizePreset;
+      const browserGpu = (document.getElementById("new-browser-gpu") as HTMLInputElement).checked;
+      const browserAudio = (document.getElementById("new-browser-audio") as HTMLInputElement).checked;
+      const browserCamera = (document.getElementById("new-browser-camera") as HTMLInputElement).checked;
       const network = (document.getElementById("new-net") as HTMLInputElement).checked;
       const keepAlive = chosenCompute === "server" && (document.getElementById("new-keepalive") as HTMLInputElement).checked;
       const autoStartOnBoot = chosenCompute === "server" && (document.getElementById("new-autostart-boot") as HTMLInputElement).checked;
@@ -1222,6 +1273,9 @@ function renderModal(): void {
           computeMode: chosenCompute,
           desktop,
           desktopSize,
+          browserGpu,
+          browserAudio,
+          browserCamera,
           memoryMiB,
           cpus,
           network,
@@ -1565,6 +1619,21 @@ function renderModal(): void {
               <input type="checkbox" id="edit-net" ${inst.network ? "checked" : ""} />
               <span>Enable internet access (RAM/CPU/net/desktop changes apply on next start)</span>
             </label>
+            <div id="edit-browser-only-opts" style="display:${inst.computeMode === "browser" ? "block" : "none"};margin:6px 0 8px;padding:8px 10px;border-radius:8px;background:var(--bg-root);border:1px solid var(--border);">
+              <div style="font-size:11.5px;font-weight:600;color:var(--text-secondary);margin-bottom:4px;">💻 Browser Hardware &amp; Media (applies on next start)</div>
+              <label class="checkbox-row" style="margin:3px 0;">
+                <input type="checkbox" id="edit-browser-gpu" ${inst.browserGpu ? "checked" : ""} />
+                <span>⚡ WebGL2 GPU / Vulkan (WebGPU) / VA-API video</span>
+              </label>
+              <label class="checkbox-row" style="margin:3px 0;">
+                <input type="checkbox" id="edit-browser-audio" ${inst.browserAudio ? "checked" : ""} />
+                <span>🔊 Sound Card (Web Audio playback &amp; microphone)</span>
+              </label>
+              <label class="checkbox-row" style="margin:3px 0;">
+                <input type="checkbox" id="edit-browser-camera" ${inst.browserCamera ? "checked" : ""} />
+                <span>📷 V4L2 Webcam (<code>/dev/video0</code>, prompted on use)</span>
+              </label>
+            </div>
             <label class="checkbox-row">
               <input type="checkbox" id="edit-keepalive" ${inst.keepAlive ? "checked" : ""} />
               <span>Keep running — never auto-stop while idle${limits.idleTimeoutMinutes > 0 ? ` (default: ${limits.idleTimeoutMinutes}m)` : ""}</span>
@@ -1574,11 +1643,12 @@ function renderModal(): void {
               <span>Auto-start automatically after app / Cloudron restart</span>
             </label>
             <div class="field" style="margin-top:10px;">
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px;">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px;flex-wrap:wrap;">
                 <label for="edit-startup-cmd" style="margin:0;">Startup Command (runs on VM boot)</label>
-                <div style="display:flex;gap:4px;">
+                <div style="display:flex;gap:4px;flex-wrap:wrap;">
                   <button type="button" class="btn btn-sm" id="edit-preset-bootsh" title="Run /work/boot.sh">/work/boot.sh</button>
                   <button type="button" class="btn btn-sm" id="edit-preset-runner" title="Start Gitea act_runner">Gitea Runner</button>
+                  <button type="button" class="btn btn-sm" id="edit-preset-k3s" title="Single-node k3s Kubernetes cluster (needs 2+ vCPUs &amp; >=1024 MiB RAM)">☸️ k3s</button>
                 </div>
               </div>
               <textarea id="edit-startup-cmd" class="input" rows="2" placeholder="e.g. sh /work/boot.sh or cd /work/runner && ./act_runner daemon" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false">${escapeHtml(inst.startupCommand || "")}</textarea>
@@ -1586,7 +1656,27 @@ function renderModal(): void {
                 Runs in <code>/work</code> inside a dedicated <strong>⚡ Startup</strong> tab on every start &amp; auto-boot.
               </div>
             </div>
-            <details style="margin-top:12px;border-top:1px solid var(--border);padding-top:10px;" ${inst.tailscale?.enabled ? "open" : ""}>
+            <details style="margin-top:12px;border-top:1px solid var(--border);padding-top:10px;" ${inst.egressPolicy && inst.egressPolicy.mode !== "allow-all" ? "open" : ""}>
+              <summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--text-secondary);">🛡️ Outbound Domain Egress Policy${inst.egressPolicy && inst.egressPolicy.mode !== "allow-all" ? ` (${escapeHtml(inst.egressPolicy.mode)} · ${inst.egressPolicy.domains.length})` : ""}</summary>
+              <div style="margin-top:8px;">
+                <div class="field" style="margin-bottom:8px;">
+                  <label for="edit-egress-mode">Filter Mode (takes effect live — no reboot needed)</label>
+                  <select id="edit-egress-mode" class="input">
+                    <option value="allow-all" ${!inst.egressPolicy || inst.egressPolicy.mode === "allow-all" ? "selected" : ""}>Allow all public internet (SSRF-safe default)</option>
+                    <option value="allowlist" ${inst.egressPolicy?.mode === "allowlist" ? "selected" : ""}>Allowlist only (block everything except listed domains)</option>
+                    <option value="denylist" ${inst.egressPolicy?.mode === "denylist" ? "selected" : ""}>Denylist (block listed domains, allow rest)</option>
+                  </select>
+                </div>
+                <div class="field" style="margin-bottom:4px;">
+                  <label for="edit-egress-domains">Domains (one per line or comma-separated; supports <code>*.example.com</code>)</label>
+                  <textarea id="edit-egress-domains" class="input" rows="3" placeholder="github.com&#10;*.npmjs.org&#10;dl-cdn.alpinelinux.org" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false">${escapeHtml((inst.egressPolicy?.domains || []).join("\n"))}</textarea>
+                </div>
+                <div style="font-size:11.5px;color:var(--text-muted);">
+                  Private inter-VM mesh (<code>*.kernbox.local</code>) remains reachable; private/metadata IPs are always blocked.
+                </div>
+              </div>
+            </details>
+            <details style="margin-top:10px;border-top:1px solid var(--border);padding-top:10px;" ${inst.tailscale?.enabled ? "open" : ""}>
               <summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--text-secondary);">🌐 Tailscale / Headscale Mesh VPN${inst.tailscale?.enabled ? " (Enabled)" : ""}</summary>
               <div style="margin-top:8px;">
                 ${
@@ -1707,6 +1797,8 @@ function renderModal(): void {
         editComputeMode = (card.dataset.editCompute as ComputeMode) || "server";
         layer!.querySelectorAll("[data-edit-compute]").forEach((c) => c.classList.remove("selected"));
         card.classList.add("selected");
+        const brwOnly = document.getElementById("edit-browser-only-opts");
+        if (brwOnly) brwOnly.style.display = editComputeMode === "browser" ? "block" : "none";
       });
     });
     layer.querySelector("#modal-cancel")?.addEventListener("click", () => {
@@ -1773,6 +1865,20 @@ function renderModal(): void {
       (document.getElementById("edit-keepalive") as HTMLInputElement).checked = true;
       (document.getElementById("edit-autostart-boot") as HTMLInputElement).checked = true;
     });
+    layer.querySelector("#edit-preset-k3s")?.addEventListener("click", () => {
+      (document.getElementById("edit-startup-cmd") as HTMLTextAreaElement).value = K3S_STARTUP_PRESET;
+      (document.getElementById("edit-keepalive") as HTMLInputElement).checked = true;
+      const memSel = document.getElementById("edit-mem") as HTMLSelectElement | null;
+      if (memSel && Number(memSel.value) < 1024) {
+        const target = memOptions.find((m) => m >= 1024) ?? memOptions[memOptions.length - 1];
+        if (target) memSel.value = String(target);
+      }
+      const cpuSel = document.getElementById("edit-cpus") as HTMLSelectElement | null;
+      if (cpuSel && Number(cpuSel.value) < 2) {
+        const target = cpuOptions.find((c) => c >= 2);
+        if (target) cpuSel.value = String(target);
+      }
+    });
     layer.querySelector("#rename-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       const name = (document.getElementById("edit-name") as HTMLInputElement).value.trim();
@@ -1780,7 +1886,16 @@ function renderModal(): void {
       const cpus = Number((document.getElementById("edit-cpus") as HTMLSelectElement).value);
       const desktop = (document.getElementById("edit-desktop") as HTMLInputElement).checked;
       const desktopSize = (document.getElementById("edit-desktop-size") as HTMLSelectElement).value as DesktopSizePreset;
+      const browserGpu = (document.getElementById("edit-browser-gpu") as HTMLInputElement).checked;
+      const browserAudio = (document.getElementById("edit-browser-audio") as HTMLInputElement).checked;
+      const browserCamera = (document.getElementById("edit-browser-camera") as HTMLInputElement).checked;
       const network = (document.getElementById("edit-net") as HTMLInputElement).checked;
+      const egressMode = (document.getElementById("edit-egress-mode") as HTMLSelectElement).value as EgressPolicyMode;
+      const rawEgressDomains = (document.getElementById("edit-egress-domains") as HTMLTextAreaElement).value;
+      const egressDomains = rawEgressDomains
+        .split(/[\n,\s]+/)
+        .map((s) => s.trim())
+        .filter(Boolean);
       const keepAlive = (document.getElementById("edit-keepalive") as HTMLInputElement).checked;
       const autoStartOnBoot = (document.getElementById("edit-autostart-boot") as HTMLInputElement).checked;
       const startupCommand = (document.getElementById("edit-startup-cmd") as HTMLTextAreaElement).value.trim();
@@ -1810,9 +1925,13 @@ function renderModal(): void {
           computeMode: editComputeMode,
           desktop,
           desktopSize,
+          browserGpu,
+          browserAudio,
+          browserCamera,
           memoryMiB,
           cpus,
           network,
+          egressPolicy: { mode: egressMode, domains: egressDomains },
           keepAlive,
           autoStartOnBoot,
           startupCommand,
@@ -1828,6 +1947,143 @@ function renderModal(): void {
       } catch (err) {
         toast(err instanceof Error ? err.message : String(err), "error");
       }
+    });
+  } else if (state.modal === "snapshots" && inst) {
+    const isServer = inst.computeMode !== "browser";
+    const isRunning = inst.status === "running";
+    const maxSnaps = state.limits?.maxSnapshotsPerInstance ?? 8;
+    const rowsHtml =
+      state.instanceSnapshots.length === 0
+        ? `<div style="padding:16px;color:var(--text-muted);text-align:center;font-size:12.5px;">No checkpoints saved yet. Capture a live RAM + disk snapshot while the VM is running to roll back or resume instantaneously later.</div>`
+        : state.instanceSnapshots
+            .map((s) => {
+              const dt = new Date(s.createdAt).toLocaleString();
+              return `
+                <div class="secret-row">
+                  <div style="min-width:0;flex:1;">
+                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                      <strong style="font-size:13px;">${escapeHtml(s.name)}</strong>
+                      <span class="badge ${s.compatible ? "badge-alpine" : "badge-muted"}">${s.compatible ? "Ready" : "Kernel mismatch"}</span>
+                      <span style="font-size:11px;color:var(--text-muted);font-family:var(--font-mono);">${formatBytes(s.sizeBytes)}</span>
+                    </div>
+                    <div style="font-size:11px;color:var(--text-muted);margin-top:2px;">
+                      ${escapeHtml(dt)} · ${s.cpus} vCPU · ${s.memoryMiB} MiB · RAM ${formatBytes(s.ramSnapBytes)} + Disk ${formatBytes(s.diskSnapBytes)}
+                    </div>
+                  </div>
+                  <div style="display:flex;gap:6px;flex-shrink:0;">
+                    <button type="button" class="btn btn-primary btn-sm" data-snap-restore="${escapeHtml(s.id)}" ${!s.compatible ? "disabled" : ""} title="Restore VM RAM &amp; OS overlay to this checkpoint">⚡ Restore</button>
+                    <button type="button" class="btn btn-sm" data-snap-delete="${escapeHtml(s.id)}" title="Delete snapshot">✕</button>
+                  </div>
+                </div>
+              `;
+            })
+            .join("");
+
+    layer.innerHTML = `
+      <div class="modal-backdrop" id="modal-backdrop">
+        <div class="modal modal-wide">
+          <h3>📸 VM Snapshots — ${escapeHtml(inst.name)}</h3>
+          <p class="modal-subtitle">
+            Freeze &amp; checkpoint a running Server-VM's exact RAM and <code>ext4</code> OS overlay (${state.instanceSnapshots.length}/${maxSnaps}). Ideal for instant rollbacks before risky installs or AI agent runs. Snapshots stay private on the server and are never exported.
+          </p>
+          ${
+            !isServer
+              ? `<div style="padding:12px;border-radius:8px;background:var(--bg-root);border:1px solid var(--border);font-size:12.5px;color:var(--text-secondary);margin-bottom:12px;">
+                   Snapshots are available for <strong>☁️ Server-Compute</strong> instances. Switch compute mode to Server in Settings to use checkpoints.
+                 </div>`
+              : `<form id="snapshot-create-form" style="margin-bottom:14px;padding:10px 12px;border-radius:10px;background:var(--bg-root);border:1px solid var(--border);">
+                   <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                     <input id="snap-name" class="input" type="text" maxlength="48" placeholder="Checkpoint name (e.g. clean-install, before-upgrade)" style="flex:1;min-width:180px;" ${!isRunning ? "disabled" : ""} />
+                     <button type="submit" class="btn btn-primary btn-sm" id="snap-create-btn" ${!isRunning ? "disabled" : ""}>📸 Capture Snapshot</button>
+                   </div>
+                   <label class="checkbox-row" style="margin:8px 0 0;font-size:12px;">
+                     <input type="checkbox" id="snap-stop-after" ${!isRunning ? "disabled" : ""} />
+                     <span>Suspend / stop VM immediately after saving snapshot</span>
+                   </label>
+                   ${!isRunning ? `<div style="font-size:11.5px;color:var(--text-muted);margin-top:6px;">Start the instance first to capture a live checkpoint (you can still restore any existing snapshot below).</div>` : ""}
+                 </form>`
+          }
+          <div style="max-height:300px;overflow-y:auto;border:1px solid var(--border);border-radius:10px;padding:4px 10px;">
+            ${rowsHtml}
+          </div>
+          <div class="modal-actions">
+            <button type="button" class="btn" id="modal-cancel">Close</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    layer.querySelector("#modal-cancel")?.addEventListener("click", () => {
+      state.modal = null;
+      renderModal();
+    });
+
+    layer.querySelector("#snapshot-create-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const btn = document.getElementById("snap-create-btn") as HTMLButtonElement | null;
+      const nameInput = document.getElementById("snap-name") as HTMLInputElement | null;
+      const stopAfter = (document.getElementById("snap-stop-after") as HTMLInputElement | null)?.checked === true;
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Capturing...";
+      }
+      try {
+        const { snapshot } = await api.createSnapshot(inst.id, {
+          name: nameInput?.value.trim() || undefined,
+          stopAfter
+        });
+        state.instanceSnapshots = (await api.listSnapshots(inst.id)).snapshots;
+        await refreshInstances(false);
+        renderModal();
+        toast(`Saved snapshot "${snapshot.name}" (${formatBytes(snapshot.sizeBytes)})`, "success");
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), "error");
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = "📸 Capture Snapshot";
+        }
+      }
+    });
+
+    layer.querySelectorAll<HTMLButtonElement>("[data-snap-restore]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const snapId = btn.dataset.snapRestore!;
+        if (!window.confirm("Restore this snapshot? Unsaved RAM & OS overlay changes since the snapshot will be rolled back (/work files are kept).")) {
+          return;
+        }
+        btn.disabled = true;
+        btn.textContent = "Restoring...";
+        try {
+          disconnectWs();
+          await api.restoreSnapshot(inst.id, snapId);
+          state.modal = null;
+          state.activeTabId = inst.desktop ? DESKTOP_TAB_ID : "default";
+          renderModal();
+          await refreshInstances(true);
+          toast("Snapshot restored & resumed!", "success");
+        } catch (err) {
+          toast(err instanceof Error ? err.message : String(err), "error");
+          btn.disabled = false;
+          btn.textContent = "⚡ Restore";
+        }
+      });
+    });
+
+    layer.querySelectorAll<HTMLButtonElement>("[data-snap-delete]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const snapId = btn.dataset.snapDelete!;
+        btn.disabled = true;
+        try {
+          await api.deleteSnapshot(inst.id, snapId);
+          state.instanceSnapshots = (await api.listSnapshots(inst.id)).snapshots;
+          await refreshInstances(false);
+          renderModal();
+          toast("Snapshot deleted", "info");
+        } catch (err) {
+          toast(err instanceof Error ? err.message : String(err), "error");
+          btn.disabled = false;
+        }
+      });
     });
   } else if (state.modal === "user-secrets" || (state.modal === "instance-secrets" && inst)) {
     const isInstanceScope = state.modal === "instance-secrets" && inst !== null;
@@ -2286,6 +2542,7 @@ function renderModal(): void {
           </div>
           <div class="action-sheet-list">
             ${isRunning ? `<button class="action-sheet-btn" id="ma-restart"><span>Restart Instance</span><span>↻</span></button>` : ""}
+            ${inst.computeMode !== "browser" ? `<button class="action-sheet-btn" id="ma-snapshots"><span>VM Snapshots${inst.snapshotCount > 0 ? ` (${inst.snapshotCount})` : ""}</span><span>📸</span></button>` : ""}
             <button class="action-sheet-btn" id="ma-preview"><span>Preview &amp; Public Share${inst.publicShareCount > 0 ? ` (${inst.publicShareCount})` : ""}</span><span>🌐</span></button>
             <button class="action-sheet-btn" id="ma-secrets"><span>Secrets Vault${inst.secretCount > 0 ? ` (${inst.secretCount})` : ""}</span><span>🔑</span></button>
             <button class="action-sheet-btn" id="ma-snippets"><span>Quick Snippets</span><span>⚡</span></button>
@@ -2311,6 +2568,15 @@ function renderModal(): void {
     layer.querySelector("#ma-restart")?.addEventListener("click", () => {
       closeSheet();
       void handleRestart(inst.id);
+    });
+    layer.querySelector("#ma-snapshots")?.addEventListener("click", async () => {
+      try {
+        state.instanceSnapshots = (await api.listSnapshots(inst.id)).snapshots;
+      } catch {
+        state.instanceSnapshots = [];
+      }
+      state.modal = "snapshots";
+      renderModal();
     });
     layer.querySelector("#ma-preview")?.addEventListener("click", async () => {
       try {
@@ -2916,6 +3182,9 @@ function renderApp(connectIfRunning: boolean): void {
         ${inst.keepAlive ? `<span class="flag-chip accent" title="Keep running (idle auto-stop disabled)">∞</span>` : ""}
         ${inst.autoStartOnBoot ? `<span class="flag-chip green" title="Auto-starts on Cloudron/app restart">↻</span>` : ""}
         ${inst.startupCommand ? `<span class="flag-chip" title="Startup command: ${escapeHtml(inst.startupCommand)}">⚡</span>` : ""}
+        ${inst.egressPolicy && inst.egressPolicy.mode !== "allow-all" ? `<span class="flag-chip purple" title="Outbound egress ${escapeHtml(inst.egressPolicy.mode)} (${inst.egressPolicy.domains.length} rule(s))">🛡️ ${escapeHtml(inst.egressPolicy.mode === "allowlist" ? "Allow" : "Deny")}</span>` : ""}
+        ${inst.snapshotCount > 0 ? `<button type="button" class="flag-chip accent" id="chip-snapshots" style="border:none;cursor:pointer;" title="${inst.snapshotCount} saved VM snapshot(s) — click to manage">📸 ${inst.snapshotCount}</button>` : ""}
+        ${inst.diskError ? `<span class="flag-chip" style="background:rgba(248,113,113,0.18);color:var(--red);" title="Disk write error: ${escapeHtml(inst.diskError)}">⚠️ Disk</span>` : ""}
         ${inst.publicShareCount > 0 ? `<span class="flag-chip accent" title="${inst.publicShareCount} active public share link(s)">🌐 ${inst.publicShareCount}</span>` : ""}
         ${
           inst.tailscaleStatus?.authURL && inst.tailscaleStatus.state === "needs-login"
@@ -2961,6 +3230,7 @@ function renderApp(connectIfRunning: boolean): void {
           state.moreMenuOpen
             ? `<div class="dropdown-menu" id="desktop-more-menu">
                  ${isRunning ? `<button class="dropdown-item" id="dm-restart" ${isBusy ? "disabled" : ""}><span>↻ Restart Instance</span></button>` : ""}
+                 ${inst.computeMode !== "browser" ? `<button class="dropdown-item" id="dm-snapshots"><span>📸 Snapshots</span>${inst.snapshotCount > 0 ? `<span class="dropdown-hint">${inst.snapshotCount}</span>` : `<span class="dropdown-hint">RAM+Disk</span>`}</button>` : ""}
                  <button class="dropdown-item" id="dm-settings" ${isBusy ? "disabled" : ""}><span>⚙ Settings</span><span class="dropdown-hint">RAM / Boot</span></button>
                  <button class="dropdown-item" id="dm-secrets"><span>🔑 Instance Secrets</span>${inst.secretCount > 0 ? `<span class="dropdown-hint">${inst.secretCount}</span>` : ""}</button>
                  <div class="dropdown-sep"></div>
@@ -3014,6 +3284,19 @@ function renderApp(connectIfRunning: boolean): void {
     state.moreMenuOpen = false;
     void handleRestart(inst.id);
   });
+  const openSnapshotsModal = async () => {
+    state.moreMenuOpen = false;
+    try {
+      state.instanceSnapshots = (await api.listSnapshots(inst.id)).snapshots;
+    } catch {
+      state.instanceSnapshots = [];
+    }
+    state.modal = "snapshots";
+    renderApp(false);
+    renderModal();
+  };
+  document.getElementById("dm-snapshots")?.addEventListener("click", () => void openSnapshotsModal());
+  document.getElementById("chip-snapshots")?.addEventListener("click", () => void openSnapshotsModal());
   document.getElementById("dm-clone")?.addEventListener("click", () => {
     state.moreMenuOpen = false;
     void handleClone(inst.id);
@@ -3265,6 +3548,10 @@ async function bootstrapAuthenticated(): Promise<void> {
   }
   const me = await api.me();
   state.limits = me.limits;
+  if (me.unkernelVersion) {
+    state.unkernelVersion = me.unkernelVersion;
+    browserVms.setUnkernelVersion(me.unkernelVersion);
+  }
   await refreshInstances(true);
   if (state.filesOpen) void refreshFiles();
 
@@ -3343,6 +3630,16 @@ function setupMobileViewportAndPwa(): void {
 
 async function init(): Promise<void> {
   setupMobileViewportAndPwa();
+  window.addEventListener("beforeunload", (e) => {
+    if (browserVms.hasActiveOrDirtyVms()) {
+      browserVms.flushAllDirtyWorkBestEffort();
+      e.preventDefault();
+      e.returnValue = "";
+    }
+  });
+  window.addEventListener("pagehide", () => {
+    browserVms.flushAllDirtyWorkBestEffort();
+  });
   document.addEventListener("click", (e) => {
     if (state.moreMenuOpen && !(e.target as HTMLElement | null)?.closest(".more-menu-wrap")) {
       state.moreMenuOpen = false;

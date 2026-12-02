@@ -46,6 +46,7 @@ export class DesktopViewController {
   private idleEl: HTMLElement | null = null;
   private kbdSelect: HTMLSelectElement | null = null;
   private pasteCleanup: (() => void) | null = null;
+  private fullscreenCleanup: (() => void) | null = null;
   private ws: WebSocket | null = null;
   private rafId: number | null = null;
   private frameCount = 0;
@@ -82,8 +83,13 @@ export class DesktopViewController {
 
     const modeBadge =
       inst.computeMode === "browser"
-        ? `<span class="flag-chip purple">💻 Local 60 FPS</span>`
+        ? `<span class="flag-chip purple">💻 Local 60 FPS</span>${inst.browserGpu ? `<span class="flag-chip accent" title="WebGL2 / Vulkan / VA-API GPU enabled">⚡ GPU</span>` : ""}`
         : `<span class="flag-chip accent">☁️ Server Stream</span>`;
+
+    const audioBtnHtml =
+      inst.computeMode === "browser" && inst.browserAudio
+        ? `<button type="button" class="btn btn-sm" id="desktop-btn-audio" title="Toggle / resume guest Web Audio">🔊 Audio</button>`
+        : "";
 
     const isBase = inst.distro === "base";
     const layoutOptionsHtml = DESKTOP_KEYBOARD_LAYOUTS.map(
@@ -97,6 +103,7 @@ export class DesktopViewController {
           <span class="desktop-meta" id="desktop-status-text">Waiting for /dev/fb0 (${inst.desktopSize})…</span>
         </div>
         <div class="desktop-toolbar-actions">
+          ${audioBtnHtml}
           ${
             !isBase
               ? `<select id="desktop-kbd-select" class="input" style="width:auto;padding:3px 7px;font-size:11.5px;height:26px;" title="Desktop keyboard layout (auto-detected)">${layoutOptionsHtml}</select>
@@ -110,6 +117,7 @@ export class DesktopViewController {
         </div>
       </div>
       <div class="desktop-canvas-wrap" id="desktop-canvas-wrap">
+        <button type="button" class="btn btn-sm desktop-fs-exit" id="desktop-btn-fs-exit" title="Exit fullscreen (Esc)">✕ Exit Fullscreen</button>
         <canvas id="desktop-canvas" class="desktop-canvas" tabindex="0" width="1024" height="640"></canvas>
         <div class="desktop-idle-overlay" id="desktop-idle-overlay">
           <div class="desktop-idle-card">
@@ -135,7 +143,7 @@ export class DesktopViewController {
               ${
                 inst.computeMode === "browser"
                   ? "Running locally on your device CPU & RAM — 0% Cloudron server load."
-                  : "Streaming compressed framebuffer deltas over WebSocket from Cloudron."
+                  : "Streaming async dirty-rect framebuffer updates over WebSocket from Cloudron."
               }
             </div>
           </div>
@@ -149,6 +157,33 @@ export class DesktopViewController {
     this.statusEl = this.hostEl.querySelector("#desktop-status-text");
     this.idleEl = this.hostEl.querySelector("#desktop-idle-overlay");
     this.kbdSelect = this.hostEl.querySelector("#desktop-kbd-select") as HTMLSelectElement | null;
+
+    const audioBtn = this.hostEl.querySelector("#desktop-btn-audio") as HTMLButtonElement | null;
+    const syncAudioBtn = () => {
+      if (!audioBtn) return;
+      const info = this.browserVms.getAudioInfo(inst.id);
+      if (info.state === "waiting") {
+        audioBtn.textContent = "🔊 Enable Audio";
+        audioBtn.classList.add("btn-primary");
+      } else if (info.muted) {
+        audioBtn.textContent = "🔇 Muted";
+        audioBtn.classList.remove("btn-primary");
+      } else {
+        audioBtn.textContent = info.playing ? "🔊 Playing" : "🔊 Audio";
+        audioBtn.classList.remove("btn-primary");
+      }
+    };
+    audioBtn?.addEventListener("click", () => {
+      const info = this.browserVms.getAudioInfo(inst.id);
+      if (info.state === "waiting") {
+        this.browserVms.resumeAudio(inst.id);
+      } else {
+        this.browserVms.toggleAudioMute(inst.id);
+      }
+      syncAudioBtn();
+      this.canvas?.focus();
+    });
+    syncAudioBtn();
 
     this.wrapObserver = new ResizeObserver(() => this.fitCanvasSize());
     this.wrapObserver.observe(this.wrapEl);
@@ -200,21 +235,65 @@ export class DesktopViewController {
       this.sendReleaseAll();
       this.canvas?.focus();
     });
-    this.hostEl.querySelector("#desktop-btn-fullscreen")?.addEventListener("click", () => {
-      const wrap = this.hostEl.querySelector("#desktop-canvas-wrap") as HTMLElement | null;
-      if (!wrap) return;
-      if (document.fullscreenElement) {
+
+    const fsBtn = this.hostEl.querySelector("#desktop-btn-fullscreen") as HTMLButtonElement | null;
+    const fsExitBtn = this.hostEl.querySelector("#desktop-btn-fs-exit") as HTMLButtonElement | null;
+    const getFsElement = (): Element | null =>
+      document.fullscreenElement ??
+      (document as Document & { webkitFullscreenElement?: Element | null }).webkitFullscreenElement ??
+      null;
+    const exitFs = (): void => {
+      const doc = document as Document & { webkitExitFullscreen?: () => Promise<void> | void };
+      if (typeof document.exitFullscreen === "function") {
         void document.exitFullscreen().catch(() => {});
-      } else {
-        void wrap.requestFullscreen?.().catch(() => {});
+      } else if (typeof doc.webkitExitFullscreen === "function") {
+        void Promise.resolve(doc.webkitExitFullscreen()).catch(() => {});
+      }
+    };
+    const toggleFullscreen = (): void => {
+      const wrap = this.wrapEl as (HTMLElement & { webkitRequestFullscreen?: () => Promise<void> | void }) | null;
+      if (!wrap) return;
+      this.sendReleaseAll();
+      if (getFsElement()) {
+        exitFs();
+      } else if (typeof wrap.requestFullscreen === "function") {
+        void wrap.requestFullscreen().catch(() => {});
+      } else if (typeof wrap.webkitRequestFullscreen === "function") {
+        void Promise.resolve(wrap.webkitRequestFullscreen()).catch(() => {});
       }
       this.canvas?.focus();
+    };
+    const onFullscreenChange = (): void => {
+      const active = getFsElement() === this.wrapEl;
+      if (this.wrapEl) {
+        this.wrapEl.classList.toggle("is-fullscreen", active);
+      }
+      if (fsBtn) {
+        fsBtn.textContent = active ? "⤢" : "⛶";
+        fsBtn.title = active ? "Exit fullscreen" : "Fullscreen desktop";
+      }
+      this.sendReleaseAll();
+      this.fitCanvasSize();
+      requestAnimationFrame(() => this.fitCanvasSize());
+      this.canvas?.focus();
+    };
+    fsBtn?.addEventListener("click", toggleFullscreen);
+    fsExitBtn?.addEventListener("click", () => {
+      this.sendReleaseAll();
+      exitFs();
+      this.canvas?.focus();
     });
+    document.addEventListener("fullscreenchange", onFullscreenChange);
+    document.addEventListener("webkitfullscreenchange", onFullscreenChange);
+    this.fullscreenCleanup = () => {
+      document.removeEventListener("fullscreenchange", onFullscreenChange);
+      document.removeEventListener("webkitfullscreenchange", onFullscreenChange);
+    };
 
     this.bindInputListeners(this.canvas);
 
     if (inst.computeMode === "browser") {
-      this.startLocalLoop(inst.id);
+      this.startLocalLoop(inst.id, syncAudioBtn);
     } else {
       this.connectServerDisplayWs(inst.id);
     }
@@ -232,6 +311,10 @@ export class DesktopViewController {
     if (this.pasteCleanup) {
       this.pasteCleanup();
       this.pasteCleanup = null;
+    }
+    if (this.fullscreenCleanup) {
+      this.fullscreenCleanup();
+      this.fullscreenCleanup = null;
     }
     if (this.ws) {
       this.ws.onclose = null;
@@ -288,12 +371,27 @@ export class DesktopViewController {
     if (!this.canvas || !this.wrapEl) return;
     const fw = this.fbWidth || this.canvas.width || 1024;
     const fh = this.fbHeight || this.canvas.height || 640;
-    const pad = 16;
+    const inFullscreen = this.wrapEl.classList.contains("is-fullscreen");
+    const pad = inFullscreen ? 0 : 16;
     const availW = Math.max(160, this.wrapEl.clientWidth - pad);
     const availH = Math.max(120, this.wrapEl.clientHeight - pad);
     const scale = Math.min(availW / fw, availH / fh);
     this.canvas.style.width = `${Math.max(1, Math.floor(fw * scale))}px`;
     this.canvas.style.height = `${Math.max(1, Math.floor(fh * scale))}px`;
+  }
+
+  private recordDrawnFrame(): void {
+    this.setFbVisible(true);
+    this.frameCount += 1;
+    const now = performance.now();
+    if (now - this.lastFpsAt >= 1000) {
+      this.currentFps = Math.round((this.frameCount * 1000) / (now - this.lastFpsAt));
+      this.frameCount = 0;
+      this.lastFpsAt = now;
+      this.updateStatusText();
+    } else if (this.currentFps === 0) {
+      this.updateStatusText();
+    }
   }
 
   private drawRgba(width: number, height: number, rgba: Uint8ClampedArray): void {
@@ -316,22 +414,66 @@ export class DesktopViewController {
       height
     );
     this.ctx.putImageData(imgData, 0, 0);
-    this.setFbVisible(true);
-    this.frameCount += 1;
-    const now = performance.now();
-    if (now - this.lastFpsAt >= 1000) {
-      this.currentFps = Math.round((this.frameCount * 1000) / (now - this.lastFpsAt));
-      this.frameCount = 0;
-      this.lastFpsAt = now;
-      this.updateStatusText();
-    } else if (this.currentFps === 0) {
-      this.updateStatusText();
-    }
+    this.recordDrawnFrame();
   }
 
-  private startLocalLoop(instanceId: string): void {
+  private drawRgbaRect(fbW: number, fbH: number, x: number, y: number, w: number, h: number, rgba: Uint8ClampedArray): void {
+    if (!this.canvas || !this.ctx || w <= 0 || h <= 0) return;
+    const sizeChanged = this.canvas.width !== fbW || this.canvas.height !== fbH || this.fbWidth !== fbW || this.fbHeight !== fbH;
+    if (this.canvas.width !== fbW || this.canvas.height !== fbH) {
+      this.canvas.width = fbW;
+      this.canvas.height = fbH;
+    }
+    this.fbWidth = fbW;
+    this.fbHeight = fbH;
+    if (sizeChanged) {
+      this.fitCanvasSize();
+    }
+    const expected = w * h * 4;
+    if (rgba.byteLength < expected) return;
+    const imgData = new ImageData(
+      rgba.byteLength === expected ? (rgba as Uint8ClampedArray<ArrayBuffer>) : new Uint8ClampedArray(rgba.subarray(0, expected)),
+      w,
+      h
+    );
+    this.ctx.putImageData(imgData, x, y);
+    this.recordDrawnFrame();
+  }
+
+  private startLocalLoop(instanceId: string, syncAudioBtn?: () => void): void {
+    let audioPollTick = 0;
+    let gpuForce = true;
     const tick = () => {
       if (this.activeInstanceId !== instanceId || this.activeMode !== "browser") return;
+      if (syncAudioBtn && ++audioPollTick % 30 === 0) {
+        syncAudioBtn();
+      }
+      if (this.ctx && this.canvas) {
+        const mode = this.browserVms.getDisplayMode(instanceId);
+        if (mode && (this.canvas.width !== mode.width || this.canvas.height !== mode.height)) {
+          this.canvas.width = mode.width;
+          this.canvas.height = mode.height;
+          this.fbWidth = mode.width;
+          this.fbHeight = mode.height;
+          this.fitCanvasSize();
+          gpuForce = true;
+        }
+        const gpuDrawn = this.browserVms.drawGpuFrame(instanceId, this.ctx, gpuForce);
+        if (gpuDrawn !== null) {
+          if (gpuDrawn) gpuForce = false;
+          if (mode && (this.fbWidth !== mode.width || this.fbHeight !== mode.height)) {
+            this.fbWidth = mode.width;
+            this.fbHeight = mode.height;
+            this.fitCanvasSize();
+          }
+          if (gpuDrawn || !this.isActiveFb) {
+            this.recordDrawnFrame();
+          }
+          this.rafId = requestAnimationFrame(tick);
+          return;
+        }
+        gpuForce = true;
+      }
       const frame = this.browserVms.getFrame(instanceId);
       if (frame && frame.width > 0 && frame.height > 0) {
         this.drawRgba(frame.width, frame.height, frame.data);
@@ -407,6 +549,26 @@ export class DesktopViewController {
           .then((raw) => {
             if (this.ws === ws) {
               this.drawRgba(w, h, new Uint8ClampedArray(raw.buffer, raw.byteOffset, raw.byteLength));
+            }
+          })
+          .catch(() => {})
+          .finally(() => {
+            this.decoding = false;
+          });
+      } else if (kind === 0x03 && buf.byteLength >= 13 && !this.decoding) {
+        const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
+        const fbW = dv.getUint16(1, true);
+        const fbH = dv.getUint16(3, true);
+        const x = dv.getUint16(5, true);
+        const y = dv.getUint16(7, true);
+        const w = dv.getUint16(9, true);
+        const h = dv.getUint16(11, true);
+        const compressed = buf.subarray(13);
+        this.decoding = true;
+        void inflateRaw(compressed)
+          .then((raw) => {
+            if (this.ws === ws) {
+              this.drawRgbaRect(fbW, fbH, x, y, w, h, new Uint8ClampedArray(raw.buffer, raw.byteOffset, raw.byteLength));
             }
           })
           .catch(() => {})

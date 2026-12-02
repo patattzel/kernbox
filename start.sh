@@ -22,9 +22,10 @@ export MAX_CPUS_PER_INSTANCE=4
 # Automatically stop idle VMs (minutes with no active terminal connections; 0 disables)
 export IDLE_TIMEOUT_MINUTES=30
 
-# Maximum file upload size into /work (MiB) and instance archive import size (MiB)
+# Maximum file upload size into /work (MiB), archive import size (MiB), and snapshots per instance
 export MAX_UPLOAD_MB=50
 export MAX_IMPORT_MB=500
+export MAX_SNAPSHOTS_PER_INSTANCE=8
 
 # Block private/loopback/Cloudron-internal IPs from guest outbound networking (recommended: false)
 export ALLOW_PRIVATE_NETWORK=false

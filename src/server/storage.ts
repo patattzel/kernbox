@@ -6,11 +6,13 @@ import type {
   ComputeMode,
   DesktopSizePreset,
   DistroId,
+  InstanceEgressPolicy,
   InstanceMeta,
   InstanceNetBirdConfig,
   InstanceTailscaleConfig,
   WorkFileEntry
 } from "./types.js";
+import { sanitizeEgressPolicy } from "./egress-policy.js";
 import { sanitizeNetBirdConfig } from "./netbird-store.js";
 import { sanitizeTailscaleConfig } from "./tailscale-store.js";
 
@@ -159,6 +161,10 @@ export class InstanceStorage {
             computeMode: sanitizeComputeMode(parsed.computeMode),
             desktop: Boolean(parsed.desktop),
             desktopSize: sanitizeDesktopSize(parsed.desktopSize),
+            browserGpu: parsed.browserGpu !== undefined ? Boolean(parsed.browserGpu) : parsed.distro === "debian",
+            browserAudio: parsed.browserAudio !== undefined ? Boolean(parsed.browserAudio) : Boolean(parsed.desktop),
+            browserCamera: Boolean(parsed.browserCamera),
+            egressPolicy: sanitizeEgressPolicy(parsed.egressPolicy),
             keepAlive: Boolean(parsed.keepAlive),
             autoStartOnBoot: Boolean(parsed.autoStartOnBoot),
             startupCommand: typeof parsed.startupCommand === "string" ? parsed.startupCommand : "",
@@ -185,6 +191,10 @@ export class InstanceStorage {
         computeMode: sanitizeComputeMode(parsed.computeMode),
         desktop: Boolean(parsed.desktop),
         desktopSize: sanitizeDesktopSize(parsed.desktopSize),
+        browserGpu: parsed.browserGpu !== undefined ? Boolean(parsed.browserGpu) : parsed.distro === "debian",
+        browserAudio: parsed.browserAudio !== undefined ? Boolean(parsed.browserAudio) : Boolean(parsed.desktop),
+        browserCamera: Boolean(parsed.browserCamera),
+        egressPolicy: sanitizeEgressPolicy(parsed.egressPolicy),
         keepAlive: Boolean(parsed.keepAlive),
         autoStartOnBoot: Boolean(parsed.autoStartOnBoot),
         startupCommand: typeof parsed.startupCommand === "string" ? parsed.startupCommand : "",
@@ -248,9 +258,13 @@ export class InstanceStorage {
     computeMode?: ComputeMode;
     desktop?: boolean;
     desktopSize?: DesktopSizePreset;
+    browserGpu?: boolean;
+    browserAudio?: boolean;
+    browserCamera?: boolean;
     memoryMiB: number;
     cpus: number;
     network: boolean;
+    egressPolicy?: Partial<InstanceEgressPolicy>;
     keepAlive?: boolean;
     autoStartOnBoot?: boolean;
     startupCommand?: string;
@@ -259,17 +273,22 @@ export class InstanceStorage {
   }): Promise<InstanceMeta> {
     const now = new Date().toISOString();
     const id = generateInstanceId(params.name);
+    const desktop = Boolean(params.desktop);
     const meta: InstanceMeta = {
       id,
       userId: params.userId,
       name: params.name,
       distro: params.distro,
       computeMode: sanitizeComputeMode(params.computeMode),
-      desktop: Boolean(params.desktop),
+      desktop,
       desktopSize: sanitizeDesktopSize(params.desktopSize),
+      browserGpu: params.browserGpu !== undefined ? Boolean(params.browserGpu) : params.distro === "debian",
+      browserAudio: params.browserAudio !== undefined ? Boolean(params.browserAudio) : desktop,
+      browserCamera: Boolean(params.browserCamera),
       memoryMiB: params.memoryMiB,
       cpus: params.cpus,
       network: params.network,
+      egressPolicy: sanitizeEgressPolicy(params.egressPolicy),
       keepAlive: Boolean(params.keepAlive),
       autoStartOnBoot: Boolean(params.autoStartOnBoot),
       startupCommand: (params.startupCommand ?? "").trim().slice(0, 2000),

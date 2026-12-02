@@ -158,6 +158,58 @@ const MCP_TOOLS: McpToolDef[] = [
         ttlHours: { type: "number", description: "Optional expiration in hours (omit or 0 for no expiry)" }
       }
     }
+  },
+  {
+    name: "kernbox_list_snapshots",
+    description: "List saved live RAM+disk snapshots (checkpoints) for a Server-Compute Linux instance.",
+    requiredScope: "read",
+    inputSchema: {
+      type: "object",
+      required: ["instanceId"],
+      properties: {
+        instanceId: { type: "string", description: "Instance ID or unique name" }
+      }
+    }
+  },
+  {
+    name: "kernbox_create_snapshot",
+    description: "Capture a live RAM + ext4 disk checkpoint of a running Server-Compute VM so you can instantly roll back later.",
+    requiredScope: "exec",
+    inputSchema: {
+      type: "object",
+      required: ["instanceId"],
+      properties: {
+        instanceId: { type: "string", description: "Instance ID or unique name" },
+        name: { type: "string", description: "Human-readable checkpoint label (e.g. before-refactor)" },
+        stopAfter: { type: "boolean", description: "Stop/suspend the VM immediately after committing the snapshot (default false)" }
+      }
+    }
+  },
+  {
+    name: "kernbox_restore_snapshot",
+    description: "Instantly roll back and resume a Server-Compute VM to a previously saved RAM + disk checkpoint.",
+    requiredScope: "exec",
+    inputSchema: {
+      type: "object",
+      required: ["instanceId", "snapshotId"],
+      properties: {
+        instanceId: { type: "string", description: "Instance ID or unique name" },
+        snapshotId: { type: "string", description: "Snapshot ID returned by kernbox_create_snapshot or kernbox_list_snapshots" }
+      }
+    }
+  },
+  {
+    name: "kernbox_delete_snapshot",
+    description: "Delete a saved VM snapshot to reclaim disk space.",
+    requiredScope: "exec",
+    inputSchema: {
+      type: "object",
+      required: ["instanceId", "snapshotId"],
+      properties: {
+        instanceId: { type: "string" },
+        snapshotId: { type: "string" }
+      }
+    }
   }
 ];
 
@@ -370,6 +422,32 @@ async function executeMcpTool(
     const share = await shares.createShare({ userId, instanceId, port, label, ttlHours });
     const origin = req.headers.host ? `${req.protocol}://${req.headers.host}` : deps.appOrigin;
     return JSON.stringify({ share, url: `${origin}/share/${encodeURIComponent(share.token)}/` }, null, 2);
+  }
+
+  if (toolName === "kernbox_list_snapshots") {
+    const snapshots = await vmManager.listSnapshots(userId, instanceId);
+    return JSON.stringify({ snapshots }, null, 2);
+  }
+
+  if (toolName === "kernbox_create_snapshot") {
+    const name = typeof args.name === "string" ? args.name : undefined;
+    const stopAfter = args.stopAfter === true;
+    const snapshot = await vmManager.createSnapshot(userId, instanceId, { name, stopAfter });
+    return JSON.stringify({ snapshot }, null, 2);
+  }
+
+  if (toolName === "kernbox_restore_snapshot") {
+    const snapshotId = typeof args.snapshotId === "string" ? args.snapshotId.trim() : "";
+    if (!snapshotId) throw new Error("snapshotId is required");
+    const instance = await vmManager.restoreSnapshot(userId, instanceId, snapshotId);
+    return JSON.stringify({ restored: true, snapshotId, instance }, null, 2);
+  }
+
+  if (toolName === "kernbox_delete_snapshot") {
+    const snapshotId = typeof args.snapshotId === "string" ? args.snapshotId.trim() : "";
+    if (!snapshotId) throw new Error("snapshotId is required");
+    const deleted = await vmManager.deleteSnapshot(userId, instanceId, snapshotId);
+    return JSON.stringify({ deleted, snapshotId });
   }
 
   throw new Error(`Unhandled tool: ${toolName}`);

@@ -40,6 +40,29 @@ export interface UserLimits {
   defaultCpus: number;
   maxCpusPerInstance: number;
   idleTimeoutMinutes: number;
+  maxSnapshotsPerInstance: number;
+}
+
+export type EgressPolicyMode = "allow-all" | "allowlist" | "denylist";
+
+export interface InstanceEgressPolicy {
+  mode: EgressPolicyMode;
+  domains: string[];
+}
+
+export interface InstanceSnapshotSummary {
+  id: string;
+  name: string;
+  createdAt: string;
+  sizeBytes: number;
+  ramSnapBytes: number;
+  diskSnapBytes: number;
+  unkernelVersion: string;
+  compatible: boolean;
+  distro: DistroId;
+  cpus: number;
+  memoryMiB: number;
+  desktop: boolean;
 }
 
 export interface TerminalTabSummary {
@@ -112,10 +135,14 @@ export interface InstanceView {
   computeMode: ComputeMode;
   desktop: boolean;
   desktopSize: DesktopSizePreset;
+  browserGpu: boolean;
+  browserAudio: boolean;
+  browserCamera: boolean;
   displayActive?: boolean;
   memoryMiB: number;
   cpus: number;
   network: boolean;
+  egressPolicy: InstanceEgressPolicy;
   keepAlive: boolean;
   autoStartOnBoot: boolean;
   startupCommand: string;
@@ -133,10 +160,12 @@ export interface InstanceView {
   lastStartedAt: string | null;
   status: InstanceStatus;
   errorMessage?: string;
+  diskError?: string;
   diskUsageBytes: number;
   workUsageBytes: number;
   secretCount: number;
   publicShareCount: number;
+  snapshotCount: number;
   terminals: TerminalTabSummary[];
   stats?: InstanceStatsView;
 }
@@ -216,7 +245,7 @@ export const api = {
     }),
   logout: () => requestJson<{ ok: boolean; logoutUrl: string | null }>("/auth/logout", { method: "POST" }),
 
-  me: () => requestJson<{ user: AuthUser; limits: UserLimits }>("/api/me"),
+  me: () => requestJson<{ user: AuthUser; unkernelVersion?: string; limits: UserLimits }>("/api/me"),
   distros: () => requestJson<{ distros: DistroOption[] }>("/api/distros"),
   listInstances: () => requestJson<{ instances: InstanceView[] }>("/api/instances"),
   createInstance: (payload: {
@@ -225,9 +254,13 @@ export const api = {
     computeMode?: ComputeMode;
     desktop?: boolean;
     desktopSize?: DesktopSizePreset;
+    browserGpu?: boolean;
+    browserAudio?: boolean;
+    browserCamera?: boolean;
     memoryMiB: number;
     cpus: number;
     network: boolean;
+    egressPolicy?: Partial<InstanceEgressPolicy>;
     keepAlive?: boolean;
     autoStartOnBoot?: boolean;
     startupCommand?: string;
@@ -244,9 +277,13 @@ export const api = {
       computeMode?: ComputeMode;
       desktop?: boolean;
       desktopSize?: DesktopSizePreset;
+      browserGpu?: boolean;
+      browserAudio?: boolean;
+      browserCamera?: boolean;
       memoryMiB?: number;
       cpus?: number;
       network?: boolean;
+      egressPolicy?: Partial<InstanceEgressPolicy>;
       keepAlive?: boolean;
       autoStartOnBoot?: boolean;
       startupCommand?: string;
@@ -262,6 +299,23 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify(patch)
     }),
+  listSnapshots: (id: string) =>
+    requestJson<{ snapshots: InstanceSnapshotSummary[] }>(`/api/instances/${encodeURIComponent(id)}/snapshots`),
+  createSnapshot: (id: string, payload?: { name?: string; stopAfter?: boolean }) =>
+    requestJson<{ snapshot: InstanceSnapshotSummary }>(`/api/instances/${encodeURIComponent(id)}/snapshots`, {
+      method: "POST",
+      body: JSON.stringify(payload ?? {})
+    }),
+  restoreSnapshot: (id: string, snapId: string) =>
+    requestJson<{ instance: InstanceView }>(
+      `/api/instances/${encodeURIComponent(id)}/snapshots/${encodeURIComponent(snapId)}/restore`,
+      { method: "POST" }
+    ),
+  deleteSnapshot: (id: string, snapId: string) =>
+    requestJson<{ ok: boolean }>(
+      `/api/instances/${encodeURIComponent(id)}/snapshots/${encodeURIComponent(snapId)}`,
+      { method: "DELETE" }
+    ),
   resetTailscaleIdentity: (id: string) =>
     requestJson<{ instance: InstanceView }>(`/api/instances/${encodeURIComponent(id)}/tailscale/reset`, {
       method: "POST"

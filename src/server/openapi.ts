@@ -3,7 +3,7 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
     openapi: "3.1.0",
     info: {
       title: "Kernbox API",
-      version: "0.8.0",
+      version: "0.13.0",
       description:
         "Self-hosted Linux playground & code-execution sandbox API powered by unkernel on Cloudron. Authenticate using `Authorization: Bearer kbx_...` Personal Access Tokens. Path parameter `{id}` accepts either the full instance ID (e.g. `devbox-1a2b3c4d`) or a unique instance name (e.g. `devbox`)."
     },
@@ -204,6 +204,51 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
           summary: "Import a .kernbox.tar.gz archive as a new instance (scope: full)",
           parameters: [{ name: "name", in: "query", schema: { type: "string" } }],
           responses: { "201": { description: "Imported instance" } }
+        }
+      },
+      "/api/instances/{id}/snapshots": {
+        get: {
+          summary: "List live VM snapshots/checkpoints for an instance (scope: read)",
+          parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+          responses: { "200": { description: "Array of VM snapshots" } }
+        },
+        post: {
+          summary: "Capture a live RAM + disk checkpoint of a running Server-VM (scope: exec)",
+          parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+          requestBody: {
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    name: { type: "string", description: "Optional checkpoint name" },
+                    stopAfter: { type: "boolean", default: false, description: "Suspend/stop VM immediately after committing snapshot" }
+                  }
+                }
+              }
+            }
+          },
+          responses: { "201": { description: "Created snapshot metadata" } }
+        }
+      },
+      "/api/instances/{id}/snapshots/{snapId}/restore": {
+        post: {
+          summary: "Restore an instance to a saved RAM + disk snapshot (scope: exec)",
+          parameters: [
+            { name: "id", in: "path", required: true, schema: { type: "string" } },
+            { name: "snapId", in: "path", required: true, schema: { type: "string" } }
+          ],
+          responses: { "200": { description: "Restored running instance" } }
+        }
+      },
+      "/api/instances/{id}/snapshots/{snapId}": {
+        delete: {
+          summary: "Delete a saved VM snapshot (scope: exec)",
+          parameters: [
+            { name: "id", in: "path", required: true, schema: { type: "string" } },
+            { name: "snapId", in: "path", required: true, schema: { type: "string" } }
+          ],
+          responses: { "200": { description: "Deleted" } }
         }
       },
       "/api/instances/{id}/shares": {

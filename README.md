@@ -144,9 +144,9 @@ cloudron install --location kernbox.yourdomain.com
 ```
 
 > **Optional: Pre-bundle Debian too**
-> By default, the Docker build pre-bundles Alpine (~4 MB) into `/app/code/distros` so Alpine boots instantly offline, while Debian (~57 MB) downloads on first use into `/app/data/cache/distros`. To bake both into the image:
+> By default, the Docker build pre-bundles Alpine (~4 MB) into `/app/code/distros` so Alpine boots instantly offline, while Debian (~78 MB) downloads on first use into `/app/data/cache/distros`. To bake both into the image:
 > ```bash
-> docker build --build-arg PREFETCH_DISTROS="alpine debian" -t ghcr.io/<your-user>/kernbox:0.12.0 .
+> docker build --build-arg PREFETCH_DISTROS="alpine debian" -t ghcr.io/<your-user>/kernbox:0.13.0 .
 > ```
 
 ### Configuration on Cloudron
@@ -165,6 +165,7 @@ On first boot, `start.sh` creates `/app/data/env.sh`. Edit it via the Cloudron F
 | `IDLE_TIMEOUT_MINUTES` | `30` | Default idle auto-stop timeout in minutes (`0` disables globally; also overrideable per instance via **Keep running**) |
 | `MAX_UPLOAD_MB` | `50` | Maximum `/work` file upload size (MiB) |
 | `MAX_IMPORT_MB` | `500` | Maximum `.kernbox.tar.gz` instance archive import size (MiB) |
+| `MAX_SNAPSHOTS_PER_INSTANCE` | `8` | Maximum saved live RAM+disk snapshots (checkpoints) per instance |
 | `ALLOW_PRIVATE_NETWORK` | `false` | Allow guests to connect to RFC1918/loopback IPs (keep `false` on multi-user servers!) |
 | `SECRETS_MASTER_KEY` | *(auto)* | Optional 64-char hex master key for AES-256-GCM Secret Vault (defaults to `/app/data/.secrets-master-key`) |
 
@@ -173,8 +174,8 @@ On first boot, `start.sh` creates `/app/data/env.sh`. Edit it via the Cloudron F
 ## REST API & MCP Server (AI Agents, n8n, iOS Shortcuts)
 
 1. Open **🔌 API / MCP** in the sidebar footer (or **`⋯ → API Tokens & MCP`** on mobile) and generate a scoped Personal Access Token (`kbx_...`):
-   - `read` — list/inspect instances, read `/work` files, export `.kernbox.tar.gz` archives
-   - `exec` — start/stop instances, run `POST /api/instances/:id/exec`, upload/delete `/work` files, create/revoke public share links
+   - `read` — list/inspect instances, list VM snapshots, read `/work` files, export `.kernbox.tar.gz` archives
+   - `exec` — start/stop instances, capture/restore/delete VM snapshots, run `POST /api/instances/:id/exec`, upload/delete `/work` files, create/revoke public share links
    - `full` — full instance lifecycle (create, update, clone, reset, import, delete)
 2. Run commands over HTTP using either the instance's full ID (`devbox-1a2b3c4d`) or its unique name (`devbox`), with optional `autoStart: true`:
    ```bash

@@ -1,6 +1,6 @@
 {
   "name": "kernbox",
-  "version": "0.12.6",
+  "version": "0.13.0",
   "description": "Multi-user personal Linux playgrounds powered by unkernel, packaged as a Cloudron community app.",
   "license": "MIT",
   "type": "module",
@@ -12,7 +12,8 @@
     "dev:web": "vite --config vite.config.ts",
     "build:web": "vite build --config vite.config.ts",
     "build:server": "tsc -p tsconfig.server.json",
-    "build": "npm run build:server && npm run build:web",
+    "build:assets": "node scripts/compress-unkernel-assets.mjs",
+    "build": "npm run build:server && npm run build:web && npm run build:assets",
     "start": "node dist/server/index.js",
     "typecheck": "tsc -p tsconfig.server.json --noEmit && tsc -p tsconfig.web.json --noEmit",
     "prefetch-distros": "node scripts/prefetch-distros.mjs",
@@ -26,7 +27,7 @@
     "@xterm/xterm": "^5.5.0",
     "express": "^5.1.0",
     "jose": "^6.0.10",
-    "unkernel": "0.3.0-261129-61519ce",
+    "unkernel": "0.3.0-261130-3ef745b",
     "ws": "^8.18.1"
   },
   "devDependencies": {
