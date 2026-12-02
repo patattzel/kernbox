@@ -2,6 +2,11 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.13.1] - 2026-12-02
+
+### Fixed
+- **Debian 13 Desktop Installer (`systemd` Stall / 512 MiB OOM Fix)**: Explicitly installs `systemd-standalone-sysusers`, `systemd-standalone-tmpfiles`, and `dbus-x11` so `xserver-xorg-core` (`udev`) no longer pulls the full `systemd` package during `apt-get install`, reuses `unkernel`'s baked-in APT package lists before falling back to `apt-get update`, auto-recovers interrupted `dpkg` runs (`dpkg --configure -a`), cleans cached `.deb` archives, and defaults newly created Debian Desktop instances to `1024 MiB` RAM when permitted. Bumped Service Worker cache to `kernbox-shell-v23`.
+
 ## [0.13.0] - 2026-12-02
 
 ### Upgraded

@@ -395,8 +395,12 @@ fi`;
     return `(
 set -e
 echo ">>> Installing lightweight Debian desktop (Xorg fbdev + Openbox + tint2 + xterm + PCManFM + xclip)..."
-sudo apt-get update
-sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xserver-xorg-core xserver-xorg-video-fbdev xserver-xorg-input-evdev x11-xkb-utils xclip openbox tint2 xterm x11-xserver-utils fonts-dejavu-core pcmanfm
+sudo dpkg --configure -a </dev/null 2>/dev/null || true
+inst_desktop() {
+  sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends systemd-standalone-sysusers systemd-standalone-tmpfiles dbus-x11 xserver-xorg-core xserver-xorg-video-fbdev xserver-xorg-input-evdev x11-xkb-utils xclip openbox tint2 xterm x11-xserver-utils fonts-dejavu-core pcmanfm </dev/null
+}
+inst_desktop || { sudo apt-get update -q </dev/null && inst_desktop; }
+sudo apt-get clean
 ${writeConfigAndLaunch}
 )`;
   }
