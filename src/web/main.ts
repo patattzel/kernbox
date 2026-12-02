@@ -1199,6 +1199,17 @@ function renderModal(): void {
       });
     });
 
+    const ensureDesktopMem = () => {
+      const desktopChecked = (document.getElementById("new-desktop") as HTMLInputElement | null)?.checked;
+      if (!desktopChecked) return;
+      const desired = chosenDistro === "debian" ? 1024 : 512;
+      const memSel = document.getElementById("new-mem") as HTMLSelectElement | null;
+      if (memSel && Number(memSel.value) < desired) {
+        const target = memOptions.find((m) => m >= desired) ?? memOptions[memOptions.length - 1];
+        if (target) memSel.value = String(target);
+      }
+    };
+
     layer.querySelectorAll<HTMLButtonElement>(".distro-card").forEach((card) => {
       card.addEventListener("click", () => {
         chosenDistro = card.dataset.distro as DistroId;
@@ -1206,6 +1217,7 @@ function renderModal(): void {
         card.classList.add("selected");
         const gpuCb = document.getElementById("new-browser-gpu") as HTMLInputElement | null;
         if (gpuCb && chosenDistro === "debian") gpuCb.checked = true;
+        ensureDesktopMem();
       });
     });
 
@@ -1214,14 +1226,8 @@ function renderModal(): void {
       renderModal();
     });
 
-    layer.querySelector("#new-desktop")?.addEventListener("change", (e) => {
-      if ((e.target as HTMLInputElement).checked) {
-        const memSel = document.getElementById("new-mem") as HTMLSelectElement | null;
-        if (memSel && Number(memSel.value) < 512) {
-          const target = memOptions.find((m) => m >= 512);
-          if (target) memSel.value = String(target);
-        }
-      }
+    layer.querySelector("#new-desktop")?.addEventListener("change", () => {
+      ensureDesktopMem();
     });
 
     layer.querySelector("#new-preset-bootsh")?.addEventListener("click", () => {
