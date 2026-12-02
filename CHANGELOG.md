@@ -2,6 +2,11 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.13.2] - 2026-12-02
+
+### Fixed
+- **Black Desktop Screen After Restart / `▶ Xorg` Launch (`setsid` Session Detach)**: Fixed `kwtty` killing `~/.xinitrc` (`xsetroot`, `tint2`, `xterm`, `openbox`) on Browser-VMs as soon as the launcher shell exited (which left `Xorg` running on `/dev/fb0` with a solid black screen). Both `Xorg` and `~/.xinitrc` now launch detached via `setsid ... </dev/null` with stale WM cleanup and a fallback if `~/.xinitrc` is missing, and clicking `▶ Xorg` on Browser-VMs runs via `browserVms.exec()` instead of spawning extra dead `🖥️ Xorg` tabs. Bumped Service Worker cache to `kernbox-shell-v24`.
+
 ## [0.13.1] - 2026-12-02
 
 ### Fixed

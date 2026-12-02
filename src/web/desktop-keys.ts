@@ -375,16 +375,21 @@ echo ">>> Syncing disk & compacting memory for /dev/fb0..."
 sudo sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true; echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true'
 echo ">>> Starting Xorg desktop on /dev/fb0 — switch to the Desktop tab!"
 sudo pkill -x Xorg 2>/dev/null || true
+pkill -x openbox 2>/dev/null || true
+pkill -x tint2 2>/dev/null || true
+sleep 0.3
 sudo rm -f /tmp/.X0-lock /tmp/.X11-unix/X0 2>/dev/null || true
 sudo install -d -m 1777 /tmp/.X11-unix
-sudo nohup Xorg :0 -nolisten tcp -noreset -logfile /tmp/xorg.log >/tmp/xorg-stdout.log 2>&1 &
+sudo setsid Xorg :0 -nolisten tcp -noreset -logfile /tmp/xorg.log </dev/null >/tmp/xorg-stdout.log 2>&1 &
 i=0
-while [ ! -S /tmp/.X11-unix/X0 ] && [ "$i" -lt 30 ]; do
+while [ ! -S /tmp/.X11-unix/X0 ] && [ "$i" -lt 40 ]; do
   sleep 0.2
   i=$((i + 1))
 done
 if [ -S /tmp/.X11-unix/X0 ]; then
-  DISPLAY=:0 nohup sh ~/.xinitrc >/tmp/xinit.log 2>&1 &
+  sleep 0.3
+  DISPLAY=:0 setsid sh ~/.xinitrc </dev/null >/tmp/xinit.log 2>&1 &
+  sleep 0.5
   echo ">>> Xorg desktop ready on /dev/fb0 (logs: /tmp/xorg.log, /tmp/openbox.log)"
 else
   echo ">>> Xorg did not start cleanly — last lines of /tmp/xorg.log:"
@@ -418,17 +423,26 @@ export function buildDesktopStartScript(): string {
   return `(
 if command -v Xorg >/dev/null 2>&1; then
   sudo pkill -x Xorg 2>/dev/null || true
+  pkill -x openbox 2>/dev/null || true
+  pkill -x tint2 2>/dev/null || true
+  sleep 0.3
   sudo rm -f /tmp/.X0-lock /tmp/.X11-unix/X0 2>/dev/null || true
   sudo install -d -m 1777 /tmp/.X11-unix
   sudo sh -c 'sync; echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true; echo 1 > /proc/sys/vm/compact_memory 2>/dev/null || true'
-  sudo nohup Xorg :0 -nolisten tcp -noreset -logfile /tmp/xorg.log >/tmp/xorg-stdout.log 2>&1 &
+  sudo setsid Xorg :0 -nolisten tcp -noreset -logfile /tmp/xorg.log </dev/null >/tmp/xorg-stdout.log 2>&1 &
   i=0
-  while [ ! -S /tmp/.X11-unix/X0 ] && [ "$i" -lt 30 ]; do
+  while [ ! -S /tmp/.X11-unix/X0 ] && [ "$i" -lt 40 ]; do
     sleep 0.2
     i=$((i + 1))
   done
   if [ -S /tmp/.X11-unix/X0 ]; then
-    DISPLAY=:0 nohup sh ~/.xinitrc >/tmp/xinit.log 2>&1 &
+    sleep 0.3
+    if [ -f ~/.xinitrc ]; then
+      DISPLAY=:0 setsid sh ~/.xinitrc </dev/null >/tmp/xinit.log 2>&1 &
+    else
+      DISPLAY=:0 setsid sh -c 'xsetroot -solid "#0f172a" 2>/dev/null || true; tint2 >/tmp/tint2.log 2>&1 & xterm -fa "DejaVu Sans Mono" -fs 11 -bg "#0a0e14" -fg "#e6edf6" & exec openbox' </dev/null >/tmp/xinit.log 2>&1 &
+    fi
+    sleep 0.5
     echo ">>> Xorg desktop started on /dev/fb0"
   else
     echo ">>> Xorg did not start — check /tmp/xorg.log"
