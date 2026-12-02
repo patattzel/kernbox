@@ -5,9 +5,17 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import { after, before, describe, it } from "node:test";
+import zlib from "node:zlib";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { WebSocket } from "ws";
 import { patchElf64Buffer } from "../src/server/arm64-compat.js";
+import {
+  diffFramebuffer,
+  DISPLAY_PKT_FULL,
+  DISPLAY_PKT_RECT,
+  encodeDisplayFramePacket
+} from "../src/server/display-stream.js";
+import { isHostAllowedByEgressPolicy, matchesDomainRule, sanitizeEgressPolicy } from "../src/server/egress-policy.js";
 import { createKernboxServer, type KernboxServerHandle } from "../src/server/index.js";
 import { isBlockedIp, SafeWispServer } from "../src/server/safe-wisp.js";
 
@@ -743,11 +751,11 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
 
     // Wait briefly for /work/boot.sh to complete and verify its side effect + retained startup scrollback
     let bootResult = "";
-    for (let i = 0; i < 20; i++) {
+    for (let i = 0; i < 30; i++) {
       const dl = await alice.fetch(`/api/instances/${keepRes.data.instance.id}/files/download?path=boot-result.txt`);
       if (dl.status === 200) {
         bootResult = (await dl.text()).trim();
-        break;
+        if (bootResult) break;
       }
       await new Promise((r) => setTimeout(r, 150));
     }
@@ -1314,6 +1322,246 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
     // Cleanup
     assert.equal((await alice.json(`/api/instances/${bRes.data.instance.id}`, { method: "DELETE" })).status, 200);
     assert.equal((await alice.json(`/api/instances/${dRes.data.instance.id}`, { method: "DELETE" })).status, 200);
+  });
+
+  it("serves compressed version-pinned /unkernel assets, enforces per-instance egress policy, and supports live VM snapshots via REST & MCP", async () => {
+    const snapUser = new CookieClient(baseUrl);
+    assert.equal(
+      (await snapUser.json("/auth/dev-login", { method: "POST", body: JSON.stringify({ username: "alice-snaps" }) })).status,
+      200
+    );
+
+    // 1. /api/me & /health expose unkernelVersion; /unkernel/unkernel.wasm serves Brotli + immutable when version-pinned
+    const meRes = await snapUser.json<{ unkernelVersion: string; limits: { maxSnapshotsPerInstance: number } }>("/api/me");
+    assert.equal(meRes.status, 200);
+    assert.ok(meRes.data.unkernelVersion && meRes.data.unkernelVersion !== "unknown");
+    assert.ok(meRes.data.limits.maxSnapshotsPerInstance >= 1);
+
+    const pinnedWasmRes = await fetch(`${baseUrl}/unkernel/unkernel.wasm?v=${encodeURIComponent(meRes.data.unkernelVersion)}`, {
+      headers: { "accept-encoding": "br, gzip" }
+    });
+    assert.equal(pinnedWasmRes.status, 200);
+    assert.equal(pinnedWasmRes.headers.get("content-encoding"), "br");
+    assert.match(pinnedWasmRes.headers.get("cache-control") || "", /immutable/);
+    assert.match(pinnedWasmRes.headers.get("vary") || "", /Accept-Encoding/i);
+    const pinnedBytes = new Uint8Array(await pinnedWasmRes.arrayBuffer());
+    assert.deepEqual([...pinnedBytes.subarray(0, 4)], [0x00, 0x61, 0x73, 0x6d], "Expected valid WASM magic header");
+
+    const unpinnedWasmRes = await fetch(`${baseUrl}/unkernel/unkernel.wasm`, {
+      headers: { "accept-encoding": "gzip" }
+    });
+    assert.equal(unpinnedWasmRes.status, 200);
+    assert.equal(unpinnedWasmRes.headers.get("content-encoding"), "gzip");
+    assert.equal(unpinnedWasmRes.headers.get("cache-control"), "public, max-age=300");
+    const unpinnedBytes = new Uint8Array(await unpinnedWasmRes.arrayBuffer());
+    assert.deepEqual([...unpinnedBytes.subarray(0, 4)], [0x00, 0x61, 0x73, 0x6d], "Expected valid WASM magic header");
+
+    // 2. Per-instance egress domain policy enforced live by SafeWispServer
+    const createRes = await snapUser.json<{
+      instance: { id: string; egressPolicy: { mode: string; domains: string[] }; snapshotCount: number };
+    }>("/api/instances", {
+      method: "POST",
+      body: JSON.stringify({
+        name: "snap-lab",
+        distro: "base",
+        memoryMiB: 128,
+        cpus: 2,
+        network: true,
+        egressPolicy: {
+          mode: "allowlist",
+          domains: ["github.com", "*.npmjs.org"]
+        },
+        autoStart: true
+      })
+    });
+    assert.equal(createRes.status, 201);
+    const instId = createRes.data.instance.id;
+    assert.equal(createRes.data.instance.egressPolicy.mode, "allowlist");
+    assert.deepEqual(createRes.data.instance.egressPolicy.domains, ["github.com", "*.npmjs.org"]);
+
+    // Verify SafeWispServer blocks non-allowlisted domain (example.org) with 0x48
+    const blockedByPolicy = await new Promise<number>((resolve, reject) => {
+      const ws = new WebSocket(`${wsBaseUrl}/ws/instances/${instId}/wisp`, {
+        headers: { Cookie: snapUser.cookieHeader }
+      });
+      let handshake = false;
+      ws.on("message", (raw) => {
+        const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw as ArrayBuffer);
+        if (!handshake) {
+          assert.equal(buf[0], 0x03);
+          handshake = true;
+          const host = Buffer.from("example.org", "utf8");
+          const pkt = Buffer.alloc(5 + 3 + host.length);
+          pkt[0] = 0x01;
+          pkt.writeUInt32LE(1, 1);
+          pkt[5] = 0x01;
+          pkt.writeUInt16LE(443, 6);
+          host.copy(pkt, 8);
+          ws.send(pkt);
+          return;
+        }
+        if (buf[0] === 0x04 && buf.readUInt32LE(1) === 1) {
+          ws.close();
+          resolve(buf[5]);
+        }
+      });
+      ws.once("error", reject);
+    });
+    assert.equal(blockedByPolicy, 0x48, "Expected Wisp close reason 0x48 for domain blocked by egress allowlist");
+
+    // 3. Live VM Snapshot (RAM + ext4 disk) -> Mutate -> Restore -> Verify rollback via REST API
+    await handle.vmManager.execInInstance("dev:alice-snaps", instId, "/bin/sh", [
+      "-c",
+      "echo ram-checkpoint-1 > /tmp/snap-test && echo disk-checkpoint-1 > /root/snap-disk && sync"
+    ]);
+
+    const snapCreate = await snapUser.json<{
+      snapshot: { id: string; name: string; compatible: boolean; sizeBytes: number };
+    }>(`/api/instances/${instId}/snapshots`, {
+      method: "POST",
+      body: JSON.stringify({ name: "before-change", stopAfter: false })
+    });
+    assert.equal(snapCreate.status, 201);
+    assert.equal(snapCreate.data.snapshot.name, "before-change");
+    assert.equal(snapCreate.data.snapshot.compatible, true);
+    assert.ok(snapCreate.data.snapshot.sizeBytes > 0);
+    const snapId = snapCreate.data.snapshot.id;
+
+    // Mutate BOTH RAM (/tmp) and ext4 disk (/root) while VM continues running
+    await handle.vmManager.execInInstance("dev:alice-snaps", instId, "/bin/sh", [
+      "-c",
+      "echo MUTATED-RAM > /tmp/snap-test && echo MUTATED-DISK > /root/snap-disk && sync"
+    ]);
+    const mutatedCheck = await handle.vmManager.execInInstance("dev:alice-snaps", instId, "/bin/sh", [
+      "-c",
+      "cat /tmp/snap-test && cat /root/snap-disk"
+    ]);
+    assert.match(mutatedCheck.stdout, /MUTATED-RAM/);
+    assert.match(mutatedCheck.stdout, /MUTATED-DISK/);
+
+    // Restore snapshot via REST API
+    const restoreRes = await snapUser.json<{ instance: { id: string; status: string } }>(
+      `/api/instances/${instId}/snapshots/${snapId}/restore`,
+      { method: "POST" }
+    );
+    assert.equal(restoreRes.status, 200);
+    assert.equal(restoreRes.data.instance.status, "running");
+
+    // Verify BOTH RAM and disk rolled back to checkpoint 1!
+    const restoredCheck = await handle.vmManager.execInInstance("dev:alice-snaps", instId, "/bin/sh", [
+      "-c",
+      "cat /tmp/snap-test && cat /root/snap-disk"
+    ]);
+    assert.match(restoredCheck.stdout, /ram-checkpoint-1/);
+    assert.match(restoredCheck.stdout, /disk-checkpoint-1/);
+    assert.doesNotMatch(restoredCheck.stdout, /MUTATED/);
+
+    // 4. Verify MCP snapshot tools (kernbox_list_snapshots, kernbox_delete_snapshot)
+    const tokRes = await snapUser.json<{ token: string }>("/api/tokens", {
+      method: "POST",
+      body: JSON.stringify({ name: "snap-mcp", scope: "exec" })
+    });
+    assert.equal(tokRes.status, 201);
+    const mcpRes = await fetch(`${baseUrl}/mcp`, {
+      method: "POST",
+      headers: {
+        authorization: `Bearer ${tokRes.data.token}`,
+        "content-type": "application/json"
+      },
+      body: JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: { name: "kernbox_list_snapshots", arguments: { instanceId: "snap-lab" } }
+      })
+    });
+    assert.equal(mcpRes.status, 200);
+    const mcpBody = (await mcpRes.json()) as { result: { content: Array<{ text: string }> } };
+    const listed = JSON.parse(mcpBody.result.content[0].text) as { snapshots: Array<{ id: string }> };
+    assert.equal(listed.snapshots.length, 1);
+    assert.equal(listed.snapshots[0].id, snapId);
+
+    const delRes = await snapUser.json<{ ok: boolean }>(`/api/instances/${instId}/snapshots/${snapId}`, {
+      method: "DELETE"
+    });
+    assert.equal(delRes.status, 200);
+    assert.equal(delRes.data.ok, true);
+
+    assert.equal((await snapUser.json(`/api/instances/${instId}`, { method: "DELETE" })).status, 200);
+  });
+});
+
+describe("Async dirty-rect framebuffer encoder & egress domain policy engine", () => {
+  it("computes exact dirty bounding boxes and encodes 0x01 full / 0x03 rect packets asynchronously", async () => {
+    const w = 100;
+    const h = 80;
+    const frameA = new Uint8Array(w * h * 4);
+    const prev = { width: 0, height: 0, pixels: null as Uint8Array | null };
+
+    // First frame must emit full 0x01 packet
+    const first = await encodeDisplayFramePacket({ width: w, height: h, data: frameA }, prev);
+    assert.ok(first.packet);
+    assert.equal(first.packet[0], DISPLAY_PKT_FULL);
+    assert.equal(first.packet.readUInt16LE(1), w);
+    assert.equal(first.packet.readUInt16LE(3), h);
+
+    prev.width = w;
+    prev.height = h;
+    prev.pixels = first.nextPixels;
+
+    // Identical frame must produce null packet
+    const same = await encodeDisplayFramePacket({ width: w, height: h, data: frameA }, prev);
+    assert.equal(same.packet, null);
+
+    // Mutate a small 6x4 cursor block at (20, 30) -> must emit compact 0x03 rect packet!
+    const frameB = new Uint8Array(frameA);
+    for (let y = 30; y < 34; y++) {
+      for (let x = 20; x < 26; x++) {
+        const off = (y * w + x) * 4;
+        frameB[off] = 255;
+        frameB[off + 1] = 128;
+        frameB[off + 2] = 64;
+        frameB[off + 3] = 255;
+      }
+    }
+    const diff = diffFramebuffer(prev.pixels, frameB, w, h);
+    assert.deepEqual(diff, { kind: "rect", x: 20, y: 30, w: 6, h: 4 });
+
+    const rectOut = await encodeDisplayFramePacket({ width: w, height: h, data: frameB }, prev);
+    assert.ok(rectOut.packet);
+    assert.equal(rectOut.packet[0], DISPLAY_PKT_RECT);
+    assert.equal(rectOut.packet.readUInt16LE(1), w);
+    assert.equal(rectOut.packet.readUInt16LE(3), h);
+    assert.equal(rectOut.packet.readUInt16LE(5), 20);
+    assert.equal(rectOut.packet.readUInt16LE(7), 30);
+    assert.equal(rectOut.packet.readUInt16LE(9), 6);
+    assert.equal(rectOut.packet.readUInt16LE(11), 4);
+    const inflated = zlib.inflateRawSync(rectOut.packet.subarray(13));
+    assert.equal(inflated.byteLength, 6 * 4 * 4);
+    assert.equal(inflated[0], 255);
+    assert.equal(inflated[1], 128);
+    assert.equal(inflated[2], 64);
+  });
+
+  it("sanitizes and matches exact & wildcard domain rules for allowlist and denylist policies", () => {
+    const clean = sanitizeEgressPolicy({
+      mode: "allowlist",
+      domains: ["https://GitHub.com/foo", " *.NPMJS.org:443 ", "github.com", "invalid host!"]
+    });
+    assert.equal(clean.mode, "allowlist");
+    assert.deepEqual(clean.domains, ["github.com", "*.npmjs.org"]);
+
+    assert.equal(matchesDomainRule("registry.npmjs.org", "*.npmjs.org"), true);
+    assert.equal(matchesDomainRule("npmjs.org", "*.npmjs.org"), true);
+    assert.equal(matchesDomainRule("evilnpmjs.org", "*.npmjs.org"), false);
+
+    assert.equal(isHostAllowedByEgressPolicy("github.com", clean), true);
+    assert.equal(isHostAllowedByEgressPolicy("registry.npmjs.org", clean), true);
+    assert.equal(isHostAllowedByEgressPolicy("example.com", clean), false);
+
+    const deny = sanitizeEgressPolicy({ mode: "denylist", domains: ["*.evil.test"] });
+    assert.equal(isHostAllowedByEgressPolicy("sub.evil.test", deny), false);
+    assert.equal(isHostAllowedByEgressPolicy("good.example", deny), true);
   });
 });
 

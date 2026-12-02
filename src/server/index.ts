@@ -5,20 +5,22 @@ import http from "node:http";
 import * as nodeModule from "node:module";
 import os from "node:os";
 import path from "node:path";
-import zlib from "node:zlib";
 import express from "express";
 import { checkSupport } from "unkernel/node";
 import { WebSocket, WebSocketServer } from "ws";
 
 nodeModule.enableCompileCache?.();
+import { createUnkernelAssetHandler, getInstalledUnkernelVersion } from "./asset-compression.js";
 import { AuthService, type AuthenticatedRequest } from "./auth.js";
 import { loadConfig, type AppConfig } from "./config.js";
+import { DISPLAY_PKT_IDLE, encodeDisplayFramePacket } from "./display-stream.js";
 import { DistroManager, isValidDistroId } from "./distro-manager.js";
 import { createMcpHandler } from "./mcp.js";
 import { buildOpenApiSpec } from "./openapi.js";
 import { SafeWispServer } from "./safe-wisp.js";
 import { SecretVault } from "./secrets.js";
 import { PublicShareStore } from "./shares.js";
+import { isValidSnapshotId } from "./snapshots.js";
 import { InstanceStorage, isValidInstanceId } from "./storage.js";
 import { ApiTokenStore, isValidTokenScope } from "./tokens.js";
 import { VmManager } from "./vm-manager.js";
@@ -40,16 +42,6 @@ export interface KernboxServerHandle {
 const WS_TERM_PATH_RE = /^\/ws\/instances\/([a-z0-9-]+)\/terminals\/([a-zA-Z0-9_-]+)$/;
 const WS_DISPLAY_PATH_RE = /^\/ws\/instances\/([a-z0-9-]+)\/display$/;
 const WS_WISP_PATH_RE = /^\/ws\/instances\/([a-z0-9-]+)\/wisp$/;
-
-function hashFrameSample(data: Uint8ClampedArray): number {
-  let h = 2166136261 >>> 0;
-  const step = Math.max(4, Math.floor(data.byteLength / 4096) & ~3);
-  for (let i = 0; i < data.byteLength; i += step) {
-    h ^= data[i] | (data[i + 1] << 8) | (data[i + 2] << 16);
-    h = Math.imul(h, 16777619) >>> 0;
-  }
-  return h;
-}
 
 export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): Promise<KernboxServerHandle> {
   const support = await checkSupport();
@@ -105,32 +97,16 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     next();
   });
 
-  // Serve unkernel browser wasm/gl runtime assets for Browser-Compute VMs
-  const unkernelDistDir = path.resolve(process.cwd(), "node_modules/unkernel/dist");
-  const UNKERNEL_BROWSER_ASSETS = new Set(["unkernel.wasm", "virgl.mjs", "virgl.wasm", "kwvk-naga.wasm"]);
-  app.get("/unkernel/:asset", (req, res) => {
-    const asset = paramStr(req.params.asset);
-    if (!UNKERNEL_BROWSER_ASSETS.has(asset)) {
-      res.status(404).end();
-      return;
-    }
-    const full = path.join(unkernelDistDir, asset);
-    if (!fs.existsSync(full)) {
-      res.status(404).end();
-      return;
-    }
-    res.setHeader("Cache-Control", "public, max-age=86400");
-    res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
-    if (asset.endsWith(".wasm")) res.type("application/wasm");
-    else if (asset.endsWith(".mjs")) res.type("application/javascript");
-    res.sendFile(full);
-  });
+  // Serve unkernel browser wasm/gl runtime assets with Brotli/Gzip + version-pinned immutable caching
+  const unkernelVersion = getInstalledUnkernelVersion();
+  app.get("/unkernel/:asset", createUnkernelAssetHandler({ version: unkernelVersion }));
 
   // Cloudron health check & OpenAPI spec (unauthenticated)
   app.get("/health", (_req, res) => {
     res.json({
       status: "ok",
       app: "kernbox",
+      unkernelVersion,
       ...vmManager.getRunningSummary()
     });
   });
@@ -173,6 +149,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
   api.get("/me", (req: AuthenticatedRequest, res) => {
     res.json({
       user: req.user,
+      unkernelVersion,
       limits: {
         maxInstancesPerUser: config.maxInstancesPerUser,
         maxRunningPerUser: config.maxRunningPerUser,
@@ -181,7 +158,8 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         defaultMemoryMiB: config.defaultMemoryMiB,
         defaultCpus: config.defaultCpus,
         maxCpusPerInstance: config.maxCpusPerInstance,
-        idleTimeoutMinutes: Math.round(config.idleTimeoutMs / 60_000)
+        idleTimeoutMinutes: Math.round(config.idleTimeoutMs / 60_000),
+        maxSnapshotsPerInstance: config.maxSnapshotsPerInstance
       }
     });
   });
@@ -354,9 +332,13 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         req.body?.desktopSize === "800x600" || req.body?.desktopSize === "1024x640" || req.body?.desktopSize === "1280x720"
           ? req.body.desktopSize
           : undefined;
+      const browserGpu = typeof req.body?.browserGpu === "boolean" ? req.body.browserGpu : undefined;
+      const browserAudio = typeof req.body?.browserAudio === "boolean" ? req.body.browserAudio : undefined;
+      const browserCamera = typeof req.body?.browserCamera === "boolean" ? req.body.browserCamera : undefined;
       const memoryMiB = typeof req.body?.memoryMiB === "number" ? req.body.memoryMiB : undefined;
       const cpus = typeof req.body?.cpus === "number" ? req.body.cpus : undefined;
       const network = typeof req.body?.network === "boolean" ? req.body.network : true;
+      const egressPolicy = req.body?.egressPolicy && typeof req.body.egressPolicy === "object" ? req.body.egressPolicy : undefined;
       const keepAlive = req.body?.keepAlive === true;
       const autoStartOnBoot = req.body?.autoStartOnBoot === true;
       const startupCommand = typeof req.body?.startupCommand === "string" ? req.body.startupCommand : "";
@@ -373,9 +355,13 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         computeMode,
         desktop,
         desktopSize,
+        browserGpu,
+        browserAudio,
+        browserCamera,
         memoryMiB,
         cpus,
         network,
+        egressPolicy,
         keepAlive,
         autoStartOnBoot,
         startupCommand,
@@ -577,9 +563,13 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
           req.body?.desktopSize === "800x600" || req.body?.desktopSize === "1024x640" || req.body?.desktopSize === "1280x720"
             ? req.body.desktopSize
             : undefined,
+        browserGpu: typeof req.body?.browserGpu === "boolean" ? req.body.browserGpu : undefined,
+        browserAudio: typeof req.body?.browserAudio === "boolean" ? req.body.browserAudio : undefined,
+        browserCamera: typeof req.body?.browserCamera === "boolean" ? req.body.browserCamera : undefined,
         memoryMiB: typeof req.body?.memoryMiB === "number" ? req.body.memoryMiB : undefined,
         cpus: typeof req.body?.cpus === "number" ? req.body.cpus : undefined,
         network: typeof req.body?.network === "boolean" ? req.body.network : undefined,
+        egressPolicy: req.body?.egressPolicy && typeof req.body.egressPolicy === "object" ? req.body.egressPolicy : undefined,
         keepAlive: typeof req.body?.keepAlive === "boolean" ? req.body.keepAlive : undefined,
         autoStartOnBoot: typeof req.body?.autoStartOnBoot === "boolean" ? req.body.autoStartOnBoot : undefined,
         startupCommand: typeof req.body?.startupCommand === "string" ? req.body.startupCommand : undefined,
@@ -591,6 +581,71 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         clearNetBirdSetupKey: req.body?.clearNetBirdSetupKey === true
       });
       res.json({ instance });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
+  // Live VM Snapshots (RAM + sparse ext4 disk checkpoints)
+  api.get("/instances/:id/snapshots", auth.requireScope("read"), async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    if (!isValidInstanceId(id)) {
+      res.status(400).json({ error: "Invalid instance ID" });
+      return;
+    }
+    try {
+      const snapshots = await vmManager.listSnapshots(req.user!.id, id);
+      res.json({ snapshots });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.post("/instances/:id/snapshots", auth.requireScope("exec"), async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    if (!isValidInstanceId(id)) {
+      res.status(400).json({ error: "Invalid instance ID" });
+      return;
+    }
+    try {
+      const name = typeof req.body?.name === "string" ? req.body.name : undefined;
+      const stopAfter = req.body?.stopAfter === true;
+      const snapshot = await vmManager.createSnapshot(req.user!.id, id, { name, stopAfter });
+      res.status(201).json({ snapshot });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.post("/instances/:id/snapshots/:snapId/restore", auth.requireScope("exec"), async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    const snapId = paramStr(req.params.snapId);
+    if (!isValidInstanceId(id) || !isValidSnapshotId(snapId)) {
+      res.status(400).json({ error: "Invalid instance or snapshot ID" });
+      return;
+    }
+    try {
+      const instance = await vmManager.restoreSnapshot(req.user!.id, id, snapId);
+      res.json({ instance });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.delete("/instances/:id/snapshots/:snapId", auth.requireScope("exec"), async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    const snapId = paramStr(req.params.snapId);
+    if (!isValidInstanceId(id) || !isValidSnapshotId(snapId)) {
+      res.status(400).json({ error: "Invalid instance or snapshot ID" });
+      return;
+    }
+    try {
+      const removed = await vmManager.deleteSnapshot(req.user!.id, id, snapId);
+      if (!removed) {
+        res.status(404).json({ error: "Snapshot not found" });
+        return;
+      }
+      res.json({ ok: true });
     } catch (err) {
       res.status(statusForError(err)).json({ error: errorMessage(err) });
     }
@@ -1326,15 +1381,17 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       // 2. Native /dev/fb0 framebuffer streaming + /dev/input evdev forwarding for Server-Compute VMs
       if (displayMatch) {
         wss.handleUpgrade(req, socket, head, (ws) => {
-          let lastHash = -1;
-          let lastW = 0;
-          let lastH = 0;
+          const prevFrameState: { width: number; height: number; pixels: Uint8Array | null } = {
+            width: 0,
+            height: 0,
+            pixels: null
+          };
           let wasActive = false;
           let pumping = false;
 
           const sendIdle = () => {
             if (ws.readyState === WebSocket.OPEN) {
-              ws.send(Buffer.from([0x02, 0, 0, 0, 0]), { binary: true });
+              ws.send(Buffer.from([DISPLAY_PKT_IDLE, 0, 0, 0, 0]), { binary: true });
             }
           };
 
@@ -1347,7 +1404,9 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
             if (!vm || !vm.display?.mode) {
               if (wasActive) {
                 wasActive = false;
-                lastHash = -1;
+                prevFrameState.pixels = null;
+                prevFrameState.width = 0;
+                prevFrameState.height = 0;
                 sendIdle();
               }
               return;
@@ -1355,30 +1414,21 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
             pumping = true;
             void vm
               .readFrame()
-              .then((frame) => {
+              .then(async (frame) => {
                 if (!frame || ws.readyState !== WebSocket.OPEN) return;
-                const h = hashFrameSample(frame.data);
-                if (wasActive && h === lastHash && frame.width === lastW && frame.height === lastH) {
-                  return;
-                }
+                const { packet, nextPixels } = await encodeDisplayFramePacket(frame, prevFrameState);
+                if (!packet || ws.readyState !== WebSocket.OPEN) return;
                 wasActive = true;
-                lastHash = h;
-                lastW = frame.width;
-                lastH = frame.height;
-                const rawBytes = Buffer.from(frame.data.buffer, frame.data.byteOffset, frame.data.byteLength);
-                const compressed = zlib.deflateRawSync(rawBytes, { level: 1 });
-                const pkt = Buffer.allocUnsafe(5 + compressed.byteLength);
-                pkt[0] = 0x01;
-                pkt.writeUInt16LE(frame.width, 1);
-                pkt.writeUInt16LE(frame.height, 3);
-                compressed.copy(pkt, 5);
-                ws.send(pkt, { binary: true });
+                prevFrameState.width = frame.width;
+                prevFrameState.height = frame.height;
+                prevFrameState.pixels = nextPixels;
+                ws.send(packet, { binary: true });
               })
               .catch(() => {})
               .finally(() => {
                 pumping = false;
               });
-          }, 66); // ~15 FPS max when framebuffer changes
+          }, 50); // ~20 FPS max when framebuffer changes (async deflate + dirty-rect diffs)
 
           const XKB_LAYOUTS: Record<string, string[]> = {
             ch: ["ch"],
@@ -1605,7 +1655,10 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     wss.close();
     await vmManager.shutdownAll();
     await wisp.close();
-    await new Promise<void>((resolve) => server.close(() => resolve()));
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+      server.closeAllConnections?.();
+    });
   };
 
   return { server, port: actualPort, config, storage, secrets, shares, tokens, auth, vmManager, wisp, close };

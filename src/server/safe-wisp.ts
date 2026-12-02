@@ -5,6 +5,8 @@ import http from "node:http";
 import net from "node:net";
 import type { GuestSocket } from "unkernel/node";
 import { WebSocketServer, type WebSocket } from "ws";
+import { isHostAllowedByEgressPolicy } from "./egress-policy.js";
+import type { InstanceEgressPolicy } from "./types.js";
 
 // Wisp v1 packet types (Mercury Workshop Wisp protocol)
 const PACKET_CONNECT = 0x01;
@@ -158,10 +160,13 @@ export type MeshConnectFn = (
   port: number
 ) => Promise<GuestSocket>;
 
+export type EgressPolicyLookupFn = (userId: string, instanceId: string) => InstanceEgressPolicy | undefined;
+
 export interface SafeWispServerOptions {
   allowPrivateNetwork: boolean;
   log?: (msg: string) => void;
   meshConnect?: MeshConnectFn;
+  egressPolicyLookup?: EgressPolicyLookupFn;
 }
 
 const MESH_SUFFIXES = [".kernbox.local", ".internal"] as const;
@@ -183,8 +188,9 @@ export function parseMeshTarget(hostname: string): string | null {
 /**
  * In-process Wisp v1 relay bound strictly to 127.0.0.1 with an ephemeral port
  * and per-process secret header token. Resolves DNS on the host and blocks
- * private/loopback/Docker/Cloudron-internal IP ranges before connecting, while
- * routing `<instance>.kernbox.local` / `<instance>.internal` TCP traffic across
+ * private/loopback/Docker/Cloudron-internal IP ranges before connecting, enforces
+ * optional per-instance outbound domain allow/denylists, and routes
+ * `<instance>.kernbox.local` / `<instance>.internal` TCP traffic across
  * the same user's running VMs over vsock.
  */
 export class SafeWispServer {
@@ -192,6 +198,7 @@ export class SafeWispServer {
   private readonly log: (msg: string) => void;
   private readonly token: string;
   private meshConnect: MeshConnectFn | null;
+  private egressPolicyLookup: EgressPolicyLookupFn | null;
   private server: http.Server | null = null;
   private wss: WebSocketServer | null = null;
   private port = 0;
@@ -200,11 +207,16 @@ export class SafeWispServer {
     this.allowPrivateNetwork = opts.allowPrivateNetwork;
     this.log = opts.log ?? (() => {});
     this.meshConnect = opts.meshConnect ?? null;
+    this.egressPolicyLookup = opts.egressPolicyLookup ?? null;
     this.token = crypto.randomBytes(32).toString("hex");
   }
 
   setMeshConnector(fn: MeshConnectFn | null): void {
     this.meshConnect = fn;
+  }
+
+  setEgressPolicyLookup(fn: EgressPolicyLookupFn | null): void {
+    this.egressPolicyLookup = fn;
   }
 
   get url(): string {
@@ -381,18 +393,34 @@ export class SafeWispServer {
           pendingWrites: []
         };
         streams.set(streamId, entry);
+        const meshTarget = parseMeshTarget(hostname);
         if (streamType === STREAM_TYPE_UDP) {
-          if (parseMeshTarget(hostname) !== null) {
+          if (meshTarget !== null) {
             closeStream(streamId, CLOSE_REASON_UNREACHABLE, true);
             return;
+          }
+          if (clientCtx.userId && clientCtx.instanceId && this.egressPolicyLookup) {
+            const policy = this.egressPolicyLookup(clientCtx.userId, clientCtx.instanceId);
+            if (!isHostAllowedByEgressPolicy(hostname, policy)) {
+              this.log(`[wisp] Blocked UDP to ${hostname}:${port} by instance egress policy (${clientCtx.instanceId})`);
+              closeStream(streamId, CLOSE_REASON_BLOCKED, true);
+              return;
+            }
           }
           void this.openUdpStream(streamId, hostname, port, entry, sendSafe, closeStream);
           return;
         }
-        const meshTarget = parseMeshTarget(hostname);
         if (meshTarget !== null) {
           void this.openMeshStream(clientCtx, streamId, meshTarget, port, entry, sendSafe, closeStream);
         } else {
+          if (clientCtx.userId && clientCtx.instanceId && this.egressPolicyLookup) {
+            const policy = this.egressPolicyLookup(clientCtx.userId, clientCtx.instanceId);
+            if (!isHostAllowedByEgressPolicy(hostname, policy)) {
+              this.log(`[wisp] Blocked TCP to ${hostname}:${port} by instance egress policy (${clientCtx.instanceId})`);
+              closeStream(streamId, CLOSE_REASON_BLOCKED, true);
+              return;
+            }
+          }
           void this.openTcpStream(streamId, hostname, port, entry, sendSafe, closeStream);
         }
         return;

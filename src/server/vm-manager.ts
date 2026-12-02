@@ -4,9 +4,12 @@ import fsp from "node:fs/promises";
 import type { Writable } from "node:stream";
 import {
   createKernel,
+  decodeSnapshot,
+  encodeSnapshot,
   MemoryFs,
   nodeFs,
   type GuestSocket,
+  type MountsOption,
   type Pty,
   type TailscaleEvent,
   type TailscaleSpec,
@@ -14,14 +17,22 @@ import {
 } from "unkernel/node";
 import type { WebSocket } from "ws";
 import { exportInstanceArchive, extractInstanceArchive } from "./archive.js";
-import type { AppConfig } from "./config.js";
 import { registerKernboxCompatCommand } from "./arm64-compat.js";
+import { getInstalledUnkernelVersion } from "./asset-compression.js";
+import type { AppConfig } from "./config.js";
 import type { DistroManager } from "./distro-manager.js";
+import { sanitizeEgressPolicy } from "./egress-policy.js";
 import { NetBirdBinaryManager } from "./netbird-binary.js";
 import { NetBirdCredentialStore, sanitizeNetBirdConfig } from "./netbird-store.js";
 import type { SafeWispServer } from "./safe-wisp.js";
 import type { SecretVault } from "./secrets.js";
 import type { PublicShareStore } from "./shares.js";
+import {
+  deterministicMacForInstance,
+  generateSnapshotId,
+  SnapshotStore,
+  type StoredSnapshotMeta
+} from "./snapshots.js";
 import {
   meshHostnameForMeta,
   meshSlugForName,
@@ -35,9 +46,11 @@ import type {
   ComputeMode,
   DesktopSizePreset,
   DistroId,
+  InstanceEgressPolicy,
   InstanceMeta,
   InstanceNetBirdConfig,
   InstanceNetBirdStatusView,
+  InstanceSnapshotSummary,
   InstanceStatus,
   InstanceTailscaleConfig,
   InstanceTailscaleStatusView,
@@ -260,6 +273,7 @@ interface RunningInstance {
   instanceId: string;
   status: InstanceStatus;
   errorMessage?: string;
+  diskError?: string;
   vm: WorkerKernel | null;
   secretsFs: MemoryFs;
   terminals: Map<string, TerminalSession>;
@@ -285,10 +299,12 @@ export class VmManager {
   private readonly wisp: SafeWispServer;
   private readonly secrets: SecretVault;
   private readonly shares: PublicShareStore;
+  private readonly snapshots: SnapshotStore;
   private readonly tailscaleCreds: TailscaleCredentialStore;
   private readonly netbirdCreds: NetBirdCredentialStore;
   private readonly netbirdBin: NetBirdBinaryManager;
   private readonly runtime = new Map<string, RunningInstance>();
+  private readonly egressPolicies = new Map<string, InstanceEgressPolicy>();
   private idleTimer: NodeJS.Timeout | null = null;
   private shuttingDown = false;
 
@@ -301,7 +317,8 @@ export class VmManager {
     shares: PublicShareStore,
     tailscaleCreds?: TailscaleCredentialStore,
     netbirdCreds?: NetBirdCredentialStore,
-    netbirdBin?: NetBirdBinaryManager
+    netbirdBin?: NetBirdBinaryManager,
+    snapshots?: SnapshotStore
   ) {
     this.config = config;
     this.storage = storage;
@@ -309,6 +326,7 @@ export class VmManager {
     this.wisp = wisp;
     this.secrets = secrets;
     this.shares = shares;
+    this.snapshots = snapshots ?? new SnapshotStore();
     this.tailscaleCreds = tailscaleCreds ?? new TailscaleCredentialStore(config.dataDir);
     this.netbirdCreds = netbirdCreds ?? new NetBirdCredentialStore(config.dataDir);
     this.netbirdBin = netbirdBin ?? new NetBirdBinaryManager(config.dataDir);
@@ -318,11 +336,28 @@ export class VmManager {
       this.connectMeshPeer(userId, fromInstanceId, targetRef, port)
     );
 
+    // Wire live per-instance outbound domain egress policy for both Server & Browser VMs
+    this.wisp.setEgressPolicyLookup((userId, instanceId) =>
+      this.egressPolicies.get(this.key(userId, instanceId))
+    );
+    void this.primeEgressPolicies();
+
     if (this.config.idleTimeoutMs > 0) {
       this.idleTimer = setInterval(() => {
         void this.reapIdleInstances();
       }, 60_000);
       this.idleTimer.unref();
+    }
+  }
+
+  private async primeEgressPolicies(): Promise<void> {
+    try {
+      const all = await this.storage.listAllInstances();
+      for (const meta of all) {
+        this.egressPolicies.set(this.key(meta.userId, meta.id), meta.egressPolicy);
+      }
+    } catch {
+      // ignore startup race
     }
   }
 
@@ -350,22 +385,27 @@ export class VmManager {
 
   async listViews(userId: string): Promise<InstanceView[]> {
     const metas = await this.storage.listInstances(userId);
+    for (const meta of metas) {
+      this.egressPolicies.set(this.key(meta.userId, meta.id), meta.egressPolicy);
+    }
     return Promise.all(metas.map((meta) => this.toView(meta)));
   }
 
   async getView(userId: string, instanceId: string): Promise<InstanceView | null> {
     const meta = await this.storage.readMeta(userId, instanceId);
     if (!meta) return null;
+    this.egressPolicies.set(this.key(meta.userId, meta.id), meta.egressPolicy);
     return this.toView(meta);
   }
 
   private async toView(meta: InstanceMeta): Promise<InstanceView> {
     const rt = this.runtime.get(this.key(meta.userId, meta.id));
     const paths = this.storage.instancePaths(meta.userId, meta.id);
-    const [diskUsageBytes, workUsageBytes, secretCount, tsCreds, nbCreds] = await Promise.all([
+    const [diskUsageBytes, workUsageBytes, secretCount, snapshotCount, tsCreds, nbCreds] = await Promise.all([
       this.storage.allocatedFileBytes(paths.dataImgPath),
       this.storage.dirUsageBytes(paths.workDir),
       this.secrets.countEffectiveSecrets(meta.userId, meta.id),
+      this.snapshots.count(paths.dir),
       this.tailscaleCreds.read(meta.userId, meta.id),
       this.netbirdCreds.read(meta.userId, meta.id)
     ]);
@@ -394,11 +434,13 @@ export class VmManager {
       ...meta,
       status: rt?.status ?? "stopped",
       errorMessage: rt?.errorMessage,
+      diskError: rt?.diskError,
       meshHostname: meshHostnameForMeta(meta),
       diskUsageBytes,
       workUsageBytes,
       secretCount,
       publicShareCount: this.shares.countForInstance(meta.userId, meta.id),
+      snapshotCount,
       hasTailscaleAuthKey: Boolean(tsCreds.authKey),
       hasTailscaleState: Boolean(tsCreds.state),
       tailscaleStatus: rt?.tailscaleStatus,
@@ -418,9 +460,13 @@ export class VmManager {
     computeMode?: ComputeMode;
     desktop?: boolean;
     desktopSize?: DesktopSizePreset;
+    browserGpu?: boolean;
+    browserAudio?: boolean;
+    browserCamera?: boolean;
     memoryMiB?: number;
     cpus?: number;
     network?: boolean;
+    egressPolicy?: Partial<InstanceEgressPolicy>;
     keepAlive?: boolean;
     autoStartOnBoot?: boolean;
     startupCommand?: string;
@@ -448,6 +494,7 @@ export class VmManager {
     );
     const cpus = Math.max(1, Math.min(this.config.maxCpusPerInstance, Math.floor(params.cpus ?? this.config.defaultCpus)));
     const network = params.network ?? true;
+    const egressPolicy = sanitizeEgressPolicy(params.egressPolicy);
     const keepAlive = computeMode === "server" ? Boolean(params.keepAlive) : false;
     const autoStartOnBoot = computeMode === "server" ? Boolean(params.autoStartOnBoot) : false;
     const startupCommand = (params.startupCommand ?? "").trim().slice(0, 2000);
@@ -467,15 +514,21 @@ export class VmManager {
       computeMode,
       desktop,
       desktopSize,
+      browserGpu: params.browserGpu,
+      browserAudio: params.browserAudio,
+      browserCamera: params.browserCamera,
       memoryMiB,
       cpus,
       network,
+      egressPolicy,
       keepAlive,
       autoStartOnBoot,
       startupCommand,
       tailscale,
       netbird
     });
+
+    this.egressPolicies.set(this.key(params.userId, meta.id), meta.egressPolicy);
 
     if (typeof params.tailscaleAuthKey === "string" && params.tailscaleAuthKey.trim()) {
       await this.tailscaleCreds.updateAuthKey(params.userId, meta.id, params.tailscaleAuthKey);
@@ -497,9 +550,13 @@ export class VmManager {
       computeMode?: ComputeMode;
       desktop?: boolean;
       desktopSize?: DesktopSizePreset;
+      browserGpu?: boolean;
+      browserAudio?: boolean;
+      browserCamera?: boolean;
       memoryMiB?: number;
       cpus?: number;
       network?: boolean;
+      egressPolicy?: Partial<InstanceEgressPolicy>;
       keepAlive?: boolean;
       autoStartOnBoot?: boolean;
       startupCommand?: string;
@@ -532,6 +589,15 @@ export class VmManager {
     if (typeof patch.desktopSize === "string") {
       meta.desktopSize = sanitizeDesktopSize(patch.desktopSize);
     }
+    if (typeof patch.browserGpu === "boolean") {
+      meta.browserGpu = patch.browserGpu;
+    }
+    if (typeof patch.browserAudio === "boolean") {
+      meta.browserAudio = patch.browserAudio;
+    }
+    if (typeof patch.browserCamera === "boolean") {
+      meta.browserCamera = patch.browserCamera;
+    }
     if (typeof patch.memoryMiB === "number" && Number.isFinite(patch.memoryMiB)) {
       meta.memoryMiB = Math.max(
         this.config.minMemoryMiB,
@@ -543,6 +609,9 @@ export class VmManager {
     }
     if (typeof patch.network === "boolean") {
       meta.network = patch.network;
+    }
+    if (patch.egressPolicy && typeof patch.egressPolicy === "object") {
+      meta.egressPolicy = sanitizeEgressPolicy({ ...meta.egressPolicy, ...patch.egressPolicy });
     }
     if (typeof patch.keepAlive === "boolean") {
       meta.keepAlive = patch.keepAlive;
@@ -588,6 +657,7 @@ export class VmManager {
     }
     meta.updatedAt = new Date().toISOString();
     await this.storage.writeMeta(meta);
+    this.egressPolicies.set(this.key(userId, instanceId), meta.egressPolicy);
     return this.toView(meta);
   }
 
@@ -611,7 +681,144 @@ export class VmManager {
     if (meta.computeMode === "browser") {
       throw new Error("Browser-compute instances run locally in your browser. Switch compute mode to Server in Settings to start on the server.");
     }
+    return this.bootOrRestoreInstance(meta);
+  }
 
+  async listSnapshots(userId: string, instanceId: string): Promise<InstanceSnapshotSummary[]> {
+    const meta = await this.storage.readMeta(userId, instanceId);
+    if (!meta) throw new Error("Instance not found");
+    const paths = this.storage.instancePaths(userId, instanceId);
+    return this.snapshots.list(paths.dir, getInstalledUnkernelVersion());
+  }
+
+  async createSnapshot(
+    userId: string,
+    instanceId: string,
+    opts?: { name?: string; stopAfter?: boolean }
+  ): Promise<InstanceSnapshotSummary> {
+    const meta = await this.storage.readMeta(userId, instanceId);
+    if (!meta) throw new Error("Instance not found");
+    if (meta.computeMode === "browser") {
+      throw new Error("Server snapshots are only supported on Server-Compute instances.");
+    }
+
+    const k = this.key(userId, instanceId);
+    const rt = this.runtime.get(k);
+    if (!rt?.vm || rt.status !== "running") {
+      throw new Error("Instance must be running to capture a live snapshot");
+    }
+
+    const paths = this.storage.instancePaths(userId, instanceId);
+    const existingCount = await this.snapshots.count(paths.dir);
+    if (existingCount >= this.config.maxSnapshotsPerInstance) {
+      throw new Error(`Snapshot limit reached (max ${this.config.maxSnapshotsPerInstance} per instance). Delete an older snapshot first.`);
+    }
+
+    const cleanName = (opts?.name?.trim() || `Checkpoint ${new Date().toISOString().slice(11, 19)}`).slice(0, 48);
+    const snapshotId = generateSnapshotId(cleanName);
+    const stopAfter = Boolean(opts?.stopAfter);
+    const currentVersion = getInstalledUnkernelVersion();
+
+    let savedMeta: StoredSnapshotMeta | null = null;
+    await rt.vm.snapshot({
+      dropCaches: true,
+      commitTimeoutMs: 45_000,
+      commit: async (snap) => {
+        const encoded = encodeSnapshot(snap);
+        savedMeta = await this.snapshots.writeSnapshot({
+          instanceDir: paths.dir,
+          snapshotId,
+          name: cleanName,
+          encodedVmSnap: encoded,
+          sourceDataImgPath: paths.dataImgPath,
+          meta: {
+            unkernelVersion: currentVersion,
+            fingerprint: snap.fingerprint,
+            distro: meta.distro,
+            cpus: snap.cpus ?? Math.max(1, Math.min(this.config.maxCpusPerInstance, meta.cpus || 1)),
+            memoryMiB: meta.memoryMiB,
+            desktop: meta.desktop,
+            desktopSize: meta.desktopSize,
+            network: meta.network,
+            mac: deterministicMacForInstance(meta.id),
+            hasTailscale: Boolean(meta.network && meta.tailscale?.enabled),
+            hasNetBird: Boolean(rt.netbirdEnabled)
+          }
+        });
+      },
+      hold: () => (stopAfter ? "stop" : "continue")
+    });
+
+    if (stopAfter && rt.vm) {
+      await Promise.race([rt.vm.exited, new Promise((r) => setTimeout(r, 3_000))]).catch(() => {});
+    }
+
+    if (!savedMeta) {
+      throw new Error("Snapshot commit did not produce metadata");
+    }
+    rt.lastActivityMs = Date.now();
+    return this.snapshots.toSummary(savedMeta, currentVersion);
+  }
+
+  async restoreSnapshot(userId: string, instanceId: string, snapshotId: string): Promise<InstanceView> {
+    const meta = await this.storage.readMeta(userId, instanceId);
+    if (!meta) throw new Error("Instance not found");
+    if (meta.computeMode === "browser") {
+      throw new Error("Server snapshots are only supported on Server-Compute instances.");
+    }
+
+    const paths = this.storage.instancePaths(userId, instanceId);
+    const snapMeta = await this.snapshots.readMeta(paths.dir, snapshotId);
+    if (!snapMeta) {
+      throw new Error("Snapshot not found");
+    }
+
+    const currentVersion = getInstalledUnkernelVersion();
+    if (snapMeta.unkernelVersion && snapMeta.unkernelVersion !== currentVersion) {
+      throw new Error(
+        `Snapshot was captured with unkernel ${snapMeta.unkernelVersion} (current: ${currentVersion}) and cannot be restored after a kernel upgrade.`
+      );
+    }
+
+    // Stop any running instance first so the disk file is unlocked and clean
+    await this.stopInstance(userId, instanceId);
+
+    // Restore the exact sparse disk image + .kwsnap timestamp companion
+    await this.snapshots.restoreDiskFiles(paths.dir, snapshotId, paths.dataImgPath);
+    const snapBytes = await this.snapshots.readVmSnapBytes(paths.dir, snapshotId);
+
+    // Keep instance metadata aligned with restored snapshot geometry
+    if (
+      meta.cpus !== snapMeta.cpus ||
+      meta.memoryMiB !== snapMeta.memoryMiB ||
+      meta.desktop !== snapMeta.desktop ||
+      meta.desktopSize !== snapMeta.desktopSize ||
+      meta.network !== snapMeta.network
+    ) {
+      meta.cpus = snapMeta.cpus;
+      meta.memoryMiB = snapMeta.memoryMiB;
+      meta.desktop = snapMeta.desktop;
+      meta.desktopSize = snapMeta.desktopSize;
+      meta.network = snapMeta.network;
+      meta.updatedAt = new Date().toISOString();
+      await this.storage.writeMeta(meta);
+    }
+
+    return this.bootOrRestoreInstance(meta, { snapMeta, snapBytes });
+  }
+
+  async deleteSnapshot(userId: string, instanceId: string, snapshotId: string): Promise<boolean> {
+    const meta = await this.storage.readMeta(userId, instanceId);
+    if (!meta) throw new Error("Instance not found");
+    const paths = this.storage.instancePaths(userId, instanceId);
+    return this.snapshots.remove(paths.dir, snapshotId);
+  }
+
+  private async bootOrRestoreInstance(
+    meta: InstanceMeta,
+    restoreOpt?: { snapMeta: StoredSnapshotMeta; snapBytes: Uint8Array }
+  ): Promise<InstanceView> {
+    const { userId, id: instanceId } = meta;
     const k = this.key(userId, instanceId);
     const existing = this.runtime.get(k);
     if (existing) {
@@ -632,6 +839,8 @@ export class VmManager {
       throw new Error(`Running instance limit reached (max ${this.config.maxRunningPerUser} running per user)`);
     }
 
+    this.egressPolicies.set(k, meta.egressPolicy);
+
     const rt: RunningInstance = {
       key: k,
       userId,
@@ -650,10 +859,25 @@ export class VmManager {
         const paths = this.storage.instancePaths(userId, instanceId);
         await fsp.mkdir(paths.workDir, { recursive: true });
         await this.distros.ensureDataDisk(paths.dataImgPath);
-        const distroPath = await this.distros.resolveDistroPath(meta.distro);
+        const distroId = restoreOpt ? restoreOpt.snapMeta.distro : meta.distro;
+        const distroPath = await this.distros.resolveDistroPath(distroId);
+
+        const enableNetwork = restoreOpt ? restoreOpt.snapMeta.network : meta.network;
+        const enableTailscale = restoreOpt
+          ? restoreOpt.snapMeta.hasTailscale && Boolean(meta.tailscale?.enabled)
+          : Boolean(enableNetwork && meta.tailscale?.enabled);
+        const enableNetBird = restoreOpt
+          ? restoreOpt.snapMeta.hasNetBird
+          : Boolean(enableNetwork && meta.netbird?.enabled);
+        const mac = restoreOpt ? restoreOpt.snapMeta.mac : deterministicMacForInstance(meta.id);
+        const cpus = restoreOpt
+          ? restoreOpt.snapMeta.cpus
+          : Math.max(1, Math.min(this.config.maxCpusPerInstance, meta.cpus || 1));
+        const desktop = restoreOpt ? restoreOpt.snapMeta.desktop : meta.desktop;
+        const desktopSize = restoreOpt ? restoreOpt.snapMeta.desktopSize : meta.desktopSize;
 
         let tailscaleSpec: TailscaleSpec | undefined;
-        if (meta.network && meta.tailscale?.enabled) {
+        if (enableTailscale) {
           const tsCreds = await this.tailscaleCreds.read(userId, instanceId);
           const validatedControlUrl = meta.tailscale.controlURL
             ? await validateControlUrl(meta.tailscale.controlURL, this.config.allowPrivateNetwork)
@@ -710,43 +934,16 @@ export class VmManager {
           }
         };
 
-        const vm = await createKernel({
-          worker: true,
-          distro: distroPath,
-          disks: [{ kind: "file", path: paths.dataImgPath }],
-          net: meta.network
-            ? {
-                kind: "net",
-                backend: {
-                  kind: "wisp",
-                  servers: this.wisp.url,
-                  headers: this.wisp.headersForInstance(userId, instanceId)
-                },
-                ...(tailscaleSpec ? { tailscale: tailscaleSpec } : {}),
-                hostLoopback: false
-              }
-            : undefined,
-          ...(tailscaleSpec ? { onTailscale: handleTailscaleEvent } : {}),
-          memoryMiB: meta.memoryMiB,
-          cpus: Math.max(1, Math.min(this.config.maxCpusPerInstance, meta.cpus || 1)),
-          jit: true,
-          display: meta.desktop ? parseDesktopSize(meta.desktopSize) : false,
-          log: (msg) => {
-            if (process.env.DEBUG_VM === "1") {
-              console.log(`[vm:${meta.id}] ${msg}`);
-            }
-          }
-        });
-
-        // Explicitly mount /work over 9p, RAM-only read-only /run/kernbox/secrets, and helper commands
-        await vm.mount("/work", nodeFs(paths.workDir));
+        // Pre-populate RAM-only secrets & prepare 9p host mounts so createKernel
+        // registers them on restore AND fresh boots await them cleanly before startupCommand/exec.
         await this.populateSecretsFs(rt);
-        await vm.mount("/run/kernbox/secrets", rt.secretsFs, { readOnly: true });
-        await registerKernboxCompatCommand(vm);
+        const mountEntries: Array<{ mountPath: string; fs: ReturnType<typeof nodeFs> | MemoryFs; readOnly?: boolean }> = [
+          { mountPath: "/work", fs: nodeFs(paths.workDir) },
+          { mountPath: "/run/kernbox/secrets", fs: rt.secretsFs, readOnly: true }
+        ];
 
-        // Optional per-instance NetBird Mesh VPN (cached static arm64 binary + RAM-only encrypted state)
         let nbLaunch: { setupKey?: string; managementURL?: string } | null = null;
-        if (meta.network && meta.netbird?.enabled) {
+        if (enableNetBird) {
           const validatedMgmtUrl = meta.netbird.managementURL
             ? await validateControlUrl(meta.netbird.managementURL, this.config.allowPrivateNetwork)
             : undefined;
@@ -770,10 +967,63 @@ export class VmManager {
           rt.netbirdUnsubscribe = nbStateFs.onChange(() => {
             this.scheduleNetBirdStateSave(rt);
           });
-          await vm.mount(NETBIRD_BIN_MOUNT, nodeFs(nbBinDir), { readOnly: true });
-          await vm.mount(NETBIRD_STATE_MOUNT, nbStateFs);
+          mountEntries.push({ mountPath: NETBIRD_BIN_MOUNT, fs: nodeFs(nbBinDir), readOnly: true });
+          mountEntries.push({ mountPath: NETBIRD_STATE_MOUNT, fs: nbStateFs });
           nbLaunch = { setupKey: nbCreds.setupKey, managementURL: validatedMgmtUrl };
         }
+
+        const mounts: MountsOption = {};
+        for (const entry of mountEntries) {
+          mounts[entry.mountPath] = entry.readOnly ? { fs: entry.fs, readOnly: true } : entry.fs;
+        }
+
+        const decodedRestore = restoreOpt ? decodeSnapshot(restoreOpt.snapBytes) : undefined;
+
+        const vm = await createKernel({
+          worker: true,
+          ...(decodedRestore ? { restore: decodedRestore, transferRestore: true, mounts } : {}),
+          distro: distroPath,
+          disks: [{ kind: "file", path: paths.dataImgPath }],
+          net: enableNetwork
+            ? {
+                kind: "net",
+                mac,
+                backend: {
+                  kind: "wisp",
+                  servers: this.wisp.url,
+                  headers: this.wisp.headersForInstance(userId, instanceId)
+                },
+                ...(tailscaleSpec ? { tailscale: tailscaleSpec } : {}),
+                hostLoopback: false
+              }
+            : undefined,
+          ...(tailscaleSpec ? { onTailscale: handleTailscaleEvent } : {}),
+          onDiskError: (_index, err) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            rt.diskError = msg;
+            console.error(`[vm:${meta.id}] Disk flush error:`, msg);
+          },
+          memoryMiB: meta.memoryMiB,
+          cpus,
+          jit: true,
+          display: desktop ? parseDesktopSize(desktopSize) : false,
+          log: (msg) => {
+            if (process.env.DEBUG_VM === "1") {
+              console.log(`[vm:${meta.id}] ${msg}`);
+            }
+          }
+        });
+
+        // On fresh boots, await explicit vm.mount() calls so /work, /run/kernbox/secrets,
+        // and NetBird mounts are 100% mounted before startupCommand or /exec runs.
+        // (On restore, createKernel already awaited restoreMounts() for all entries in `mounts`.)
+        if (!decodedRestore) {
+          for (const entry of mountEntries) {
+            await vm.mount(entry.mountPath, entry.fs, entry.readOnly ? { readOnly: true } : undefined);
+          }
+        }
+
+        await registerKernboxCompatCommand(vm);
 
         rt.vm = vm;
         rt.status = "running";
@@ -783,7 +1033,7 @@ export class VmManager {
         meta.updatedAt = meta.lastStartedAt;
         await this.storage.writeMeta(meta);
 
-        if (nbLaunch) {
+        if (nbLaunch && !restoreOpt) {
           void this.startNetBirdAgent(rt, meta, nbLaunch.setupKey, nbLaunch.managementURL).catch((err) => {
             const msg = err instanceof Error ? err.message : String(err);
             console.warn(`[vm:${meta.id}] NetBird startup failed: ${msg}`);
@@ -793,8 +1043,8 @@ export class VmManager {
           });
         }
 
-        // Run optional startup command in a dedicated persistent "⚡ Startup" terminal tab
-        if (meta.startupCommand.trim()) {
+        // Run optional startup command on fresh boots (restored snapshots already have their running state)
+        if (!restoreOpt && meta.startupCommand.trim()) {
           await this.spawnStartupTerminal(rt, meta).catch((err) => {
             console.warn(`[vm:${meta.id}] Failed to spawn startup command: ${err instanceof Error ? err.message : String(err)}`);
           });
@@ -938,13 +1188,18 @@ export class VmManager {
       computeMode: source.computeMode,
       desktop: source.desktop,
       desktopSize: source.desktopSize,
+      browserGpu: source.browserGpu,
+      browserAudio: source.browserAudio,
+      browserCamera: source.browserCamera,
       memoryMiB: source.memoryMiB,
       cpus: source.cpus,
       network: source.network,
+      egressPolicy: source.egressPolicy,
       keepAlive: source.keepAlive,
       autoStartOnBoot: false,
       startupCommand: source.startupCommand
     });
+    this.egressPolicies.set(this.key(userId, clonedMeta.id), clonedMeta.egressPolicy);
 
     const srcPaths = this.storage.instancePaths(userId, sourceId);
     const dstPaths = this.storage.instancePaths(userId, clonedMeta.id);
@@ -967,6 +1222,7 @@ export class VmManager {
     const paths = this.storage.instancePaths(userId, instanceId);
     await fsp.rm(paths.dataImgPath, { force: true });
     await fsp.rm(`${paths.dataImgPath}.kwsnap`, { force: true });
+    await this.snapshots.removeAll(paths.dir);
     await this.distros.ensureDataDisk(paths.dataImgPath);
 
     if (!keepWork) {
@@ -983,6 +1239,7 @@ export class VmManager {
     const meta = await this.storage.readMeta(userId, instanceId);
     if (!meta) throw new Error("Instance not found");
     await this.stopInstance(userId, instanceId);
+    this.egressPolicies.delete(this.key(userId, instanceId));
     await this.shares.revokeAllForInstance(userId, instanceId);
     await this.secrets.deleteAllInstanceSecrets(userId, instanceId);
     await this.tailscaleCreds.deleteAll(userId, instanceId);

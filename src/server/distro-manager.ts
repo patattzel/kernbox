@@ -25,7 +25,7 @@ const DISTROS: readonly DistroMeta[] = [
   {
     id: "debian",
     label: "Debian 13",
-    description: "Full Debian aarch64 userland (~57 MB image) with apt, bash, and glibc.",
+    description: "Full Debian aarch64 userland (~78 MB image) with apt, bash, and glibc.",
     shell: "/bin/bash",
     packageManager: "apt"
   },

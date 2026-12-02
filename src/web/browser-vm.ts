@@ -12,10 +12,25 @@ export interface LocalTerminalTab {
   listeners: Set<(chunk: Uint8Array) => void>;
 }
 
+export type BrowserAudioState = "idle" | "waiting" | "running" | "closed" | "unavailable";
+
+interface AudioOutLike {
+  readonly state: string;
+  readonly playing: boolean;
+  muted: boolean;
+  resume(): void;
+  close(): Promise<void>;
+}
+
+interface ClosableMedia {
+  close?: () => void | Promise<void>;
+}
+
 export interface BrowserVmRecord {
   instanceId: string;
   status: "starting" | "running" | "stopping" | "error";
   errorMessage?: string;
+  diskError?: string;
   vm: WorkerKernel | null;
   workFs: MemoryFs | null;
   workDirty: boolean;
@@ -23,6 +38,13 @@ export interface BrowserVmRecord {
   workSyncTimer: number | null;
   workUnsub: (() => void) | null;
   storageBackend: "opfs" | "idb" | "memory";
+  gpuEnabled: boolean;
+  audioOut: AudioOutLike | null;
+  audioIn: ClosableMedia | null;
+  camera: ClosableMedia | null;
+  audioState: BrowserAudioState;
+  audioMuted: boolean;
+  desktopEnabled: boolean;
   terminals: Map<string, LocalTerminalTab>;
   nextTabNum: number;
   startPromise?: Promise<void>;
@@ -37,18 +59,35 @@ function parseDesktopSize(preset: DesktopSizePreset): { width: number; height: n
   return { width: w || 1024, height: h || 640 };
 }
 
+function buildMemoryFallback(targetMiB: number): number[] {
+  const ladder = [1024, 512, 384, 256, 128];
+  return ladder.filter((m) => m < targetMiB);
+}
+
 /**
  * Manages local in-browser WebAssembly Linux VMs powered by `unkernel/web`.
  * Runs 100% on the user's own CPU/RAM with OPFS/IndexedDB persistence,
- * direct 60 FPS SharedArrayBuffer framebuffer rendering, SSRF-safe Cloudron Wisp
- * networking, and bidirectional `/work` sync to `/app/data`.
+ * direct 60 FPS SharedArrayBuffer / WebGL2 virtio-gpu rendering, optional WebAudio/Camera,
+ * SSRF-safe Cloudron Wisp networking, and bidirectional `/work` sync to `/app/data`.
  */
 export class BrowserVmManager {
   private readonly records = new Map<string, BrowserVmRecord>();
   private readonly onChangeCallback: () => void;
+  private readonly onNotifyCallback?: (msg: string, kind?: "info" | "success" | "error") => void;
+  private unkernelVersion = "";
 
-  constructor(onChange: () => void) {
+  constructor(onChange: () => void, onNotify?: (msg: string, kind?: "info" | "success" | "error") => void) {
     this.onChangeCallback = onChange;
+    this.onNotifyCallback = onNotify;
+  }
+
+  setUnkernelVersion(version: string): void {
+    this.unkernelVersion = version.trim();
+  }
+
+  private assetUrl(filename: string): string {
+    const q = this.unkernelVersion ? `?v=${encodeURIComponent(this.unkernelVersion)}` : "";
+    return `${window.location.origin}/unkernel/${filename}${q}`;
   }
 
   getRecord(instanceId: string): BrowserVmRecord | undefined {
@@ -57,6 +96,23 @@ export class BrowserVmManager {
 
   isRunning(instanceId: string): boolean {
     return this.records.get(instanceId)?.status === "running";
+  }
+
+  hasActiveOrDirtyVms(): boolean {
+    for (const rec of this.records.values()) {
+      if (rec.status === "running" || rec.status === "starting" || rec.workDirty) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  flushAllDirtyWorkBestEffort(): void {
+    for (const rec of this.records.values()) {
+      if (rec.workDirty && !rec.workSyncing) {
+        void this.syncWorkToServer(rec.instanceId).catch(() => {});
+      }
+    }
   }
 
   getStats(instanceId: string): InstanceStatsView | undefined {
@@ -96,6 +152,13 @@ export class BrowserVmManager {
     return Boolean(rec?.vm && rec.status === "running" && rec.vm.display?.mode);
   }
 
+  getDisplayMode(instanceId: string): { width: number; height: number } | null {
+    const rec = this.records.get(instanceId);
+    const mode = rec?.vm && rec.status === "running" ? rec.vm.display?.mode : null;
+    if (!mode || mode.width <= 0 || mode.height <= 0) return null;
+    return { width: mode.width, height: mode.height };
+  }
+
   getFrame(instanceId: string): DisplayFrame | null {
     const rec = this.records.get(instanceId);
     if (!rec?.vm || rec.status !== "running") return null;
@@ -104,6 +167,66 @@ export class BrowserVmManager {
     } catch {
       return null;
     }
+  }
+
+  /**
+   * Attempts direct zero-readback WebGL2 virtio-gpu scanout rendering when a GL/KMS client
+   * is active on the Browser-VM. Returns `true` if a new GPU frame was drawn, `false` if GPU
+   * scanout is active and unchanged, or `null` if no GPU scanout is active (fall back to `getFrame`).
+   */
+  drawGpuFrame(instanceId: string, ctx: CanvasRenderingContext2D, force = false): boolean | null {
+    const rec = this.records.get(instanceId);
+    if (!rec?.vm || rec.status !== "running" || !rec.gpuEnabled) return null;
+    try {
+      const glHost = rec.vm.gl as unknown as {
+        gpu?: { drawFrame?: (c: CanvasRenderingContext2D, force?: boolean) => boolean | null };
+      } | undefined;
+      if (glHost?.gpu?.drawFrame) {
+        return glHost.gpu.drawFrame(ctx, force);
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  getAudioInfo(instanceId: string): { enabled: boolean; state: BrowserAudioState; muted: boolean; playing: boolean } {
+    const rec = this.records.get(instanceId);
+    if (!rec?.audioOut) {
+      return { enabled: false, state: "unavailable", muted: false, playing: false };
+    }
+    return {
+      enabled: true,
+      state: rec.audioState,
+      muted: rec.audioMuted,
+      playing: Boolean(rec.audioOut.playing)
+    };
+  }
+
+  resumeAudio(instanceId: string): void {
+    const rec = this.records.get(instanceId);
+    if (!rec?.audioOut) return;
+    try {
+      rec.audioOut.resume();
+    } catch {
+      // ignore
+    }
+  }
+
+  toggleAudioMute(instanceId: string): boolean {
+    const rec = this.records.get(instanceId);
+    if (!rec?.audioOut) return false;
+    rec.audioOut.muted = !rec.audioOut.muted;
+    rec.audioMuted = rec.audioOut.muted;
+    if (!rec.audioMuted) {
+      try {
+        rec.audioOut.resume();
+      } catch {
+        // ignore
+      }
+    }
+    this.onChangeCallback();
+    return rec.audioMuted;
   }
 
   getEvdev(instanceId: string): Evdev | undefined {
@@ -151,6 +274,13 @@ export class BrowserVmManager {
       workSyncTimer: null,
       workUnsub: null,
       storageBackend: "idb",
+      gpuEnabled: Boolean(inst.browserGpu),
+      audioOut: null,
+      audioIn: null,
+      camera: null,
+      audioState: "idle",
+      audioMuted: false,
+      desktopEnabled: Boolean(inst.desktop),
       terminals: new Map(),
       nextTabNum: 1
     };
@@ -171,7 +301,33 @@ export class BrowserVmManager {
         const wsProto = window.location.protocol === "https:" ? "wss:" : "ws:";
         const wispUrl = `${wsProto}//${window.location.host}/ws/instances/${encodeURIComponent(inst.id)}/wisp`;
         const distroUrl = `${window.location.origin}/api/distros/${encodeURIComponent(inst.distro)}/image`;
-        const kernelUrl = `${window.location.origin}/unkernel/unkernel.wasm`;
+        const kernelUrl = this.assetUrl("unkernel.wasm");
+
+        let audioOut: ReturnType<typeof uk.createAudioOut> | undefined;
+        let audioIn: ReturnType<typeof uk.createAudioIn> | undefined;
+        let camera: ReturnType<typeof uk.createCamera> | undefined;
+
+        if (inst.browserAudio && typeof uk.createAudioOut === "function") {
+          audioOut = uk.createAudioOut({
+            onChange: (st) => {
+              rec.audioState = (st as BrowserAudioState) || "idle";
+              this.onChangeCallback();
+            }
+          });
+          rec.audioOut = audioOut;
+          if (typeof uk.createAudioIn === "function") {
+            audioIn = uk.createAudioIn();
+            rec.audioIn = audioIn as unknown as ClosableMedia;
+          }
+        }
+        if (inst.browserCamera && typeof uk.createCamera === "function") {
+          camera = uk.createCamera();
+          rec.camera = camera as unknown as ClosableMedia;
+        }
+
+        const enableGpu = Boolean(inst.browserGpu);
+        const hasWebGpu = typeof navigator !== "undefined" && "gpu" in navigator;
+        const memoryFallbackMiB = buildMemoryFallback(inst.memoryMiB);
 
         const vm = await uk.createKernel({
           worker: true,
@@ -187,9 +343,30 @@ export class BrowserVmManager {
             }
           ],
           memoryMiB: inst.memoryMiB,
+          ...(memoryFallbackMiB.length > 0 ? { memoryFallbackMiB } : {}),
           cpus: Math.max(1, Math.min(4, inst.cpus || 2)),
           jit: true,
           display: inst.desktop ? parseDesktopSize(inst.desktopSize) : false,
+          ...(enableGpu
+            ? {
+                gl: {
+                  module: this.assetUrl("virgl.mjs"),
+                  wasm: this.assetUrl("virgl.wasm")
+                },
+                gpu: true,
+                ...(hasWebGpu ? { vk: { shaderWasm: this.assetUrl("kwvk-naga.wasm") } } : {}),
+                ...(inst.distro === "debian" ? { va: true } : {})
+              }
+            : {}),
+          ...(audioOut ? { sound: audioOut } : {}),
+          ...(audioIn ? { soundIn: audioIn } : {}),
+          ...(camera ? { camera } : {}),
+          onDiskError: (_index, err) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            rec.diskError = msg;
+            this.onNotifyCallback?.(`Browser storage disk error (${inst.name}): ${msg}`, "error");
+            this.onChangeCallback();
+          },
           net: inst.network
             ? {
                 kind: "net",
@@ -251,15 +428,33 @@ export class BrowserVmManager {
     }
 
     const vm = rec.vm;
+    const desktopEnabled = rec.desktopEnabled;
     this.cleanupRecord(rec);
     if (vm) {
+      if (desktopEnabled) {
+        await vm.exec("/bin/sh", ["-c", "pkill -x Xorg 2>/dev/null || true"], { user: "root" }).catch(() => {});
+      }
       try {
-        await vm.sync({ timeout: 2500 });
+        await vm.sync({ timeout: 5000 });
       } catch {
         // ignore
       }
       try {
-        await vm.stop({ code: 0, reason: "stopped by user" });
+        const poweroffP = vm.exec("poweroff", [], { user: "root" }).catch(() => {
+          vm.write("\npoweroff\n");
+        });
+        await Promise.race([
+          vm.exited,
+          (async () => {
+            await poweroffP;
+            await new Promise((r) => setTimeout(r, 3000));
+          })()
+        ]);
+      } catch {
+        // fall through to hard stop
+      }
+      try {
+        await Promise.race([vm.exited, vm.stop({ code: 0, reason: "stopped by user" })]);
       } catch {
         // ignore
       }
@@ -529,6 +724,26 @@ export class BrowserVmManager {
       tab.listeners.clear();
     }
     rec.terminals.clear();
+    if (rec.audioOut) {
+      void rec.audioOut.close().catch(() => {});
+      rec.audioOut = null;
+    }
+    if (rec.audioIn) {
+      try {
+        void Promise.resolve(rec.audioIn.close?.()).catch(() => {});
+      } catch {
+        // ignore
+      }
+      rec.audioIn = null;
+    }
+    if (rec.camera) {
+      try {
+        void Promise.resolve(rec.camera.close?.()).catch(() => {});
+      } catch {
+        // ignore
+      }
+      rec.camera = null;
+    }
     rec.vm = null;
   }
 }

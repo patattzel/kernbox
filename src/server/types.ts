@@ -78,6 +78,28 @@ export interface InstanceNetBirdStatusView {
   error?: string;
 }
 
+export type EgressPolicyMode = "allow-all" | "allowlist" | "denylist";
+
+export interface InstanceEgressPolicy {
+  mode: EgressPolicyMode;
+  domains: string[];
+}
+
+export interface InstanceSnapshotSummary {
+  id: string;
+  name: string;
+  createdAt: string;
+  sizeBytes: number;
+  ramSnapBytes: number;
+  diskSnapBytes: number;
+  unkernelVersion: string;
+  compatible: boolean;
+  distro: DistroId;
+  cpus: number;
+  memoryMiB: number;
+  desktop: boolean;
+}
+
 export interface InstanceMeta {
   id: string;
   userId: string;
@@ -86,9 +108,13 @@ export interface InstanceMeta {
   computeMode: ComputeMode;
   desktop: boolean;
   desktopSize: DesktopSizePreset;
+  browserGpu: boolean;
+  browserAudio: boolean;
+  browserCamera: boolean;
   memoryMiB: number;
   cpus: number;
   network: boolean;
+  egressPolicy: InstanceEgressPolicy;
   keepAlive: boolean;
   autoStartOnBoot: boolean;
   startupCommand: string;
@@ -121,11 +147,13 @@ export interface InstanceStatsView {
 export interface InstanceView extends InstanceMeta {
   status: InstanceStatus;
   errorMessage?: string;
+  diskError?: string;
   meshHostname: string;
   diskUsageBytes: number;
   workUsageBytes: number;
   secretCount: number;
   publicShareCount: number;
+  snapshotCount: number;
   hasTailscaleAuthKey: boolean;
   hasTailscaleState: boolean;
   tailscaleStatus?: InstanceTailscaleStatusView;
