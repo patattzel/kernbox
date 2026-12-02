@@ -750,13 +750,22 @@ async function launchDesktopSession(
   const script = install ? buildDesktopInstallScript(inst.distro, layout) : buildDesktopStartScript();
   try {
     if (inst.computeMode === "browser") {
-      const tab = await browserVms.runCommandInNewTab(inst, "🖥️ Xorg", script);
       if (install) {
+        const tab = await browserVms.runCommandInNewTab(inst, "🖥️ Xorg", script);
         state.activeTabId = tab.id;
         renderApp(true);
         toast("Installing lightweight desktop — switch back to 🖥️ Desktop once Xorg starts!", "info");
       } else {
         toast("Launching Xorg on /dev/fb0…", "info");
+        const res = await browserVms.exec(inst.id, "/bin/sh", ["-c", script]);
+        const out = `${res.stdout}\n${res.stderr}`.trim();
+        if (out.includes("Desktop not installed yet")) {
+          toast("Desktop not installed yet — click Install & Start Desktop first.", "error");
+        } else if (out.includes("did not start")) {
+          toast("Xorg did not start — check /tmp/xorg.log in Shell.", "error");
+        } else {
+          toast("Xorg desktop started on /dev/fb0", "success");
+        }
       }
     } else {
       const { terminal } = await api.spawnTerminal(inst.id, 100, 30);
