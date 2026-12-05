@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import path from "node:path";
 import type { Writable } from "node:stream";
 import {
   createKernel,
@@ -42,6 +43,12 @@ import {
   type InstanceStorage
 } from "./storage.js";
 import { sanitizeTailscaleConfig, TailscaleCredentialStore, validateControlUrl } from "./tailscale-store.js";
+import {
+  sanitizeTemplateName,
+  sanitizeTemplateRecipe,
+  TemplateStore,
+  type UpdateTemplatePatch
+} from "./templates.js";
 import type {
   ComputeMode,
   DesktopSizePreset,
@@ -55,6 +62,8 @@ import type {
   InstanceTailscaleConfig,
   InstanceTailscaleStatusView,
   InstanceView,
+  TemplateBuildJob,
+  TemplateView,
   TerminalTabSummary
 } from "./types.js";
 
@@ -300,11 +309,14 @@ export class VmManager {
   private readonly secrets: SecretVault;
   private readonly shares: PublicShareStore;
   private readonly snapshots: SnapshotStore;
+  private readonly templates: TemplateStore;
   private readonly tailscaleCreds: TailscaleCredentialStore;
   private readonly netbirdCreds: NetBirdCredentialStore;
   private readonly netbirdBin: NetBirdBinaryManager;
   private readonly runtime = new Map<string, RunningInstance>();
   private readonly egressPolicies = new Map<string, InstanceEgressPolicy>();
+  private readonly templateBuilds = new Map<string, TemplateBuildJob>();
+  private readonly activeBuildByUser = new Map<string, string>();
   private idleTimer: NodeJS.Timeout | null = null;
   private shuttingDown = false;
 
@@ -318,7 +330,8 @@ export class VmManager {
     tailscaleCreds?: TailscaleCredentialStore,
     netbirdCreds?: NetBirdCredentialStore,
     netbirdBin?: NetBirdBinaryManager,
-    snapshots?: SnapshotStore
+    snapshots?: SnapshotStore,
+    templates?: TemplateStore
   ) {
     this.config = config;
     this.storage = storage;
@@ -327,6 +340,7 @@ export class VmManager {
     this.secrets = secrets;
     this.shares = shares;
     this.snapshots = snapshots ?? new SnapshotStore();
+    this.templates = templates ?? new TemplateStore(config.dataDir);
     this.tailscaleCreds = tailscaleCreds ?? new TailscaleCredentialStore(config.dataDir);
     this.netbirdCreds = netbirdCreds ?? new NetBirdCredentialStore(config.dataDir);
     this.netbirdBin = netbirdBin ?? new NetBirdBinaryManager(config.dataDir);
@@ -457,6 +471,8 @@ export class VmManager {
     userId: string;
     name: string;
     distro: DistroId;
+    templateId?: string;
+    includeTemplateWork?: boolean;
     computeMode?: ComputeMode;
     desktop?: boolean;
     desktopSize?: DesktopSizePreset;
@@ -485,19 +501,35 @@ export class VmManager {
       throw new Error("Instance name is required");
     }
 
-    const computeMode = sanitizeComputeMode(params.computeMode);
-    const desktop = Boolean(params.desktop);
-    const desktopSize = sanitizeDesktopSize(params.desktopSize);
+    let tpl: TemplateView | null = null;
+    if (typeof params.templateId === "string" && params.templateId.trim()) {
+      tpl = await this.templates.getVisible(params.userId, params.templateId);
+      if (!tpl) {
+        throw new Error(`Template "${params.templateId}" not found or not accessible`);
+      }
+    }
+
+    const distro: DistroId = tpl ? tpl.distro : params.distro;
+    const computeMode = sanitizeComputeMode(params.computeMode ?? tpl?.computeMode);
+    const desktop = params.desktop !== undefined ? Boolean(params.desktop) : Boolean(tpl?.desktop);
+    const desktopSize = sanitizeDesktopSize(params.desktopSize ?? tpl?.desktopSize);
+    const browserGpu = params.browserGpu !== undefined ? Boolean(params.browserGpu) : Boolean(tpl?.browserGpu);
+    const browserAudio =
+      params.browserAudio !== undefined ? Boolean(params.browserAudio) : tpl ? tpl.browserAudio : desktop;
+    const browserCamera = params.browserCamera !== undefined ? Boolean(params.browserCamera) : Boolean(tpl?.browserCamera);
     const memoryMiB = Math.max(
       this.config.minMemoryMiB,
-      Math.min(this.config.maxMemoryMiB, Math.floor(params.memoryMiB ?? this.config.defaultMemoryMiB))
+      Math.min(this.config.maxMemoryMiB, Math.floor(params.memoryMiB ?? tpl?.memoryMiB ?? this.config.defaultMemoryMiB))
     );
-    const cpus = Math.max(1, Math.min(this.config.maxCpusPerInstance, Math.floor(params.cpus ?? this.config.defaultCpus)));
-    const network = params.network ?? true;
-    const egressPolicy = sanitizeEgressPolicy(params.egressPolicy);
-    const keepAlive = computeMode === "server" ? Boolean(params.keepAlive) : false;
+    const cpus = Math.max(
+      1,
+      Math.min(this.config.maxCpusPerInstance, Math.floor(params.cpus ?? tpl?.cpus ?? this.config.defaultCpus))
+    );
+    const network = params.network ?? tpl?.network ?? true;
+    const egressPolicy = sanitizeEgressPolicy(params.egressPolicy ?? tpl?.egressPolicy);
+    const keepAlive = computeMode === "server" ? Boolean(params.keepAlive ?? tpl?.keepAlive) : false;
     const autoStartOnBoot = computeMode === "server" ? Boolean(params.autoStartOnBoot) : false;
-    const startupCommand = (params.startupCommand ?? "").trim().slice(0, 2000);
+    const startupCommand = (params.startupCommand ?? tpl?.startupCommand ?? "").trim().slice(0, 2000);
     const tailscale = sanitizeTailscaleConfig(params.tailscale);
     if (tailscale.controlURL) {
       await validateControlUrl(tailscale.controlURL, this.config.allowPrivateNetwork);
@@ -510,13 +542,13 @@ export class VmManager {
     const meta = await this.storage.createInstanceRecord({
       userId: params.userId,
       name: cleanName,
-      distro: params.distro,
+      distro,
       computeMode,
       desktop,
       desktopSize,
-      browserGpu: params.browserGpu,
-      browserAudio: params.browserAudio,
-      browserCamera: params.browserCamera,
+      browserGpu,
+      browserAudio,
+      browserCamera,
       memoryMiB,
       cpus,
       network,
@@ -538,7 +570,20 @@ export class VmManager {
     }
 
     const paths = this.storage.instancePaths(params.userId, meta.id);
-    await this.distros.ensureDataDisk(paths.dataImgPath);
+    if (tpl) {
+      const tplPaths = this.templates.templatePaths(tpl.id);
+      if (fs.existsSync(tplPaths.dataImgPath)) {
+        await this.storage.copySparseFile(tplPaths.dataImgPath, paths.dataImgPath);
+      } else {
+        await this.distros.ensureDataDisk(paths.dataImgPath);
+      }
+      const copyWork = params.includeTemplateWork !== false && tpl.includeWork && fs.existsSync(tplPaths.workDir);
+      if (copyWork) {
+        await this.storage.copyDirRecursive(tplPaths.workDir, paths.workDir);
+      }
+    } else {
+      await this.distros.ensureDataDisk(paths.dataImgPath);
+    }
     return this.toView(meta);
   }
 
@@ -1165,7 +1210,12 @@ export class VmManager {
     return this.startInstance(userId, instanceId);
   }
 
-  async cloneInstance(userId: string, sourceId: string, newName?: string): Promise<InstanceView> {
+  async cloneInstance(
+    userId: string,
+    sourceId: string,
+    newName?: string,
+    opts?: { includeWork?: boolean }
+  ): Promise<InstanceView> {
     const source = await this.storage.readMeta(userId, sourceId);
     if (!source) throw new Error("Source instance not found");
 
@@ -1209,9 +1259,454 @@ export class VmManager {
     } else {
       await this.distros.ensureDataDisk(dstPaths.dataImgPath);
     }
-    await this.storage.copyDirRecursive(srcPaths.workDir, dstPaths.workDir);
+    if (opts?.includeWork !== false) {
+      await this.storage.copyDirRecursive(srcPaths.workDir, dstPaths.workDir);
+    }
 
     return this.toView(clonedMeta);
+  }
+
+  // ---- Reusable Custom Templates & Declarative Blueprint Builder ----
+
+  async listTemplates(userId: string): Promise<TemplateView[]> {
+    return this.templates.listVisible(userId);
+  }
+
+  async getTemplate(userId: string, idOrName: string): Promise<TemplateView | null> {
+    return this.templates.getVisible(userId, idOrName);
+  }
+
+  async saveInstanceAsTemplate(
+    userId: string,
+    userName: string,
+    instanceId: string,
+    opts: {
+      name: string;
+      description?: string;
+      shared?: boolean;
+      includeWork?: boolean;
+      recipe?: string;
+    }
+  ): Promise<TemplateView> {
+    const source = await this.storage.readMeta(userId, instanceId);
+    if (!source) throw new Error("Source instance not found");
+
+    const owned = await this.templates.listOwned(userId);
+    if (owned.length >= this.config.maxTemplatesPerUser) {
+      throw new Error(`Template limit reached (max ${this.config.maxTemplatesPerUser} per user)`);
+    }
+
+    const k = this.key(userId, instanceId);
+    const rt = this.runtime.get(k);
+    if (rt?.vm && rt.status === "running") {
+      await rt.vm.sync({ timeout: 5000 });
+    }
+
+    const srcPaths = this.storage.instancePaths(userId, instanceId);
+    if (!fs.existsSync(srcPaths.dataImgPath)) {
+      await this.distros.ensureDataDisk(srcPaths.dataImgPath);
+    }
+
+    return this.templates.createTemplate(
+      {
+        ownerId: userId,
+        ownerName: userName,
+        name: opts.name,
+        description: opts.description,
+        shared: Boolean(opts.shared),
+        distro: source.distro,
+        computeMode: source.computeMode,
+        desktop: source.desktop,
+        desktopSize: source.desktopSize,
+        browserGpu: source.browserGpu,
+        browserAudio: source.browserAudio,
+        browserCamera: source.browserCamera,
+        memoryMiB: source.memoryMiB,
+        cpus: source.cpus,
+        network: source.network,
+        egressPolicy: source.egressPolicy,
+        keepAlive: source.keepAlive,
+        startupCommand: source.startupCommand,
+        includeWork: Boolean(opts.includeWork),
+        recipe: opts.recipe
+      },
+      srcPaths.dataImgPath,
+      opts.includeWork ? srcPaths.workDir : undefined
+    );
+  }
+
+  async updateTemplate(userId: string, idOrName: string, patch: UpdateTemplatePatch): Promise<TemplateView> {
+    const cleanPatch: UpdateTemplatePatch = { ...patch };
+    if (typeof cleanPatch.memoryMiB === "number") {
+      cleanPatch.memoryMiB = Math.max(
+        this.config.minMemoryMiB,
+        Math.min(this.config.maxMemoryMiB, Math.floor(cleanPatch.memoryMiB))
+      );
+    }
+    if (typeof cleanPatch.cpus === "number") {
+      cleanPatch.cpus = Math.max(1, Math.min(this.config.maxCpusPerInstance, Math.floor(cleanPatch.cpus)));
+    }
+    return this.templates.updateTemplate(userId, idOrName, cleanPatch);
+  }
+
+  async deleteTemplate(userId: string, idOrName: string): Promise<void> {
+    await this.templates.deleteTemplate(userId, idOrName);
+  }
+
+  listTemplateBuilds(userId: string): TemplateBuildJob[] {
+    const jobs: TemplateBuildJob[] = [];
+    for (const job of this.templateBuilds.values()) {
+      if (job.ownerId === userId) jobs.push({ ...job });
+    }
+    jobs.sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+    return jobs.slice(0, 10);
+  }
+
+  getTemplateBuild(userId: string, jobId: string): TemplateBuildJob | null {
+    const job = this.templateBuilds.get(jobId);
+    if (!job || job.ownerId !== userId) return null;
+    return { ...job };
+  }
+
+  private pruneOldBuilds(userId: string): void {
+    const finished = [...this.templateBuilds.values()]
+      .filter((j) => j.ownerId === userId && j.status !== "running")
+      .sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+    for (const old of finished.slice(12)) {
+      this.templateBuilds.delete(old.id);
+    }
+  }
+
+  async startTemplateBuild(
+    userId: string,
+    userName: string,
+    params: {
+      name: string;
+      description?: string;
+      shared?: boolean;
+      distro: DistroId;
+      recipe: string;
+      startupCommand?: string;
+      memoryMiB?: number;
+      cpus?: number;
+      desktop?: boolean;
+      desktopSize?: DesktopSizePreset;
+      keepAlive?: boolean;
+      egressPolicy?: Partial<InstanceEgressPolicy>;
+      rebuildTemplateId?: string;
+      timeoutMs?: number;
+    }
+  ): Promise<TemplateBuildJob> {
+    const cleanName = sanitizeTemplateName(params.name);
+    const cleanRecipe = sanitizeTemplateRecipe(params.recipe);
+    if (!cleanRecipe) {
+      throw new Error("Blueprint setup recipe script is required");
+    }
+
+    if (this.activeBuildByUser.has(userId)) {
+      throw new Error("A template build is already running for your account — wait for it to finish first");
+    }
+
+    if (params.rebuildTemplateId) {
+      const existing = await this.templates.getOwned(userId, params.rebuildTemplateId);
+      if (!existing) throw new Error("Template not found or not owned by you");
+    } else {
+      const owned = await this.templates.listOwned(userId);
+      if (owned.length >= this.config.maxTemplatesPerUser) {
+        throw new Error(`Template limit reached (max ${this.config.maxTemplatesPerUser} per user)`);
+      }
+    }
+
+    const memoryMiB = Math.max(
+      this.config.minMemoryMiB,
+      Math.min(this.config.maxMemoryMiB, Math.floor(params.memoryMiB ?? Math.max(this.config.defaultMemoryMiB, 512)))
+    );
+    const cpus = Math.max(
+      1,
+      Math.min(this.config.maxCpusPerInstance, Math.floor(params.cpus ?? this.config.defaultCpus))
+    );
+    const egressPolicy = sanitizeEgressPolicy(params.egressPolicy);
+    const desktop = Boolean(params.desktop);
+    const desktopSize = sanitizeDesktopSize(params.desktopSize);
+    const keepAlive = Boolean(params.keepAlive);
+    const startupCommand = (params.startupCommand ?? "").trim().slice(0, 1024);
+
+    const jobId = `bld-${crypto.randomBytes(6).toString("hex")}`;
+    const job: TemplateBuildJob = {
+      id: jobId,
+      ownerId: userId,
+      templateId: params.rebuildTemplateId,
+      name: cleanName,
+      distro: params.distro,
+      status: "running",
+      startedAt: new Date().toISOString(),
+      log: `>>> Starting blueprint build "${cleanName}" (${params.distro}, ${memoryMiB} MiB RAM, ${cpus} vCPU)...\n`
+    };
+    this.templateBuilds.set(jobId, job);
+    this.activeBuildByUser.set(userId, jobId);
+
+    const appendLog = (chunk: string) => {
+      const normalized = chunk.replace(/\r\n/g, "\n");
+      job.log += normalized;
+      const MAX_LOG = 64 * 1024;
+      if (job.log.length > MAX_LOG) {
+        job.log = "... [truncated] ...\n" + job.log.slice(job.log.length - (MAX_LOG - 64));
+      }
+    };
+
+    const timeoutMs = Math.max(15_000, Math.min(20 * 60_000, params.timeoutMs ?? 10 * 60_000));
+
+    void (async () => {
+      const tmpDir = path.join(this.config.dataDir, "tmp", `tpl-build-${jobId}`);
+      const tmpDisk = path.join(tmpDir, "kwdata.img");
+      let vm: WorkerKernel | null = null;
+      try {
+        await fsp.mkdir(tmpDir, { recursive: true, mode: 0o700 });
+        await this.distros.ensureDataDisk(tmpDisk);
+
+        appendLog(`>>> Preparing ${params.distro} base image...\n`);
+        const distroPath = await this.distros.resolveDistroPath(params.distro);
+
+        appendLog(`>>> Booting temporary build VM...\n`);
+        vm = await createKernel({
+          worker: true,
+          distro: distroPath,
+          disks: [{ kind: "file", path: tmpDisk }],
+          net: {
+            kind: "net",
+            backend: {
+              kind: "wisp",
+              servers: this.wisp.url,
+              headers: this.wisp.headersForInstance(userId, `build-${jobId}`)
+            },
+            hostLoopback: false
+          },
+          memoryMiB,
+          cpus,
+          jit: true,
+          display: false
+        });
+
+        await registerKernboxCompatCommand(vm);
+
+        // Write recipe into temp VM and execute with live streaming output
+        const writeRes = await vm.exec(
+          "/bin/sh",
+          ["-c", "cat > /tmp/kernbox-recipe.sh && chmod 700 /tmp/kernbox-recipe.sh"],
+          { user: "root", input: cleanRecipe + "\n" }
+        );
+        if (writeRes.exitCode !== 0) {
+          throw new Error(`Failed to stage recipe script (exit ${writeRes.exitCode})`);
+        }
+
+        appendLog(`>>> Running setup recipe...\n`);
+        const pty = await vm.spawn("/bin/sh", ["-e", "/tmp/kernbox-recipe.sh"], {
+          cols: 120,
+          rows: 36,
+          user: "root",
+          term: "dumb",
+          env: {
+            DEBIAN_FRONTEND: "noninteractive",
+            TERM: "dumb"
+          }
+        });
+
+        const decoder = new TextDecoder();
+        const reader = pty.output.getReader();
+        const pumpPromise = (async () => {
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (value && value.byteLength > 0) {
+                appendLog(decoder.decode(value, { stream: true }));
+              }
+            }
+            const tail = decoder.decode();
+            if (tail) appendLog(tail);
+          } catch {
+            // stream closed
+          } finally {
+            try {
+              reader.releaseLock();
+            } catch {
+              // ignore
+            }
+          }
+        })();
+
+        let timedOut = false;
+        let timer: NodeJS.Timeout | undefined;
+        try {
+          await Promise.race([
+            pty.ended,
+            new Promise<void>((resolve) => {
+              timer = setTimeout(() => {
+                timedOut = true;
+                try {
+                  pty.kill("SIGKILL");
+                } catch {
+                  // ignore
+                }
+                resolve();
+              }, timeoutMs);
+            })
+          ]);
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+
+        try {
+          pty.close();
+        } catch {
+          // ignore
+        }
+        await Promise.race([pumpPromise, new Promise((r) => setTimeout(r, 1500))]);
+
+        if (timedOut) {
+          throw new Error(`Blueprint build timed out after ${Math.round(timeoutMs / 1000)}s`);
+        }
+
+        const exitCode = pty.exitCode;
+        job.exitCode = exitCode;
+        if (exitCode !== 0) {
+          throw new Error(`Recipe exited with code ${exitCode ?? "unknown"}`);
+        }
+
+        appendLog(`\n>>> Recipe succeeded! Cleaning temp files & syncing disk...\n`);
+        await vm.exec("/bin/sh", ["-c", "rm -f /tmp/kernbox-recipe.sh && sync"], { user: "root" }).catch(() => {});
+        await vm.sync({ timeout: 10_000 }).catch(() => {});
+
+        try {
+          const poweroffP = vm.exec("poweroff", [], { user: "root" }).catch(() => {
+            vm?.write("\npoweroff\n");
+          });
+          await Promise.race([
+            vm.exited,
+            (async () => {
+              await poweroffP;
+              await new Promise((r) => setTimeout(r, 3000));
+            })()
+          ]);
+        } catch {
+          // ignore
+        }
+        try {
+          await Promise.race([vm.exited, vm.stop({ code: 0, reason: "template build complete" })]);
+        } catch {
+          // ignore
+        }
+        vm = null;
+
+        appendLog(`>>> Saving sparse golden image...\n`);
+        const builtAt = new Date().toISOString();
+        const saved = params.rebuildTemplateId
+          ? await this.templates.replaceTemplateDisk(userId, params.rebuildTemplateId, tmpDisk, {
+              name: cleanName,
+              description: params.description,
+              shared: params.shared,
+              recipe: cleanRecipe,
+              startupCommand,
+              memoryMiB,
+              cpus,
+              desktop,
+              desktopSize,
+              keepAlive,
+              egressPolicy,
+              builtAt
+            })
+          : await this.templates.createTemplate(
+              {
+                ownerId: userId,
+                ownerName: userName,
+                name: cleanName,
+                description: params.description,
+                shared: Boolean(params.shared),
+                distro: params.distro,
+                computeMode: "server",
+                desktop,
+                desktopSize,
+                memoryMiB,
+                cpus,
+                network: true,
+                egressPolicy,
+                keepAlive,
+                startupCommand,
+                includeWork: false,
+                recipe: cleanRecipe,
+                builtAt
+              },
+              tmpDisk
+            );
+
+        job.templateId = saved.id;
+        job.status = "succeeded";
+        job.finishedAt = new Date().toISOString();
+        appendLog(`>>> Template "${saved.name}" (${saved.id}) ready!\n`);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        job.status = "failed";
+        job.error = msg;
+        job.finishedAt = new Date().toISOString();
+        appendLog(`\n>>> BUILD FAILED: ${msg}\n`);
+      } finally {
+        if (vm) {
+          try {
+            await Promise.race([vm.exited, vm.stop({ code: 1, reason: "template build cleanup" })]);
+          } catch {
+            // ignore
+          }
+        }
+        await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+        if (this.activeBuildByUser.get(userId) === jobId) {
+          this.activeBuildByUser.delete(userId);
+        }
+        this.pruneOldBuilds(userId);
+      }
+    })();
+
+    return { ...job };
+  }
+
+  async rebuildTemplate(
+    userId: string,
+    userName: string,
+    templateId: string,
+    patch?: {
+      name?: string;
+      description?: string;
+      shared?: boolean;
+      recipe?: string;
+      startupCommand?: string;
+      memoryMiB?: number;
+      cpus?: number;
+      desktop?: boolean;
+      desktopSize?: DesktopSizePreset;
+      keepAlive?: boolean;
+      egressPolicy?: Partial<InstanceEgressPolicy>;
+    }
+  ): Promise<TemplateBuildJob> {
+    const existing = await this.templates.getOwned(userId, templateId);
+    if (!existing) throw new Error("Template not found or not owned by you");
+    const recipe = patch?.recipe !== undefined ? patch.recipe : existing.recipe;
+    if (!recipe || !recipe.trim()) {
+      throw new Error("This template has no blueprint recipe attached — add a setup recipe before rebuilding");
+    }
+    return this.startTemplateBuild(userId, userName, {
+      name: patch?.name ?? existing.name,
+      description: patch?.description ?? existing.description,
+      shared: patch?.shared ?? existing.shared,
+      distro: existing.distro,
+      recipe,
+      startupCommand: patch?.startupCommand ?? existing.startupCommand,
+      memoryMiB: patch?.memoryMiB ?? existing.memoryMiB,
+      cpus: patch?.cpus ?? existing.cpus,
+      desktop: patch?.desktop ?? existing.desktop,
+      desktopSize: patch?.desktopSize ?? existing.desktopSize,
+      keepAlive: patch?.keepAlive ?? existing.keepAlive,
+      egressPolicy: patch?.egressPolicy ?? existing.egressPolicy,
+      rebuildTemplateId: existing.id
+    });
   }
 
   async resetInstance(userId: string, instanceId: string, keepWork = true): Promise<InstanceView> {

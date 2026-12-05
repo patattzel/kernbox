@@ -41,6 +41,7 @@ export interface UserLimits {
   maxCpusPerInstance: number;
   idleTimeoutMinutes: number;
   maxSnapshotsPerInstance: number;
+  maxTemplatesPerUser?: number;
 }
 
 export type EgressPolicyMode = "allow-all" | "allowlist" | "denylist";
@@ -211,6 +212,49 @@ export interface WorkFileEntry {
   modifiedAt: string;
 }
 
+export interface TemplateView {
+  id: string;
+  ownerId: string;
+  ownerName: string;
+  isOwner: boolean;
+  name: string;
+  description: string;
+  shared: boolean;
+  distro: DistroId;
+  computeMode: ComputeMode;
+  desktop: boolean;
+  desktopSize: DesktopSizePreset;
+  browserGpu: boolean;
+  browserAudio: boolean;
+  browserCamera: boolean;
+  memoryMiB: number;
+  cpus: number;
+  network: boolean;
+  egressPolicy: InstanceEgressPolicy;
+  keepAlive: boolean;
+  startupCommand: string;
+  includeWork: boolean;
+  recipe?: string;
+  diskBytes: number;
+  createdAt: string;
+  updatedAt: string;
+  builtAt?: string;
+}
+
+export interface TemplateBuildJob {
+  id: string;
+  ownerId: string;
+  templateId?: string;
+  name: string;
+  distro: DistroId;
+  status: "running" | "succeeded" | "failed";
+  startedAt: string;
+  finishedAt?: string;
+  exitCode?: number | null;
+  error?: string;
+  log: string;
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     credentials: "same-origin",
@@ -247,10 +291,83 @@ export const api = {
 
   me: () => requestJson<{ user: AuthUser; unkernelVersion?: string; limits: UserLimits }>("/api/me"),
   distros: () => requestJson<{ distros: DistroOption[] }>("/api/distros"),
+  listTemplates: () => requestJson<{ templates: TemplateView[]; builds: TemplateBuildJob[] }>("/api/templates"),
+  saveTemplateFromInstance: (payload: {
+    instanceId: string;
+    name: string;
+    description?: string;
+    shared?: boolean;
+    includeWork?: boolean;
+    recipe?: string;
+  }) =>
+    requestJson<{ template: TemplateView }>("/api/templates/from-instance", {
+      method: "POST",
+      body: JSON.stringify(payload)
+    }),
+  buildTemplate: (payload: {
+    name: string;
+    description?: string;
+    shared?: boolean;
+    distro: DistroId;
+    recipe: string;
+    startupCommand?: string;
+    memoryMiB?: number;
+    cpus?: number;
+    desktop?: boolean;
+    desktopSize?: DesktopSizePreset;
+    keepAlive?: boolean;
+    egressPolicy?: Partial<InstanceEgressPolicy>;
+  }) =>
+    requestJson<{ job: TemplateBuildJob }>("/api/templates/build", {
+      method: "POST",
+      body: JSON.stringify(payload)
+    }),
+  getTemplateBuild: (jobId: string) =>
+    requestJson<{ job: TemplateBuildJob }>(`/api/templates/builds/${encodeURIComponent(jobId)}`),
+  rebuildTemplate: (
+    id: string,
+    patch?: {
+      name?: string;
+      description?: string;
+      shared?: boolean;
+      recipe?: string;
+      startupCommand?: string;
+      memoryMiB?: number;
+      cpus?: number;
+      desktop?: boolean;
+      keepAlive?: boolean;
+    }
+  ) =>
+    requestJson<{ job: TemplateBuildJob }>(`/api/templates/${encodeURIComponent(id)}/rebuild`, {
+      method: "POST",
+      body: JSON.stringify(patch ?? {})
+    }),
+  updateTemplate: (
+    id: string,
+    patch: {
+      name?: string;
+      description?: string;
+      shared?: boolean;
+      startupCommand?: string;
+      recipe?: string | null;
+      memoryMiB?: number;
+      cpus?: number;
+      keepAlive?: boolean;
+    }
+  ) =>
+    requestJson<{ template: TemplateView }>(`/api/templates/${encodeURIComponent(id)}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch)
+    }),
+  deleteTemplate: (id: string) =>
+    requestJson<{ ok: boolean }>(`/api/templates/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
   listInstances: () => requestJson<{ instances: InstanceView[] }>("/api/instances"),
   createInstance: (payload: {
     name: string;
     distro: DistroId;
+    templateId?: string;
+    includeTemplateWork?: boolean;
     computeMode?: ComputeMode;
     desktop?: boolean;
     desktopSize?: DesktopSizePreset;

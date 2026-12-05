@@ -1,0 +1,410 @@
+import crypto from "node:crypto";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import path from "node:path";
+import { sanitizeEgressPolicy } from "./egress-policy.js";
+import { copySparseFilePreserve } from "./snapshots.js";
+import type {
+  ComputeMode,
+  DesktopSizePreset,
+  DistroId,
+  InstanceEgressPolicy,
+  TemplateMeta,
+  TemplateView
+} from "./types.js";
+
+const TEMPLATE_ID_RE = /^[a-z0-9][a-z0-9-]{2,63}$/;
+const MAX_RECIPE_BYTES = 32 * 1024;
+
+export function isValidTemplateId(id: string): boolean {
+  return TEMPLATE_ID_RE.test(id);
+}
+
+export function generateTemplateId(name: string): string {
+  const slug =
+    name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-+|-+$/g, "")
+      .slice(0, 28) || "template";
+  const rand = crypto.randomBytes(4).toString("hex");
+  return `${slug}-${rand}`;
+}
+
+export function sanitizeTemplateName(raw: unknown): string {
+  const name = typeof raw === "string" ? raw.trim().replace(/\s+/g, " ") : "";
+  if (!name) throw new Error("Template name is required");
+  return name.slice(0, 48);
+}
+
+export function sanitizeTemplateDescription(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  return raw.trim().slice(0, 240);
+}
+
+export function sanitizeTemplateRecipe(raw: unknown): string | undefined {
+  if (typeof raw !== "string") return undefined;
+  const trimmed = raw.replace(/\r\n/g, "\n").trim();
+  if (!trimmed) return undefined;
+  if (Buffer.byteLength(trimmed, "utf8") > MAX_RECIPE_BYTES) {
+    throw new Error(`Blueprint recipe exceeds maximum size (${MAX_RECIPE_BYTES / 1024} KiB)`);
+  }
+  return trimmed;
+}
+
+function sanitizeDesktopSize(raw: unknown): DesktopSizePreset {
+  if (raw === "800x600" || raw === "1024x640" || raw === "1280x720") return raw;
+  return "1024x640";
+}
+
+function sanitizeDistro(raw: unknown): DistroId {
+  if (raw === "alpine" || raw === "debian" || raw === "base") return raw;
+  return "alpine";
+}
+
+function sanitizeComputeMode(raw: unknown): ComputeMode {
+  return raw === "browser" ? "browser" : "server";
+}
+
+async function allocatedBytes(filePath: string): Promise<number> {
+  try {
+    const st = await fsp.stat(filePath);
+    if (typeof st.blocks === "number" && st.blocks > 0) {
+      return st.blocks * 512;
+    }
+    return st.size;
+  } catch {
+    return 0;
+  }
+}
+
+async function copyDirRecursive(srcDir: string, dstDir: string): Promise<void> {
+  await fsp.mkdir(dstDir, { recursive: true });
+  const entries = await fsp.readdir(srcDir, { withFileTypes: true }).catch(() => []);
+  for (const entry of entries) {
+    const srcPath = path.join(srcDir, entry.name);
+    const dstPath = path.join(dstDir, entry.name);
+    if (entry.isDirectory()) {
+      await copyDirRecursive(srcPath, dstPath);
+    } else if (entry.isSymbolicLink()) {
+      const target = await fsp.readlink(srcPath);
+      await fsp.symlink(target, dstPath).catch(() => {});
+    } else if (entry.isFile()) {
+      await fsp.copyFile(srcPath, dstPath);
+    }
+  }
+}
+
+export interface CreateTemplateInput {
+  ownerId: string;
+  ownerName: string;
+  name: string;
+  description?: string;
+  shared?: boolean;
+  distro: DistroId;
+  computeMode?: ComputeMode;
+  desktop?: boolean;
+  desktopSize?: DesktopSizePreset;
+  browserGpu?: boolean;
+  browserAudio?: boolean;
+  browserCamera?: boolean;
+  memoryMiB: number;
+  cpus: number;
+  network?: boolean;
+  egressPolicy?: InstanceEgressPolicy;
+  keepAlive?: boolean;
+  startupCommand?: string;
+  includeWork?: boolean;
+  recipe?: string;
+  builtAt?: string;
+}
+
+export interface UpdateTemplatePatch {
+  name?: string;
+  description?: string;
+  shared?: boolean;
+  startupCommand?: string;
+  recipe?: string | null;
+  memoryMiB?: number;
+  cpus?: number;
+  keepAlive?: boolean;
+  egressPolicy?: InstanceEgressPolicy;
+}
+
+/**
+ * Manages reusable custom VM templates / golden images under `<dataDir>/templates/<templateId>/`.
+ * Each template stores a sparse ext4 OS overlay (`kwdata.img`), optional `/work` skeleton,
+ * optional declarative setup recipe, and safe VM defaults — never secrets or VPN credentials.
+ */
+export class TemplateStore {
+  private readonly rootDir: string;
+
+  constructor(dataDir: string) {
+    this.rootDir = path.join(dataDir, "templates");
+    fs.mkdirSync(this.rootDir, { recursive: true });
+  }
+
+  templatePaths(id: string): { dir: string; metaPath: string; dataImgPath: string; workDir: string } {
+    if (!isValidTemplateId(id)) {
+      throw new Error("Invalid template ID");
+    }
+    const dir = path.join(this.rootDir, id);
+    return {
+      dir,
+      metaPath: path.join(dir, "meta.json"),
+      dataImgPath: path.join(dir, "kwdata.img"),
+      workDir: path.join(dir, "work")
+    };
+  }
+
+  private normalizeMeta(parsed: Partial<TemplateMeta>): TemplateMeta | null {
+    if (!parsed || typeof parsed.id !== "string" || !isValidTemplateId(parsed.id)) return null;
+    if (typeof parsed.ownerId !== "string" || !parsed.ownerId) return null;
+    if (typeof parsed.name !== "string" || !parsed.name.trim()) return null;
+    const desktop = Boolean(parsed.desktop);
+    return {
+      id: parsed.id,
+      ownerId: parsed.ownerId,
+      ownerName: typeof parsed.ownerName === "string" && parsed.ownerName.trim() ? parsed.ownerName.trim() : parsed.ownerId,
+      name: parsed.name.trim().slice(0, 48),
+      description: typeof parsed.description === "string" ? parsed.description.slice(0, 240) : "",
+      shared: Boolean(parsed.shared),
+      distro: sanitizeDistro(parsed.distro),
+      computeMode: sanitizeComputeMode(parsed.computeMode),
+      desktop,
+      desktopSize: sanitizeDesktopSize(parsed.desktopSize),
+      browserGpu: Boolean(parsed.browserGpu),
+      browserAudio: parsed.browserAudio !== undefined ? Boolean(parsed.browserAudio) : desktop,
+      browserCamera: Boolean(parsed.browserCamera),
+      memoryMiB: typeof parsed.memoryMiB === "number" && Number.isFinite(parsed.memoryMiB) ? parsed.memoryMiB : 512,
+      cpus: typeof parsed.cpus === "number" && Number.isFinite(parsed.cpus) ? parsed.cpus : 2,
+      network: parsed.network !== false,
+      egressPolicy: sanitizeEgressPolicy(parsed.egressPolicy),
+      keepAlive: Boolean(parsed.keepAlive),
+      startupCommand: typeof parsed.startupCommand === "string" ? parsed.startupCommand.slice(0, 1024) : "",
+      includeWork: Boolean(parsed.includeWork),
+      recipe: typeof parsed.recipe === "string" && parsed.recipe.trim() ? parsed.recipe : undefined,
+      diskBytes: typeof parsed.diskBytes === "number" && Number.isFinite(parsed.diskBytes) ? parsed.diskBytes : 0,
+      createdAt: typeof parsed.createdAt === "string" ? parsed.createdAt : new Date().toISOString(),
+      updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : new Date().toISOString(),
+      builtAt: typeof parsed.builtAt === "string" ? parsed.builtAt : undefined
+    };
+  }
+
+  private async readMetaById(id: string): Promise<TemplateMeta | null> {
+    if (!isValidTemplateId(id)) return null;
+    const { metaPath } = this.templatePaths(id);
+    try {
+      const raw = await fsp.readFile(metaPath, "utf8");
+      return this.normalizeMeta(JSON.parse(raw) as Partial<TemplateMeta>);
+    } catch {
+      return null;
+    }
+  }
+
+  private async writeMeta(meta: TemplateMeta): Promise<void> {
+    const { metaPath } = this.templatePaths(meta.id);
+    const tmp = `${metaPath}.tmp-${crypto.randomBytes(4).toString("hex")}`;
+    await fsp.writeFile(tmp, JSON.stringify(meta, null, 2) + "\n", { mode: 0o600 });
+    await fsp.rename(tmp, metaPath);
+  }
+
+  async listAll(): Promise<TemplateMeta[]> {
+    const entries = await fsp.readdir(this.rootDir, { withFileTypes: true }).catch(() => []);
+    const out: TemplateMeta[] = [];
+    for (const entry of entries) {
+      if (!entry.isDirectory() || entry.name.startsWith(".tmp-")) continue;
+      const meta = await this.readMetaById(entry.name);
+      if (meta) out.push(meta);
+    }
+    out.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return out;
+  }
+
+  async listOwned(userId: string): Promise<TemplateMeta[]> {
+    const all = await this.listAll();
+    return all.filter((t) => t.ownerId === userId);
+  }
+
+  async listVisible(userId: string): Promise<TemplateView[]> {
+    const all = await this.listAll();
+    return all
+      .filter((t) => t.ownerId === userId || t.shared)
+      .map((t) => ({ ...t, isOwner: t.ownerId === userId }));
+  }
+
+  async getVisible(userId: string, idOrName: string): Promise<TemplateView | null> {
+    const query = idOrName.trim();
+    if (!query) return null;
+    if (isValidTemplateId(query)) {
+      const byId = await this.readMetaById(query);
+      if (byId && (byId.ownerId === userId || byId.shared)) {
+        return { ...byId, isOwner: byId.ownerId === userId };
+      }
+    }
+    const visible = await this.listVisible(userId);
+    const exactId = visible.find((t) => t.id === query);
+    if (exactId) return exactId;
+    const lower = query.toLowerCase();
+    const ownedMatches = visible.filter((t) => t.isOwner && t.name.toLowerCase() === lower);
+    if (ownedMatches.length === 1) return ownedMatches[0];
+    const sharedMatches = visible.filter((t) => !t.isOwner && t.name.toLowerCase() === lower);
+    if (sharedMatches.length === 1 && ownedMatches.length === 0) return sharedMatches[0];
+    if (ownedMatches.length > 1 || sharedMatches.length > 1) {
+      throw new Error(`Multiple templates named "${query}" — specify the exact template ID instead`);
+    }
+    return null;
+  }
+
+  async getOwned(userId: string, idOrName: string): Promise<TemplateMeta | null> {
+    const found = await this.getVisible(userId, idOrName);
+    if (!found || !found.isOwner) return null;
+    return found;
+  }
+
+  async createTemplate(
+    input: CreateTemplateInput,
+    srcDataImgPath: string,
+    srcWorkDir?: string
+  ): Promise<TemplateView> {
+    const name = sanitizeTemplateName(input.name);
+    const description = sanitizeTemplateDescription(input.description);
+    const recipe = sanitizeTemplateRecipe(input.recipe);
+    const id = generateTemplateId(name);
+    const stageDir = path.join(this.rootDir, `.tmp-${id}-${crypto.randomBytes(3).toString("hex")}`);
+    const finalPaths = this.templatePaths(id);
+
+    await fsp.mkdir(stageDir, { recursive: true, mode: 0o700 });
+    try {
+      const stageImg = path.join(stageDir, "kwdata.img");
+      await copySparseFilePreserve(srcDataImgPath, stageImg);
+      const diskBytes = await allocatedBytes(stageImg);
+
+      const includeWork = Boolean(input.includeWork && srcWorkDir && fs.existsSync(srcWorkDir));
+      if (includeWork && srcWorkDir) {
+        await copyDirRecursive(srcWorkDir, path.join(stageDir, "work"));
+      }
+
+      const now = new Date().toISOString();
+      const desktop = Boolean(input.desktop);
+      const meta: TemplateMeta = {
+        id,
+        ownerId: input.ownerId,
+        ownerName: input.ownerName.trim() || input.ownerId,
+        name,
+        description,
+        shared: Boolean(input.shared),
+        distro: sanitizeDistro(input.distro),
+        computeMode: sanitizeComputeMode(input.computeMode),
+        desktop,
+        desktopSize: sanitizeDesktopSize(input.desktopSize),
+        browserGpu: Boolean(input.browserGpu),
+        browserAudio: input.browserAudio !== undefined ? Boolean(input.browserAudio) : desktop,
+        browserCamera: Boolean(input.browserCamera),
+        memoryMiB: input.memoryMiB,
+        cpus: input.cpus,
+        network: input.network !== false,
+        egressPolicy: sanitizeEgressPolicy(input.egressPolicy),
+        keepAlive: Boolean(input.keepAlive),
+        startupCommand: (input.startupCommand || "").trim().slice(0, 1024),
+        includeWork,
+        recipe,
+        diskBytes,
+        createdAt: now,
+        updatedAt: now,
+        builtAt: input.builtAt
+      };
+
+      await fsp.writeFile(path.join(stageDir, "meta.json"), JSON.stringify(meta, null, 2) + "\n", { mode: 0o600 });
+      await fsp.rename(stageDir, finalPaths.dir);
+      return { ...meta, isOwner: true };
+    } catch (err) {
+      await fsp.rm(stageDir, { recursive: true, force: true }).catch(() => {});
+      throw err;
+    }
+  }
+
+  async replaceTemplateDisk(
+    userId: string,
+    templateId: string,
+    srcDataImgPath: string,
+    patch: {
+      name?: string;
+      description?: string;
+      shared?: boolean;
+      recipe?: string;
+      startupCommand?: string;
+      memoryMiB?: number;
+      cpus?: number;
+      desktop?: boolean;
+      desktopSize?: DesktopSizePreset;
+      keepAlive?: boolean;
+      egressPolicy?: InstanceEgressPolicy;
+      builtAt?: string;
+    }
+  ): Promise<TemplateView> {
+    const existing = await this.getOwned(userId, templateId);
+    if (!existing) throw new Error("Template not found or not owned by you");
+
+    const paths = this.templatePaths(existing.id);
+    const tmpImg = `${paths.dataImgPath}.tmp-${crypto.randomBytes(4).toString("hex")}`;
+    await copySparseFilePreserve(srcDataImgPath, tmpImg);
+    await fsp.rename(tmpImg, paths.dataImgPath);
+    const diskBytes = await allocatedBytes(paths.dataImgPath);
+
+    const updated: TemplateMeta = {
+      ...existing,
+      name: patch.name !== undefined ? sanitizeTemplateName(patch.name) : existing.name,
+      description: patch.description !== undefined ? sanitizeTemplateDescription(patch.description) : existing.description,
+      shared: patch.shared !== undefined ? Boolean(patch.shared) : existing.shared,
+      recipe: patch.recipe !== undefined ? sanitizeTemplateRecipe(patch.recipe) : existing.recipe,
+      startupCommand:
+        patch.startupCommand !== undefined ? patch.startupCommand.trim().slice(0, 1024) : existing.startupCommand,
+      memoryMiB: patch.memoryMiB !== undefined ? patch.memoryMiB : existing.memoryMiB,
+      cpus: patch.cpus !== undefined ? patch.cpus : existing.cpus,
+      desktop: patch.desktop !== undefined ? Boolean(patch.desktop) : existing.desktop,
+      desktopSize: patch.desktopSize !== undefined ? sanitizeDesktopSize(patch.desktopSize) : existing.desktopSize,
+      keepAlive: patch.keepAlive !== undefined ? Boolean(patch.keepAlive) : existing.keepAlive,
+      egressPolicy: patch.egressPolicy !== undefined ? sanitizeEgressPolicy(patch.egressPolicy) : existing.egressPolicy,
+      diskBytes,
+      builtAt: patch.builtAt || new Date().toISOString(),
+      updatedAt: new Date().toISOString()
+    };
+    await this.writeMeta(updated);
+    return { ...updated, isOwner: true };
+  }
+
+  async updateTemplate(userId: string, idOrName: string, patch: UpdateTemplatePatch): Promise<TemplateView> {
+    const existing = await this.getOwned(userId, idOrName);
+    if (!existing) throw new Error("Template not found or not owned by you");
+
+    const updated: TemplateMeta = {
+      ...existing,
+      name: patch.name !== undefined ? sanitizeTemplateName(patch.name) : existing.name,
+      description: patch.description !== undefined ? sanitizeTemplateDescription(patch.description) : existing.description,
+      shared: patch.shared !== undefined ? Boolean(patch.shared) : existing.shared,
+      startupCommand:
+        patch.startupCommand !== undefined ? patch.startupCommand.trim().slice(0, 1024) : existing.startupCommand,
+      recipe:
+        patch.recipe === null
+          ? undefined
+          : patch.recipe !== undefined
+            ? sanitizeTemplateRecipe(patch.recipe)
+            : existing.recipe,
+      memoryMiB: patch.memoryMiB !== undefined ? patch.memoryMiB : existing.memoryMiB,
+      cpus: patch.cpus !== undefined ? patch.cpus : existing.cpus,
+      keepAlive: patch.keepAlive !== undefined ? Boolean(patch.keepAlive) : existing.keepAlive,
+      egressPolicy: patch.egressPolicy !== undefined ? sanitizeEgressPolicy(patch.egressPolicy) : existing.egressPolicy,
+      updatedAt: new Date().toISOString()
+    };
+    await this.writeMeta(updated);
+    return { ...updated, isOwner: true };
+  }
+
+  async deleteTemplate(userId: string, idOrName: string): Promise<void> {
+    const existing = await this.getOwned(userId, idOrName);
+    if (!existing) throw new Error("Template not found or not owned by you");
+    const { dir } = this.templatePaths(existing.id);
+    await fsp.rm(dir, { recursive: true, force: true });
+  }
+}

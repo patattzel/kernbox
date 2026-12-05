@@ -2,6 +2,19 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.14.0] - 2026-12-05
+
+### Added
+- **Reusable Custom Templates / Golden Images (`📦 Templates`)**:
+  - Save any configured instance as a reusable custom template via **⋯ → 📦 Save as Template** or `POST /api/templates/from-instance` (captures sparse `kwdata.img` OS overlay + safe VM defaults like `startupCommand`, `egressPolicy`, `keepAlive`, RAM/CPU, and optional `/work` skeleton — **never copies secrets or VPN credentials**).
+  - Supports private per-user templates and optional **🌐 Shared** templates visible across all Cloudron users (read-only for non-owners), persisted under `/app/data/templates/` with configurable `MAX_TEMPLATES_PER_USER` quota (default `16`).
+  - Pick any saved Custom Template directly inside the **+ New Instance** modal or via `POST /api/instances` (`templateId`, `includeTemplateWork`) to stamp out isolated agent identities (e.g. `VpTechops`, `VpLegal`, `VpSecurity`) with pre-installed `git`, `uv`, Go CLI tools, or OpenTerminal in under a second.
+- **Declarative Blueprint Builder (Mini-Dockerfile) & 1-Click Rebuild**:
+  - Build custom templates from a declarative `/bin/sh -e` setup recipe (`POST /api/templates/build`) inside an ephemeral build VM with live streaming build logs (`GET /api/templates/builds/:jobId`), starter presets (**🤖 Agent Toolkit Alpine**, **🤖 Agent Toolkit Debian**, **🌐 Node + Python**), and 1-click **🔨 Rebuild** (`POST /api/templates/:id/rebuild`) whenever your toolset changes.
+- **REST API, OpenAPI 3.1 & MCP Extensions (18 MCP Tools)**:
+  - Added 4 new MCP tools (`kernbox_list_templates`, `kernbox_save_template`, `kernbox_delete_template`, `kernbox_clone_instance`), added `template` + `includeTemplateWork` parameters to `kernbox_create_instance`, and added optional `includeWork: false` to `POST /api/instances/:id/clone`.
+  - Bumped Service Worker cache to `kernbox-shell-v25`.
+
 ## [0.13.2] - 2026-12-02
 
 ### Fixed

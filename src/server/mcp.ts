@@ -40,7 +40,8 @@ const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: "kernbox_create_instance",
-    description: "Create a new isolated Linux VM instance (Alpine, Debian, or BusyBox) and optionally boot it immediately.",
+    description:
+      "Create a new isolated Linux VM instance from a base distro (Alpine, Debian, BusyBox) or a saved custom template (ID or name) and optionally boot it immediately.",
     requiredScope: "full",
     inputSchema: {
       type: "object",
@@ -48,7 +49,9 @@ const MCP_TOOLS: McpToolDef[] = [
       properties: {
         name: { type: "string", description: "Instance name (1-48 chars)" },
         distro: { type: "string", enum: ["alpine", "debian", "base"], default: "alpine" },
-        memoryMiB: { type: "integer", description: "Guest RAM in MiB (default 512)" },
+        template: { type: "string", description: "Optional custom template ID or unique name (inherits its pre-installed OS overlay & defaults)" },
+        includeTemplateWork: { type: "boolean", description: "Copy template /work skeleton if bundled (default true)" },
+        memoryMiB: { type: "integer", description: "Guest RAM in MiB (default 512 or template default)" },
         cpus: { type: "integer", description: "Number of vCPUs (1-4)" },
         network: { type: "boolean", description: "Enable SSRF-safe internet access (default true)" },
         keepAlive: { type: "boolean", description: "Disable idle auto-stop (default false)" },
@@ -210,6 +213,58 @@ const MCP_TOOLS: McpToolDef[] = [
         snapshotId: { type: "string" }
       }
     }
+  },
+  {
+    name: "kernbox_clone_instance",
+    description:
+      "Clone an existing instance's OS overlay (and optionally /work) into a brand-new isolated instance without copying secrets or VPN credentials.",
+    requiredScope: "full",
+    inputSchema: {
+      type: "object",
+      required: ["instanceId"],
+      properties: {
+        instanceId: { type: "string", description: "Source instance ID or unique name" },
+        name: { type: "string", description: "Name for the cloned instance (e.g. VpSecurity)" },
+        includeWork: { type: "boolean", description: "Copy /work files into the clone (default true; set false for clean agent identities)" },
+        autoStart: { type: "boolean", description: "Start the cloned instance immediately (default false)" }
+      }
+    }
+  },
+  {
+    name: "kernbox_list_templates",
+    description: "List all reusable custom VM templates / golden images visible to the user (owned + shared).",
+    requiredScope: "read",
+    inputSchema: { type: "object", properties: {}, additionalProperties: false }
+  },
+  {
+    name: "kernbox_save_template",
+    description:
+      "Save an existing instance as a reusable custom VM template / golden image (copies sparse OS overlay and safe defaults; never copies secrets or VPN keys).",
+    requiredScope: "full",
+    inputSchema: {
+      type: "object",
+      required: ["instanceId", "name"],
+      properties: {
+        instanceId: { type: "string", description: "Source instance ID or unique name" },
+        name: { type: "string", description: "Template name (1-48 chars, e.g. agent-base)" },
+        description: { type: "string", description: "Optional short description of installed tools" },
+        shared: { type: "boolean", description: "Share template with all users on this Cloudron instance (default false)" },
+        includeWork: { type: "boolean", description: "Bundle /work skeleton files into the template (default false)" },
+        recipe: { type: "string", description: "Optional setup recipe script to attach for future rebuilds" }
+      }
+    }
+  },
+  {
+    name: "kernbox_delete_template",
+    description: "Delete a custom template owned by the authenticated user.",
+    requiredScope: "full",
+    inputSchema: {
+      type: "object",
+      required: ["templateId"],
+      properties: {
+        templateId: { type: "string", description: "Template ID or unique owned template name" }
+      }
+    }
   }
 ];
 
@@ -328,19 +383,34 @@ async function executeMcpTool(
     return JSON.stringify({ instances }, null, 2);
   }
 
+  if (toolName === "kernbox_list_templates") {
+    const templates = await vmManager.listTemplates(userId);
+    return JSON.stringify({ templates }, null, 2);
+  }
+
+  if (toolName === "kernbox_delete_template") {
+    const templateId = typeof args.templateId === "string" ? args.templateId.trim() : "";
+    if (!templateId) throw new Error("templateId is required");
+    await vmManager.deleteTemplate(userId, templateId);
+    return JSON.stringify({ deleted: true, templateId });
+  }
+
   if (toolName === "kernbox_create_instance") {
     const name = typeof args.name === "string" ? args.name : "";
     const distro = isValidDistroId(args.distro) ? args.distro : "alpine";
+    const templateId = typeof args.template === "string" && args.template.trim() ? args.template.trim() : undefined;
     let instance = await vmManager.createInstance({
       userId,
       name,
       distro,
+      templateId,
+      includeTemplateWork: typeof args.includeTemplateWork === "boolean" ? args.includeTemplateWork : undefined,
       memoryMiB: typeof args.memoryMiB === "number" ? args.memoryMiB : undefined,
       cpus: typeof args.cpus === "number" ? args.cpus : undefined,
-      network: typeof args.network === "boolean" ? args.network : true,
-      keepAlive: args.keepAlive === true,
+      network: typeof args.network === "boolean" ? args.network : undefined,
+      keepAlive: typeof args.keepAlive === "boolean" ? args.keepAlive : undefined,
       autoStartOnBoot: args.autoStartOnBoot === true,
-      startupCommand: typeof args.startupCommand === "string" ? args.startupCommand : ""
+      startupCommand: typeof args.startupCommand === "string" ? args.startupCommand : undefined
     });
     if (args.autoStart !== false) {
       instance = await vmManager.startInstance(userId, instance.id);
@@ -371,6 +441,33 @@ async function executeMcpTool(
   if (toolName === "kernbox_delete_instance") {
     await vmManager.deleteInstance(userId, instanceId);
     return JSON.stringify({ deleted: true, instanceId });
+  }
+
+  if (toolName === "kernbox_clone_instance") {
+    const name = typeof args.name === "string" ? args.name : undefined;
+    const includeWork = typeof args.includeWork === "boolean" ? args.includeWork : undefined;
+    let instance = await vmManager.cloneInstance(userId, instanceId, name, { includeWork });
+    if (args.autoStart === true && instance.computeMode === "server") {
+      instance = await vmManager.startInstance(userId, instance.id);
+    }
+    return JSON.stringify({ instance }, null, 2);
+  }
+
+  if (toolName === "kernbox_save_template") {
+    const name = typeof args.name === "string" ? args.name : "";
+    const description = typeof args.description === "string" ? args.description : undefined;
+    const shared = args.shared === true;
+    const includeWork = args.includeWork === true;
+    const recipe = typeof args.recipe === "string" ? args.recipe : undefined;
+    const ownerName = req.user?.name || req.user?.username || userId;
+    const template = await vmManager.saveInstanceAsTemplate(userId, ownerName, instanceId, {
+      name,
+      description,
+      shared,
+      includeWork,
+      recipe
+    });
+    return JSON.stringify({ template }, null, 2);
   }
 
   if (toolName === "kernbox_exec") {

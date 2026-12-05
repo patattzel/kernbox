@@ -1489,6 +1489,237 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
 
     assert.equal((await snapUser.json(`/api/instances/${instId}`, { method: "DELETE" })).status, 200);
   });
+
+  it("supports reusable Custom Templates, multi-user sharing isolation, Blueprint Builder/Rebuild, and MCP template/clone tools", async () => {
+    const alice = new CookieClient(baseUrl);
+    const bob = new CookieClient(baseUrl);
+    await alice.json("/auth/dev-login", { method: "POST", body: JSON.stringify({ username: "alice-tpl" }) });
+    await bob.json("/auth/dev-login", { method: "POST", body: JSON.stringify({ username: "bob-tpl" }) });
+
+    // 1. Create a golden Alpine instance, install a custom CLI into /usr/local/bin, add a secret + /work file
+    const baseRes = await alice.json<{ instance: { id: string } }>("/api/instances", {
+      method: "POST",
+      body: JSON.stringify({
+        name: "agent-golden",
+        distro: "alpine",
+        memoryMiB: 256,
+        cpus: 1,
+        network: false,
+        keepAlive: true,
+        startupCommand: "echo AGENT_READY > /tmp/agent-boot.txt",
+        autoStart: true
+      })
+    });
+    assert.equal(baseRes.status, 201);
+    const goldenId = baseRes.data.instance.id;
+
+    // Attach an instance secret (must NEVER leak into templates or clones!)
+    const secPut = await alice.json(`/api/instances/${goldenId}/secrets/AGENT_API_KEY`, {
+      method: "PUT",
+      body: JSON.stringify({ value: "super-secret-alice-only" })
+    });
+    assert.equal(secPut.status, 200);
+
+    // Install custom CLI tool into the persistent OS overlay and a temp file in /work
+    const installRes = await alice.json<{ exitCode: number; stdout: string }>(`/api/instances/${goldenId}/exec`, {
+      method: "POST",
+      body: JSON.stringify({
+        shell: true,
+        command:
+          "sudo sh -c 'printf \"#!/bin/sh\\necho GOLDEN_CLI_OK\\n\" > /usr/local/bin/agent-cli && chmod 755 /usr/local/bin/agent-cli' && echo TEMP_WORK > /work/private.txt && sync"
+      })
+    });
+    assert.equal(installRes.status, 200);
+    assert.equal(installRes.data.exitCode, 0);
+
+    // 2. Save golden instance as a private Custom Template (without /work)
+    const saveTplRes = await alice.json<{
+      template: { id: string; name: string; shared: boolean; distro: string; diskBytes: number; keepAlive: boolean; startupCommand: string };
+    }>("/api/templates/from-instance", {
+      method: "POST",
+      body: JSON.stringify({
+        instanceId: "agent-golden",
+        name: "agent-base",
+        description: "Alpine golden image with agent-cli",
+        shared: false,
+        includeWork: false
+      })
+    });
+    assert.equal(saveTplRes.status, 201);
+    const tplId = saveTplRes.data.template.id;
+    assert.equal(saveTplRes.data.template.distro, "alpine");
+    assert.equal(saveTplRes.data.template.shared, false);
+    assert.equal(saveTplRes.data.template.keepAlive, true);
+    assert.ok(saveTplRes.data.template.diskBytes > 0);
+
+    // Bob MUST NOT see or use Alice's private template
+    const bobListPriv = await bob.json<{ templates: Array<{ id: string }> }>("/api/templates");
+    assert.equal(bobListPriv.status, 200);
+    assert.equal(bobListPriv.data.templates.some((t) => t.id === tplId), false);
+    const bobUsePriv = await bob.json("/api/instances", {
+      method: "POST",
+      body: JSON.stringify({ name: "bob-steal", distro: "alpine", templateId: tplId, autoStart: false })
+    });
+    assert.equal(bobUsePriv.status, 400);
+
+    // Alice shares the template -> Bob can list & create from it, but cannot edit/delete it!
+    const sharePatch = await alice.json<{ template: { shared: boolean } }>(`/api/templates/${tplId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ shared: true })
+    });
+    assert.equal(sharePatch.status, 200);
+    assert.equal(sharePatch.data.template.shared, true);
+
+    const bobDelForbidden = await bob.json(`/api/templates/${tplId}`, { method: "DELETE" });
+    assert.ok(bobDelForbidden.status === 404 || bobDelForbidden.status === 400);
+
+    // Bob spawns a new agent VM ("VpSecurity") from Alice's shared template
+    const vpSecRes = await bob.json<{
+      instance: { id: string; distro: string; keepAlive: boolean; startupCommand: string };
+    }>("/api/instances", {
+      method: "POST",
+      body: JSON.stringify({
+        name: "VpSecurity",
+        templateId: tplId,
+        autoStart: true
+      })
+    });
+    assert.equal(vpSecRes.status, 201);
+    assert.equal(vpSecRes.data.instance.distro, "alpine");
+    assert.equal(vpSecRes.data.instance.keepAlive, true);
+    assert.equal(vpSecRes.data.instance.startupCommand, "echo AGENT_READY > /tmp/agent-boot.txt");
+
+    // Verify agent-cli works inside Bob's spawned VM, /work/private.txt was NOT copied, and Alice's secret was NOT leaked!
+    const vpCheck = await bob.json<{ exitCode: number; stdout: string }>(`/api/instances/${vpSecRes.data.instance.id}/exec`, {
+      method: "POST",
+      body: JSON.stringify({
+        shell: true,
+        command:
+          "agent-cli && test ! -e /work/private.txt && test -z \"${AGENT_API_KEY:-}\" && echo ISOLATED_OK"
+      })
+    });
+    assert.equal(vpCheck.status, 200);
+    assert.equal(vpCheck.data.exitCode, 0);
+    assert.match(vpCheck.data.stdout, /GOLDEN_CLI_OK/);
+    assert.match(vpCheck.data.stdout, /ISOLATED_OK/);
+
+    // 3. Declarative Blueprint Builder: build a new template from a setup recipe in a temporary VM, then rebuild it!
+    const buildStart = await alice.json<{ job: { id: string; status: string } }>("/api/templates/build", {
+      method: "POST",
+      body: JSON.stringify({
+        name: "bp-agent",
+        description: "Built from recipe",
+        distro: "alpine",
+        recipe:
+          "printf '#!/bin/sh\\necho BP_TOOL_V1\\n' > /usr/local/bin/bp-tool && chmod 755 /usr/local/bin/bp-tool && bp-tool",
+        startupCommand: "echo BP_BOOT",
+        memoryMiB: 256,
+        cpus: 1
+      })
+    });
+    assert.equal(buildStart.status, 202);
+    const jobId = buildStart.data.job.id;
+
+    let finalJob: { status: string; templateId?: string; log: string; error?: string } | null = null;
+    for (let i = 0; i < 60; i++) {
+      await new Promise((r) => setTimeout(r, 250));
+      const poll = await alice.json<{ job: { status: string; templateId?: string; log: string; error?: string } }>(
+        `/api/templates/builds/${jobId}`
+      );
+      assert.equal(poll.status, 200);
+      if (poll.data.job.status !== "running") {
+        finalJob = poll.data.job;
+        break;
+      }
+    }
+    assert.ok(finalJob, "Blueprint build did not finish in time");
+    assert.equal(finalJob.status, "succeeded", `Blueprint build failed: ${finalJob.error}\n${finalJob.log}`);
+    assert.ok(finalJob.templateId);
+    const builtTplId = finalJob.templateId;
+    assert.match(finalJob.log, /BP_TOOL_V1/);
+
+    // Rebuild the same template with V2 recipe
+    const rebuildStart = await alice.json<{ job: { id: string } }>(`/api/templates/${builtTplId}/rebuild`, {
+      method: "POST",
+      body: JSON.stringify({
+        recipe:
+          "printf '#!/bin/sh\\necho BP_TOOL_V2\\n' > /usr/local/bin/bp-tool && chmod 755 /usr/local/bin/bp-tool && bp-tool"
+      })
+    });
+    assert.equal(rebuildStart.status, 202);
+    let rebuiltJob: { status: string; log: string; error?: string } | null = null;
+    for (let i = 0; i < 60; i++) {
+      await new Promise((r) => setTimeout(r, 250));
+      const poll = await alice.json<{ job: { status: string; log: string; error?: string } }>(
+        `/api/templates/builds/${rebuildStart.data.job.id}`
+      );
+      if (poll.data.job.status !== "running") {
+        rebuiltJob = poll.data.job;
+        break;
+      }
+    }
+    assert.ok(rebuiltJob);
+    assert.equal(rebuiltJob.status, "succeeded", `Rebuild failed: ${rebuiltJob.error}\n${rebuiltJob.log}`);
+
+    // 4. Test MCP tools: kernbox_list_templates, kernbox_create_instance (with template), kernbox_clone_instance (includeWork: false), kernbox_delete_template
+    const tokRes = await alice.json<{ token: string }>("/api/tokens", {
+      method: "POST",
+      body: JSON.stringify({ name: "mcp-tpl-token", scope: "full" })
+    });
+    assert.equal(tokRes.status, 201);
+    const callMcp = async (name: string, args: Record<string, unknown>) => {
+      const r = await fetch(`${baseUrl}/mcp`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${tokRes.data.token}`,
+          "content-type": "application/json"
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name, arguments: args } })
+      });
+      assert.equal(r.status, 200);
+      const body = (await r.json()) as { result: { isError?: boolean; content: Array<{ text: string }> } };
+      assert.ok(!body.result.isError, `MCP tool ${name} failed: ${body.result.content[0]?.text}`);
+      return JSON.parse(body.result.content[0].text) as Record<string, unknown>;
+    };
+
+    const mcpTpls = (await callMcp("kernbox_list_templates", {})) as { templates: Array<{ id: string }> };
+    assert.ok(mcpTpls.templates.some((t) => t.id === builtTplId));
+
+    const mcpCreated = (await callMcp("kernbox_create_instance", {
+      name: "VpTechops",
+      template: "bp-agent",
+      autoStart: true
+    })) as { instance: { id: string } };
+    const vpTechCheck = await alice.json<{ exitCode: number; stdout: string }>(
+      `/api/instances/${mcpCreated.instance.id}/exec`,
+      { method: "POST", body: JSON.stringify({ shell: true, command: "bp-tool" }) }
+    );
+    assert.equal(vpTechCheck.data.exitCode, 0);
+    assert.equal(vpTechCheck.data.stdout.trim(), "BP_TOOL_V2");
+    assert.equal((await alice.json(`/api/instances/${mcpCreated.instance.id}/stop`, { method: "POST" })).status, 200);
+
+    // Clone via MCP with includeWork: false
+    const mcpCloned = (await callMcp("kernbox_clone_instance", {
+      instanceId: "agent-golden",
+      name: "VpLegal",
+      includeWork: false,
+      autoStart: true
+    })) as { instance: { id: string } };
+    const legalCheck = await alice.json<{ exitCode: number; stdout: string }>(
+      `/api/instances/${mcpCloned.instance.id}/exec`,
+      { method: "POST", body: JSON.stringify({ shell: true, command: "agent-cli && test ! -e /work/private.txt && echo CLEAN_CLONE" }) }
+    );
+    assert.equal(legalCheck.data.exitCode, 0);
+    assert.match(legalCheck.data.stdout, /CLEAN_CLONE/);
+
+    // Cleanup templates & instances
+    await callMcp("kernbox_delete_template", { templateId: builtTplId });
+    await callMcp("kernbox_delete_template", { templateId: tplId });
+    assert.equal((await alice.json(`/api/instances/${goldenId}`, { method: "DELETE" })).status, 200);
+    assert.equal((await alice.json(`/api/instances/${mcpCreated.instance.id}`, { method: "DELETE" })).status, 200);
+    assert.equal((await alice.json(`/api/instances/${mcpCloned.instance.id}`, { method: "DELETE" })).status, 200);
+    assert.equal((await bob.json(`/api/instances/${vpSecRes.data.instance.id}`, { method: "DELETE" })).status, 200);
+  });
 });
 
 describe("Async dirty-rect framebuffer encoder & egress domain policy engine", () => {

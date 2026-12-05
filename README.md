@@ -53,13 +53,14 @@
 
 ## Key Features
 
+- **Reusable Custom Templates & Blueprint Builder (Golden Images)**: Save any configured instance (`git`, `uv`, Go CLI tools, OpenTerminal, etc.) via **⋯ → 📦 Save as Template** (private or shared across Cloudron users, secrets excluded) or build golden images declaratively from a `setup.sh` recipe with live streaming logs & 1-click rebuilds — then stamp out isolated multi-agent identities (`VpTechops`, `VpLegal`, `VpSecurity`) from **+ New Instance**, REST API, or MCP in under a second.
 - **Hybrid Compute (☁️ Server + 💻 Browser-VM)**: Choose per instance to run on your Cloudron server (always-on, MCP, REST `/exec`, public shares, NetBird) **or** offload 100% of CPU & RAM locally to the user's browser via `unkernel/web` (OPFS/IndexedDB persistence, HTTP Range distro streaming from Cloudron, SSRF-safe Wisp WebSocket bridge, and bidirectional `/work` sync).
 - **Native Graphical Linux Desktop (`🖥️ Desktop` via `/dev/fb0`)**: Enable a native framebuffer display (`800×600`, `1024×640`, `1280×720`) and 1:1 mouse/keyboard input per instance — rendering at 60 FPS directly from local `SharedArrayBuffer` in Browser-VMs or streaming compressed deflate-raw deltas over WebSocket (`WS /ws/instances/:id/display`) from Server-VMs, with a built-in 1-click Alpine/Debian Xorg + Openbox installer.
 - **Cloudron SSO & Strict Multi-User Isolation**: Uses Cloudron's native `oidc` addon (OpenID Connect with PKCE + RS256 JWKS verification). Every user has their own isolated directory under `/app/data/users/<user>/instances/`.
 - **REST API, `/exec`, OpenAPI 3.1 & Built-in MCP Server (`/mcp`)**:
   - Scoped Personal Access Tokens (`kbx_...` with `read`, `exec`, or `full` scopes, stored SHA-256 hashed in `/app/data/tokens.json`, unable to read/modify secrets or mint new tokens).
   - Synchronous `POST /api/instances/:id/exec` with `shell`, `cwd`, `autoStart`, configurable `timeoutMs`, and output truncation caps.
-  - Built-in JSON-RPC 2.0 Streamable HTTP MCP server at `POST /mcp` exposing 10 scope-filtered sandbox tools, plus OpenAPI 3.1 spec at `GET /api/openapi.json`.
+  - Built-in JSON-RPC 2.0 Streamable HTTP MCP server at `POST /mcp` exposing 18 scope-filtered sandbox, snapshot, clone & custom template tools, plus OpenAPI 3.1 spec at `GET /api/openapi.json`.
   - Address instances by either their copyable full ID (`devbox-1a2b3c4d`, shown directly in the sidebar & Settings) or their unique box name (`devbox`) across REST API, `/preview`, and MCP.
 - **Always-On, Auto-Boot & Startup Commands**: Per-instance **Keep running** (exempt from idle auto-stop), **Auto-start after Cloudron/app restart**, and an optional **Startup Command** (with 1-click `/work/boot.sh` and **Gitea Runner** presets) executed in `/work` inside a dedicated `⚡ Startup` tab.
 - **Sparse Instance Export & Chunked Import (`.kernbox.tar.gz`)**: Stream any instance (`manifest.json`, sparse-encoded `kwdata.img` OS overlay, and `/work`, intentionally excluding secrets & Tailscale credentials) as a compact `.kernbox.tar.gz` archive and re-import it via 4 MiB chunked uploads (Cloudflare 100 MB proxy-safe) with Zip-Slip and symlink escape protection.

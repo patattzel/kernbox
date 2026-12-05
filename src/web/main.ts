@@ -20,6 +20,8 @@ import {
   type InstanceView,
   type PublicShare,
   type SecretSummary,
+  type TemplateBuildJob,
+  type TemplateView,
   type TokenScope,
   type UserLimits,
   type WorkFileEntry
@@ -37,6 +39,57 @@ const DESKTOP_TAB_ID = "__desktop__";
 
 const K3S_STARTUP_PRESET =
   "sh -c 'if ! command -v k3s >/dev/null 2>&1; then curl -sfL https://get.k3s.io | INSTALL_K3S_SKIP_ENABLE=true sh -; fi; exec k3s server --disable=traefik --write-kubeconfig-mode=644'";
+
+interface BlueprintPreset {
+  id: string;
+  label: string;
+  name: string;
+  distro: DistroId;
+  description: string;
+  recipe: string;
+  startupCommand?: string;
+}
+
+const BLUEPRINT_PRESETS: BlueprintPreset[] = [
+  {
+    id: "agent-alpine",
+    label: "🤖 Agent Toolkit (Alpine)",
+    name: "agent-base-alpine",
+    distro: "alpine",
+    description: "git, uv, Go, Python 3, ripgrep, jq, curl, bash & OpenSSH",
+    recipe: [
+      "apk add --no-cache git curl bash jq ripgrep python3 py3-pip go openssh-client ca-certificates",
+      "curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh",
+      "git --version && uv --version && go version"
+    ].join("\n")
+  },
+  {
+    id: "agent-debian",
+    label: "🤖 Agent Toolkit (Debian)",
+    name: "agent-base-debian",
+    distro: "debian",
+    description: "Debian 13 with git, uv, Go, Python 3, ripgrep, jq & build tools",
+    recipe: [
+      "apt-get update -q",
+      "apt-get install -y --no-install-recommends git curl jq ripgrep python3 python3-venv golang-go openssh-client ca-certificates",
+      "curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh",
+      "apt-get clean",
+      "git --version && uv --version && go version"
+    ].join("\n")
+  },
+  {
+    id: "dev-node-py",
+    label: "🌐 Node + Python (Alpine)",
+    name: "dev-node-python",
+    distro: "alpine",
+    description: "git, Node.js, npm, Python 3, uv, ripgrep & jq",
+    recipe: [
+      "apk add --no-cache git curl bash jq ripgrep nodejs npm python3 ca-certificates",
+      "curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh",
+      "node -v && uv --version"
+    ].join("\n")
+  }
+];
 
 const BRAND_SVG = `<svg class="brand-icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <rect width="64" height="64" rx="14" fill="#0f172a"/>
@@ -91,6 +144,10 @@ interface AppState {
   limits: UserLimits | null;
   unkernelVersion: string;
   distros: DistroOption[];
+  templates: TemplateView[];
+  templateBuilds: TemplateBuildJob[];
+  activeBuildJob: TemplateBuildJob | null;
+  createFromTemplateId: string | null;
   instances: InstanceView[];
   selectedId: string | null;
   activeTabId: string | null;
@@ -116,6 +173,8 @@ interface AppState {
     | "reset"
     | "preview"
     | "snapshots"
+    | "templates"
+    | "save-template"
     | "rename"
     | "user-secrets"
     | "instance-secrets"
@@ -141,6 +200,10 @@ const state: AppState = {
   limits: null,
   unkernelVersion: "",
   distros: [],
+  templates: [],
+  templateBuilds: [],
+  activeBuildJob: null,
+  createFromTemplateId: null,
   instances: [],
   selectedId: localStorage.getItem("kernbox:selectedId"),
   activeTabId: null,
@@ -168,6 +231,28 @@ const state: AppState = {
   newlyCreatedToken: null,
   busyAction: null
 };
+
+let templateBuildPollTimer: number | null = null;
+function stopTemplateBuildPoll(): void {
+  if (templateBuildPollTimer !== null) {
+    window.clearInterval(templateBuildPollTimer);
+    templateBuildPollTimer = null;
+  }
+}
+
+async function refreshTemplates(): Promise<void> {
+  try {
+    const res = await api.listTemplates();
+    state.templates = res.templates;
+    state.templateBuilds = res.builds;
+    const running = res.builds.find((b) => b.status === "running");
+    if (running && (!state.activeBuildJob || state.activeBuildJob.id === running.id)) {
+      state.activeBuildJob = running;
+    }
+  } catch {
+    // ignore transient fetch errors
+  }
+}
 
 const rootEl = document.getElementById("app")!;
 let toastStackEl: HTMLDivElement | null = null;
@@ -1038,6 +1123,9 @@ async function uploadFileList(instanceId: string, files: FileList): Promise<void
 }
 
 function renderModal(): void {
+  if (state.modal !== "templates") {
+    stopTemplateBuildPoll();
+  }
   let layer = document.getElementById("modal-layer");
   if (!state.modal) {
     layer?.remove();
@@ -1053,14 +1141,63 @@ function renderModal(): void {
 
   if (state.modal === "create") {
     const limits = state.limits!;
-    let chosenDistro: DistroId = "alpine";
-    const defaultName = `playground-${state.instances.length + 1}`;
+    let chosenTemplateId: string | null =
+      state.createFromTemplateId && state.templates.some((t) => t.id === state.createFromTemplateId)
+        ? state.createFromTemplateId
+        : null;
+    state.createFromTemplateId = null;
+    const initialTpl = chosenTemplateId ? state.templates.find((t) => t.id === chosenTemplateId) ?? null : null;
+    let chosenDistro: DistroId = initialTpl ? initialTpl.distro : "alpine";
+    let chosenCompute: ComputeMode = initialTpl ? initialTpl.computeMode : "server";
+    const defaultName = initialTpl
+      ? `${initialTpl.name.slice(0, 32)}-${state.instances.length + 1}`
+      : `playground-${state.instances.length + 1}`;
     const memOptions = [128, 256, 512, 1024, 2048].filter((m) => m >= limits.minMemoryMiB && m <= limits.maxMemoryMiB);
     if (!memOptions.includes(limits.defaultMemoryMiB)) memOptions.push(limits.defaultMemoryMiB);
+    if (initialTpl && !memOptions.includes(initialTpl.memoryMiB) && initialTpl.memoryMiB >= limits.minMemoryMiB && initialTpl.memoryMiB <= limits.maxMemoryMiB) {
+      memOptions.push(initialTpl.memoryMiB);
+    }
     memOptions.sort((a, b) => a - b);
     const cpuOptions = [1, 2, 4].filter((c) => c <= limits.maxCpusPerInstance);
     if (!cpuOptions.includes(limits.defaultCpus)) cpuOptions.push(limits.defaultCpus);
     cpuOptions.sort((a, b) => a - b);
+    const initialMem = initialTpl
+      ? Math.max(limits.minMemoryMiB, Math.min(limits.maxMemoryMiB, initialTpl.memoryMiB))
+      : limits.defaultMemoryMiB;
+    const initialCpus = initialTpl
+      ? Math.max(1, Math.min(limits.maxCpusPerInstance, initialTpl.cpus))
+      : limits.defaultCpus;
+
+    const templatesSectionHtml =
+      state.templates.length > 0
+        ? `<div class="field">
+             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:5px;">
+               <label style="margin:0;">📦 Custom Templates (${state.templates.length})</label>
+               <button type="button" class="btn btn-sm btn-ghost" id="new-open-templates">Manage / Build →</button>
+             </div>
+             <div class="distro-grid">
+               ${state.templates
+                 .map(
+                   (t) => `
+                 <button type="button" class="distro-card template-pick-card ${t.id === chosenTemplateId ? "selected" : ""}" data-template-id="${escapeHtml(t.id)}">
+                   <div class="distro-card-head">
+                     <span>📦 ${escapeHtml(t.name)}</span>
+                     <span class="badge badge-${t.distro}">${escapeHtml(t.distro)}${t.shared ? " · Shared" : ""}</span>
+                   </div>
+                   <div class="distro-card-desc">${escapeHtml(t.description || `Golden image (${formatBytes(t.diskBytes)})`)}${t.startupCommand ? " · ⚡ startup" : ""}</div>
+                 </button>`
+                 )
+                 .join("")}
+             </div>
+             <label class="checkbox-row" id="new-tpl-work-wrap" style="margin-top:6px;display:${initialTpl?.includeWork ? "flex" : "none"};">
+               <input type="checkbox" id="new-tpl-include-work" checked />
+               <span>Copy template's <code>/work</code> skeleton files</span>
+             </label>
+           </div>`
+        : `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin:-2px 0 8px;padding:7px 10px;border-radius:8px;background:var(--bg-root);border:1px dashed var(--border);font-size:12px;color:var(--text-secondary);">
+             <span>Want a reusable image with <code>git</code>, <code>uv</code>, Go CLI tools, or OpenTerminal?</span>
+             <button type="button" class="btn btn-sm" id="new-open-templates">📦 Templates</button>
+           </div>`;
 
     layer.innerHTML = `
       <div class="modal-backdrop" id="modal-backdrop">
@@ -1069,15 +1206,16 @@ function renderModal(): void {
           <form id="create-form">
             <div class="field">
               <label for="new-name">Instance Name</label>
-              <input id="new-name" class="input" type="text" required maxlength="48" value="${escapeHtml(defaultName)}" placeholder="e.g. python-lab" />
+              <input id="new-name" class="input" type="text" required maxlength="48" value="${escapeHtml(defaultName)}" placeholder="e.g. VpTechops or python-lab" />
             </div>
+            ${templatesSectionHtml}
             <div class="field">
-              <label>Distribution</label>
+              <label>Base Distribution</label>
               <div class="distro-grid">
                 ${state.distros
                   .map(
                     (d) => `
-                  <button type="button" class="distro-card ${d.id === chosenDistro ? "selected" : ""}" data-distro="${d.id}">
+                  <button type="button" class="distro-card base-distro-card ${!chosenTemplateId && d.id === chosenDistro ? "selected" : ""}" data-distro="${d.id}">
                     <div class="distro-card-head">
                       <span>${escapeHtml(d.label)}</span>
                       <span class="badge ${d.cached ? "badge-base" : "badge-muted"}">${d.cached ? "Ready" : "Downloads on boot"}</span>
@@ -1091,14 +1229,14 @@ function renderModal(): void {
             <div class="field">
               <label>Compute Runtime</label>
               <div class="runtime-grid">
-                <button type="button" class="runtime-card selected" data-compute="server">
+                <button type="button" class="runtime-card ${chosenCompute === "server" ? "selected" : ""}" data-compute="server">
                   <div class="runtime-card-head">
                     <span>☁️ Server</span>
                     <span class="badge badge-alpine">Cloudron</span>
                   </div>
                   <div class="runtime-card-desc">Always-on, MCP, REST /exec, public shares, NetBird &amp; auto-backups</div>
                 </button>
-                <button type="button" class="runtime-card" data-compute="browser">
+                <button type="button" class="runtime-card ${chosenCompute === "browser" ? "selected" : ""}" data-compute="browser">
                   <div class="runtime-card-head">
                     <span>💻 Browser</span>
                     <span class="badge ${isBrowserComputeSupported().ok ? "badge-debian" : "badge-muted"}">${isBrowserComputeSupported().ok ? "Local CPU" : "Chrome / Firefox"}</span>
@@ -1114,7 +1252,7 @@ function renderModal(): void {
                   ${memOptions
                     .map(
                       (m) =>
-                        `<option value="${m}" ${m === limits.defaultMemoryMiB ? "selected" : ""}>${m} MiB</option>`
+                        `<option value="${m}" ${m === initialMem ? "selected" : ""}>${m} MiB</option>`
                     )
                     .join("")}
                 </select>
@@ -1125,7 +1263,7 @@ function renderModal(): void {
                   ${cpuOptions
                     .map(
                       (c) =>
-                        `<option value="${c}" ${c === limits.defaultCpus ? "selected" : ""}>${c} ${c === 1 ? "CPU" : "CPUs"}</option>`
+                        `<option value="${c}" ${c === initialCpus ? "selected" : ""}>${c} ${c === 1 ? "CPU" : "CPUs"}</option>`
                     )
                     .join("")}
                 </select>
@@ -1133,37 +1271,37 @@ function renderModal(): void {
             </div>
             <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin:4px 0 8px;">
               <label class="checkbox-row" style="margin:0;">
-                <input type="checkbox" id="new-desktop" />
+                <input type="checkbox" id="new-desktop" ${initialTpl?.desktop ? "checked" : ""} />
                 <span>🖥️ Enable Graphical Desktop (<code>/dev/fb0</code> + mouse/keyboard)</span>
               </label>
               <select id="new-desktop-size" class="input" style="width:auto;padding:4px 8px;font-size:12px;">
-                <option value="800x600">800×600</option>
-                <option value="1024x640" selected>1024×640</option>
-                <option value="1280x720">1280×720</option>
+                <option value="800x600" ${initialTpl?.desktopSize === "800x600" ? "selected" : ""}>800×600</option>
+                <option value="1024x640" ${!initialTpl || initialTpl.desktopSize === "1024x640" ? "selected" : ""}>1024×640</option>
+                <option value="1280x720" ${initialTpl?.desktopSize === "1280x720" ? "selected" : ""}>1280×720</option>
               </select>
             </div>
             <label class="checkbox-row">
-              <input type="checkbox" id="new-net" checked />
+              <input type="checkbox" id="new-net" ${initialTpl ? (initialTpl.network ? "checked" : "") : "checked"} />
               <span>Enable internet access (via SSRF-safe proxy)</span>
             </label>
-            <div id="new-browser-only-opts" style="display:none;margin:6px 0 8px;padding:8px 10px;border-radius:8px;background:var(--bg-root);border:1px solid var(--border);">
+            <div id="new-browser-only-opts" style="display:${chosenCompute === "browser" ? "block" : "none"};margin:6px 0 8px;padding:8px 10px;border-radius:8px;background:var(--bg-root);border:1px solid var(--border);">
               <div style="font-size:11.5px;font-weight:600;color:var(--text-secondary);margin-bottom:4px;">💻 Browser Hardware &amp; Media (loaded lazily on demand)</div>
               <label class="checkbox-row" style="margin:3px 0;">
-                <input type="checkbox" id="new-browser-gpu" />
+                <input type="checkbox" id="new-browser-gpu" ${initialTpl?.browserGpu ? "checked" : ""} />
                 <span>⚡ WebGL2 GPU / Vulkan (WebGPU) / VA-API video</span>
               </label>
               <label class="checkbox-row" style="margin:3px 0;">
-                <input type="checkbox" id="new-browser-audio" checked />
+                <input type="checkbox" id="new-browser-audio" ${initialTpl ? (initialTpl.browserAudio ? "checked" : "") : "checked"} />
                 <span>🔊 Sound Card (Web Audio playback &amp; microphone)</span>
               </label>
               <label class="checkbox-row" style="margin:3px 0;">
-                <input type="checkbox" id="new-browser-camera" />
+                <input type="checkbox" id="new-browser-camera" ${initialTpl?.browserCamera ? "checked" : ""} />
                 <span>📷 V4L2 Webcam (<code>/dev/video0</code>, prompted on use)</span>
               </label>
             </div>
-            <div id="new-server-only-opts">
+            <div id="new-server-only-opts" style="display:${chosenCompute === "browser" ? "none" : "block"};">
               <label class="checkbox-row">
-                <input type="checkbox" id="new-keepalive" />
+                <input type="checkbox" id="new-keepalive" ${initialTpl?.keepAlive ? "checked" : ""} />
                 <span>Keep running (never auto-stop while idle)</span>
               </label>
               <label class="checkbox-row">
@@ -1179,7 +1317,7 @@ function renderModal(): void {
                     <button type="button" class="btn btn-sm" id="new-preset-k3s" title="Single-node k3s Kubernetes cluster (needs 2+ vCPUs &amp; >=1024 MiB RAM)">☸️ k3s</button>
                   </div>
                 </div>
-                <textarea id="new-startup-cmd" class="input" rows="2" placeholder="e.g. sh /work/boot.sh" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false"></textarea>
+                <textarea id="new-startup-cmd" class="input" rows="2" placeholder="e.g. sh /work/boot.sh" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false">${escapeHtml(initialTpl?.startupCommand || "")}</textarea>
               </div>
             </div>
             <label class="checkbox-row">
@@ -1195,16 +1333,20 @@ function renderModal(): void {
       </div>
     `;
 
-    let chosenCompute: ComputeMode = "server";
+    const syncRuntimeVisibility = () => {
+      layer!.querySelectorAll<HTMLButtonElement>(".runtime-card").forEach((c) => {
+        c.classList.toggle("selected", c.dataset.compute === chosenCompute);
+      });
+      const srvOnly = document.getElementById("new-server-only-opts");
+      if (srvOnly) srvOnly.style.display = chosenCompute === "browser" ? "none" : "block";
+      const brwOnly = document.getElementById("new-browser-only-opts");
+      if (brwOnly) brwOnly.style.display = chosenCompute === "browser" ? "block" : "none";
+    };
+
     layer.querySelectorAll<HTMLButtonElement>(".runtime-card").forEach((card) => {
       card.addEventListener("click", () => {
         chosenCompute = (card.dataset.compute as ComputeMode) || "server";
-        layer!.querySelectorAll(".runtime-card").forEach((c) => c.classList.remove("selected"));
-        card.classList.add("selected");
-        const srvOnly = document.getElementById("new-server-only-opts");
-        if (srvOnly) srvOnly.style.display = chosenCompute === "browser" ? "none" : "block";
-        const brwOnly = document.getElementById("new-browser-only-opts");
-        if (brwOnly) brwOnly.style.display = chosenCompute === "browser" ? "block" : "none";
+        syncRuntimeVisibility();
       });
     });
 
@@ -1219,15 +1361,55 @@ function renderModal(): void {
       }
     };
 
-    layer.querySelectorAll<HTMLButtonElement>(".distro-card").forEach((card) => {
+    layer.querySelectorAll<HTMLButtonElement>(".template-pick-card").forEach((card) => {
       card.addEventListener("click", () => {
+        const tid = card.dataset.templateId || null;
+        const tpl = state.templates.find((t) => t.id === tid);
+        if (!tpl) return;
+        chosenTemplateId = tpl.id;
+        chosenDistro = tpl.distro;
+        chosenCompute = tpl.computeMode;
+        layer!.querySelectorAll(".distro-card").forEach((c) => c.classList.remove("selected"));
+        card.classList.add("selected");
+        syncRuntimeVisibility();
+        const memSel = document.getElementById("new-mem") as HTMLSelectElement | null;
+        if (memSel) {
+          const targetMem = memOptions.find((m) => m >= tpl.memoryMiB) ?? memOptions[memOptions.length - 1];
+          if (targetMem) memSel.value = String(targetMem);
+        }
+        const cpuSel = document.getElementById("new-cpus") as HTMLSelectElement | null;
+        if (cpuSel) {
+          const targetCpu = cpuOptions.find((c) => c >= tpl.cpus) ?? cpuOptions[cpuOptions.length - 1];
+          if (targetCpu) cpuSel.value = String(targetCpu);
+        }
+        (document.getElementById("new-desktop") as HTMLInputElement).checked = tpl.desktop;
+        (document.getElementById("new-desktop-size") as HTMLSelectElement).value = tpl.desktopSize;
+        (document.getElementById("new-net") as HTMLInputElement).checked = tpl.network;
+        (document.getElementById("new-keepalive") as HTMLInputElement).checked = tpl.keepAlive;
+        (document.getElementById("new-startup-cmd") as HTMLTextAreaElement).value = tpl.startupCommand || "";
+        const workWrap = document.getElementById("new-tpl-work-wrap");
+        if (workWrap) workWrap.style.display = tpl.includeWork ? "flex" : "none";
+      });
+    });
+
+    layer.querySelectorAll<HTMLButtonElement>(".base-distro-card").forEach((card) => {
+      card.addEventListener("click", () => {
+        chosenTemplateId = null;
         chosenDistro = card.dataset.distro as DistroId;
         layer!.querySelectorAll(".distro-card").forEach((c) => c.classList.remove("selected"));
         card.classList.add("selected");
+        const workWrap = document.getElementById("new-tpl-work-wrap");
+        if (workWrap) workWrap.style.display = "none";
         const gpuCb = document.getElementById("new-browser-gpu") as HTMLInputElement | null;
         if (gpuCb && chosenDistro === "debian") gpuCb.checked = true;
         ensureDesktopMem();
       });
+    });
+
+    layer.querySelector("#new-open-templates")?.addEventListener("click", async () => {
+      await refreshTemplates();
+      state.modal = "templates";
+      renderModal();
     });
 
     layer.querySelector("#modal-cancel")?.addEventListener("click", () => {
@@ -1278,6 +1460,8 @@ function renderModal(): void {
       const autoStartOnBoot = chosenCompute === "server" && (document.getElementById("new-autostart-boot") as HTMLInputElement).checked;
       const startupCommand = chosenCompute === "server" ? (document.getElementById("new-startup-cmd") as HTMLTextAreaElement).value.trim() : "";
       const autoStart = (document.getElementById("new-autostart") as HTMLInputElement).checked;
+      const includeTemplateWork =
+        (document.getElementById("new-tpl-include-work") as HTMLInputElement | null)?.checked ?? true;
 
       submitBtn.disabled = true;
       submitBtn.textContent = autoStart ? "Creating & booting..." : "Creating...";
@@ -1285,6 +1469,7 @@ function renderModal(): void {
         const { instance } = await api.createInstance({
           name,
           distro: chosenDistro,
+          ...(chosenTemplateId ? { templateId: chosenTemplateId, includeTemplateWork } : {}),
           computeMode: chosenCompute,
           desktop,
           desktopSize,
@@ -1309,7 +1494,7 @@ function renderModal(): void {
         if (chosenCompute === "browser" && autoStart) {
           await handleStart(instance.id);
         } else {
-          toast(`Created "${instance.name}"`, "success");
+          toast(`Created "${instance.name}"${chosenTemplateId ? " from template" : ""}`, "success");
         }
       } catch (err) {
         toast(err instanceof Error ? err.message : String(err), "error");
@@ -2100,6 +2285,370 @@ function renderModal(): void {
         }
       });
     });
+  } else if (state.modal === "save-template" && inst) {
+    const defaultTplName = `${inst.name}-template`.slice(0, 48);
+    layer.innerHTML = `
+      <div class="modal-backdrop" id="modal-backdrop">
+        <div class="modal">
+          <h3>📦 Save "${escapeHtml(inst.name)}" as Custom Template</h3>
+          <p style="color:var(--text-secondary);font-size:12.5px;margin:0 0 12px;line-height:1.45;">
+            Captures this instance's installed packages and OS overlay (<code>kwdata.img</code>, <strong>${escapeHtml(inst.distro)}</strong>) plus its safe defaults (RAM, vCPUs, startup command, egress policy).
+            <strong>Secrets and VPN keys are never copied.</strong>
+          </p>
+          <form id="save-template-form">
+            <div class="field">
+              <label for="stpl-name">Template Name</label>
+              <input id="stpl-name" class="input" type="text" required maxlength="48" value="${escapeHtml(defaultTplName)}" placeholder="e.g. agent-base" />
+            </div>
+            <div class="field">
+              <label for="stpl-desc">Description (optional)</label>
+              <input id="stpl-desc" class="input" type="text" maxlength="240" placeholder="e.g. Alpine + git, uv, Go CLI tools, OpenTerminal" />
+            </div>
+            <label class="checkbox-row">
+              <input type="checkbox" id="stpl-shared" />
+              <span>🌐 Share with all users on this Cloudron instance</span>
+            </label>
+            <label class="checkbox-row">
+              <input type="checkbox" id="stpl-work" />
+              <span>Include current <code>/work</code> files as starter skeleton (leave unchecked for clean per-agent workspaces)</span>
+            </label>
+            <div class="modal-actions">
+              <button type="button" class="btn" id="modal-cancel">Cancel</button>
+              <button type="submit" class="btn btn-primary" id="stpl-submit">📦 Save Template</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    `;
+
+    layer.querySelector("#modal-cancel")?.addEventListener("click", () => {
+      state.modal = null;
+      renderModal();
+    });
+
+    layer.querySelector("#save-template-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const btn = document.getElementById("stpl-submit") as HTMLButtonElement;
+      const name = (document.getElementById("stpl-name") as HTMLInputElement).value.trim();
+      const description = (document.getElementById("stpl-desc") as HTMLInputElement).value.trim();
+      const shared = (document.getElementById("stpl-shared") as HTMLInputElement).checked;
+      const includeWork = (document.getElementById("stpl-work") as HTMLInputElement).checked;
+      btn.disabled = true;
+      btn.textContent = "Saving sparse overlay...";
+      try {
+        const { template } = await api.saveTemplateFromInstance({
+          instanceId: inst.id,
+          name,
+          description,
+          shared,
+          includeWork
+        });
+        await refreshTemplates();
+        state.modal = "templates";
+        renderModal();
+        toast(`Saved template "${template.name}" (${formatBytes(template.diskBytes)})`, "success");
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), "error");
+        btn.disabled = false;
+        btn.textContent = "📦 Save Template";
+      }
+    });
+  } else if (state.modal === "templates") {
+    const limits = state.limits;
+    const maxTpls = limits?.maxTemplatesPerUser ?? 16;
+    const ownedCount = state.templates.filter((t) => t.isOwner).length;
+    const activeJob = state.activeBuildJob;
+
+    const listHtml =
+      state.templates.length === 0
+        ? `<div style="padding:14px;color:var(--text-muted);text-align:center;font-size:12.5px;">No custom templates yet. Save any configured instance via <strong>⋯ → 📦 Save as Template</strong> or build one below from a setup recipe!</div>`
+        : state.templates
+            .map((t) => {
+              const badges = [
+                `<span class="badge badge-${t.distro}">${escapeHtml(t.distro)}</span>`,
+                `<span class="badge badge-muted">${formatBytes(t.diskBytes)}</span>`,
+                t.shared ? `<span class="badge badge-base">🌐 Shared</span>` : "",
+                !t.isOwner ? `<span class="badge badge-muted">by ${escapeHtml(t.ownerName)}</span>` : "",
+                t.recipe ? `<span class="badge badge-alpine" title="Built from declarative recipe">📜 Recipe</span>` : "",
+                t.includeWork ? `<span class="badge badge-muted">/work</span>` : ""
+              ]
+                .filter(Boolean)
+                .join(" ");
+              return `
+                <div class="template-row">
+                  <div class="template-row-main">
+                    <div class="template-row-head">
+                      <strong>📦 ${escapeHtml(t.name)}</strong>
+                      <div class="template-row-badges">${badges}</div>
+                    </div>
+                    ${t.description ? `<div class="template-row-desc">${escapeHtml(t.description)}</div>` : ""}
+                    <div class="template-row-meta">
+                      <code>${escapeHtml(t.id)}</code> · ${t.memoryMiB} MiB · ${t.cpus} vCPU${t.startupCommand ? ` · ⚡ <code>${escapeHtml(t.startupCommand.slice(0, 48))}</code>` : ""}
+                    </div>
+                  </div>
+                  <div class="template-row-actions">
+                    <button type="button" class="btn btn-sm btn-primary" data-tpl-use="${escapeHtml(t.id)}" title="Create a new instance from this template">🚀 Use</button>
+                    ${t.isOwner && t.recipe ? `<button type="button" class="btn btn-sm" data-tpl-rebuild="${escapeHtml(t.id)}" title="Rebuild template from its setup recipe" ${activeJob?.status === "running" ? "disabled" : ""}>🔨 Rebuild</button>` : ""}
+                    ${t.isOwner ? `<button type="button" class="btn btn-sm" data-tpl-share="${escapeHtml(t.id)}" data-tpl-shared="${t.shared ? "1" : "0"}" title="Toggle sharing with all Cloudron users">${t.shared ? "🔒 Private" : "🌐 Share"}</button>` : ""}
+                    ${t.isOwner ? `<button type="button" class="btn btn-sm btn-danger" data-tpl-delete="${escapeHtml(t.id)}" title="Delete template">✕</button>` : ""}
+                  </div>
+                </div>`;
+            })
+            .join("");
+
+    const buildBannerHtml = activeJob
+      ? `<div class="build-job-box" id="tpl-build-box">
+           <div class="build-job-head">
+             <span id="tpl-build-status">
+               ${
+                 activeJob.status === "running"
+                   ? `⏳ Building <strong>${escapeHtml(activeJob.name)}</strong> (${escapeHtml(activeJob.distro)})…`
+                   : activeJob.status === "succeeded"
+                     ? `✅ Build succeeded: <strong>${escapeHtml(activeJob.name)}</strong>`
+                     : `❌ Build failed: <strong>${escapeHtml(activeJob.name)}</strong>${activeJob.error ? ` — ${escapeHtml(activeJob.error)}` : ""}`
+               }
+             </span>
+             ${activeJob.status !== "running" ? `<button type="button" class="btn btn-sm btn-ghost" id="tpl-build-dismiss">Dismiss</button>` : ""}
+           </div>
+           <pre class="build-log" id="tpl-build-log">${escapeHtml(activeJob.log)}</pre>
+         </div>`
+      : "";
+
+    layer.innerHTML = `
+      <div class="modal-backdrop" id="modal-backdrop">
+        <div class="modal modal-wide">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:4px;">
+            <h3 style="margin:0;">📦 Custom Templates &amp; Blueprint Builder</h3>
+            <span class="badge badge-muted">${ownedCount} / ${maxTpls} owned</span>
+          </div>
+          <p style="color:var(--text-secondary);font-size:12.5px;margin:0 0 12px;line-height:1.45;">
+            Reusable golden images for multi-agent identities or repeatable dev stacks. Secrets &amp; VPN credentials are never stored in templates — every instance created from a template stays 100% isolated.
+          </p>
+
+          <div class="template-list">${listHtml}</div>
+
+          ${buildBannerHtml}
+
+          <details class="blueprint-builder" ${state.templates.length === 0 || activeJob ? "open" : ""}>
+            <summary>🔨 Build New Template from Setup Recipe (Mini-Dockerfile)</summary>
+            <div class="blueprint-body">
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:10px;">
+                <span style="font-size:11.5px;color:var(--text-secondary);">Starter presets:</span>
+                ${BLUEPRINT_PRESETS.map(
+                  (p) =>
+                    `<button type="button" class="btn btn-sm" data-bp-preset="${escapeHtml(p.id)}">${escapeHtml(p.label)}</button>`
+                ).join("")}
+              </div>
+              <form id="blueprint-build-form">
+                <div style="display:grid;grid-template-columns:1fr 140px;gap:8px;">
+                  <div class="field" style="margin-bottom:8px;">
+                    <label for="bp-name">Template Name</label>
+                    <input id="bp-name" class="input" type="text" required maxlength="48" placeholder="e.g. agent-base" />
+                  </div>
+                  <div class="field" style="margin-bottom:8px;">
+                    <label for="bp-distro">Base Distro</label>
+                    <select id="bp-distro" class="input">
+                      <option value="alpine" selected>Alpine Linux</option>
+                      <option value="debian">Debian 13</option>
+                      <option value="base">BusyBox Base</option>
+                    </select>
+                  </div>
+                </div>
+                <div class="field" style="margin-bottom:8px;">
+                  <label for="bp-desc">Description (optional)</label>
+                  <input id="bp-desc" class="input" type="text" maxlength="240" placeholder="e.g. git, uv, Go CLI tools + OpenTerminal" />
+                </div>
+                <div class="field" style="margin-bottom:8px;">
+                  <label for="bp-recipe">Setup Recipe (<code>/bin/sh -e</code> as root inside temporary build VM)</label>
+                  <textarea id="bp-recipe" class="input" rows="5" required placeholder="apk add --no-cache git curl go python3&#10;curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" style="font-family:var(--font-mono);font-size:12px;"></textarea>
+                </div>
+                <div class="field" style="margin-bottom:8px;">
+                  <label for="bp-startup">Default Startup Command for instances created from this template (optional)</label>
+                  <input id="bp-startup" class="input" type="text" maxlength="1024" placeholder="e.g. openterminal --port 8080" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" style="font-family:var(--font-mono);font-size:12px;" />
+                </div>
+                <div style="display:flex;gap:14px;flex-wrap:wrap;margin-bottom:10px;">
+                  <label class="checkbox-row" style="margin:0;">
+                    <input type="checkbox" id="bp-keepalive" />
+                    <span>Default Keep Alive</span>
+                  </label>
+                  <label class="checkbox-row" style="margin:0;">
+                    <input type="checkbox" id="bp-shared" />
+                    <span>🌐 Share with all Cloudron users</span>
+                  </label>
+                </div>
+                <div style="display:flex;justify-content:flex-end;">
+                  <button type="submit" class="btn btn-primary btn-sm" id="bp-submit" ${activeJob?.status === "running" ? "disabled" : ""}>🔨 Build Template</button>
+                </div>
+              </form>
+            </div>
+          </details>
+
+          <div class="modal-actions">
+            ${inst ? `<button type="button" class="btn" id="tpl-save-current">📦 Save "${escapeHtml(inst.name)}" as Template</button>` : ""}
+            <button type="button" class="btn" id="modal-cancel">Close</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    // Scroll live build log to bottom
+    const logEl = document.getElementById("tpl-build-log");
+    if (logEl) logEl.scrollTop = logEl.scrollHeight;
+
+    // Poll active build job live every 1s
+    stopTemplateBuildPoll();
+    if (activeJob && activeJob.status === "running") {
+      const pollJobId = activeJob.id;
+      templateBuildPollTimer = window.setInterval(async () => {
+        if (state.modal !== "templates") {
+          stopTemplateBuildPoll();
+          return;
+        }
+        try {
+          const { job } = await api.getTemplateBuild(pollJobId);
+          state.activeBuildJob = job;
+          const curLog = document.getElementById("tpl-build-log");
+          if (curLog) {
+            curLog.textContent = job.log;
+            curLog.scrollTop = curLog.scrollHeight;
+          }
+          if (job.status !== "running") {
+            stopTemplateBuildPoll();
+            await refreshTemplates();
+            renderModal();
+            if (job.status === "succeeded") {
+              toast(`Template "${job.name}" built & ready!`, "success");
+            } else {
+              toast(`Template build failed: ${job.error || "see log"}`, "error");
+            }
+          }
+        } catch {
+          // retry next tick
+        }
+      }, 1000);
+    }
+
+    layer.querySelector("#modal-cancel")?.addEventListener("click", () => {
+      stopTemplateBuildPoll();
+      state.modal = null;
+      renderModal();
+    });
+
+    layer.querySelector("#tpl-build-dismiss")?.addEventListener("click", () => {
+      state.activeBuildJob = null;
+      renderModal();
+    });
+
+    layer.querySelector("#tpl-save-current")?.addEventListener("click", () => {
+      stopTemplateBuildPoll();
+      state.modal = "save-template";
+      renderModal();
+    });
+
+    layer.querySelectorAll<HTMLButtonElement>("[data-bp-preset]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const preset = BLUEPRINT_PRESETS.find((p) => p.id === btn.dataset.bpPreset);
+        if (!preset) return;
+        (document.getElementById("bp-name") as HTMLInputElement).value = preset.name;
+        (document.getElementById("bp-distro") as HTMLSelectElement).value = preset.distro;
+        (document.getElementById("bp-desc") as HTMLInputElement).value = preset.description;
+        (document.getElementById("bp-recipe") as HTMLTextAreaElement).value = preset.recipe;
+        if (preset.startupCommand) {
+          (document.getElementById("bp-startup") as HTMLInputElement).value = preset.startupCommand;
+        }
+      });
+    });
+
+    layer.querySelector("#blueprint-build-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const btn = document.getElementById("bp-submit") as HTMLButtonElement;
+      const name = (document.getElementById("bp-name") as HTMLInputElement).value.trim();
+      const distro = (document.getElementById("bp-distro") as HTMLSelectElement).value as DistroId;
+      const description = (document.getElementById("bp-desc") as HTMLInputElement).value.trim();
+      const recipe = (document.getElementById("bp-recipe") as HTMLTextAreaElement).value.trim();
+      const startupCommand = (document.getElementById("bp-startup") as HTMLInputElement).value.trim();
+      const keepAlive = (document.getElementById("bp-keepalive") as HTMLInputElement).checked;
+      const shared = (document.getElementById("bp-shared") as HTMLInputElement).checked;
+      btn.disabled = true;
+      btn.textContent = "Starting build VM...";
+      try {
+        const { job } = await api.buildTemplate({
+          name,
+          description,
+          distro,
+          recipe,
+          startupCommand,
+          keepAlive,
+          shared
+        });
+        state.activeBuildJob = job;
+        renderModal();
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), "error");
+        btn.disabled = false;
+        btn.textContent = "🔨 Build Template";
+      }
+    });
+
+    layer.querySelectorAll<HTMLButtonElement>("[data-tpl-use]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        stopTemplateBuildPoll();
+        state.createFromTemplateId = btn.dataset.tplUse || null;
+        state.modal = "create";
+        renderModal();
+      });
+    });
+
+    layer.querySelectorAll<HTMLButtonElement>("[data-tpl-rebuild]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.dataset.tplRebuild!;
+        btn.disabled = true;
+        try {
+          const { job } = await api.rebuildTemplate(id);
+          state.activeBuildJob = job;
+          renderModal();
+        } catch (err) {
+          toast(err instanceof Error ? err.message : String(err), "error");
+          btn.disabled = false;
+        }
+      });
+    });
+
+    layer.querySelectorAll<HTMLButtonElement>("[data-tpl-share]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.dataset.tplShare!;
+        const nextShared = btn.dataset.tplShared !== "1";
+        btn.disabled = true;
+        try {
+          await api.updateTemplate(id, { shared: nextShared });
+          await refreshTemplates();
+          renderModal();
+          toast(nextShared ? "Template is now shared with all Cloudron users" : "Template is now private", "success");
+        } catch (err) {
+          toast(err instanceof Error ? err.message : String(err), "error");
+          btn.disabled = false;
+        }
+      });
+    });
+
+    layer.querySelectorAll<HTMLButtonElement>("[data-tpl-delete]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.dataset.tplDelete!;
+        if (!window.confirm("Delete this custom template permanently? Existing instances created from it are unaffected.")) {
+          return;
+        }
+        btn.disabled = true;
+        try {
+          await api.deleteTemplate(id);
+          await refreshTemplates();
+          renderModal();
+          toast("Template deleted", "info");
+        } catch (err) {
+          toast(err instanceof Error ? err.message : String(err), "error");
+          btn.disabled = false;
+        }
+      });
+    });
   } else if (state.modal === "user-secrets" || (state.modal === "instance-secrets" && inst)) {
     const isInstanceScope = state.modal === "instance-secrets" && inst !== null;
     const rowsHtml = isInstanceScope
@@ -2561,6 +3110,8 @@ function renderModal(): void {
             <button class="action-sheet-btn" id="ma-preview"><span>Preview &amp; Public Share${inst.publicShareCount > 0 ? ` (${inst.publicShareCount})` : ""}</span><span>🌐</span></button>
             <button class="action-sheet-btn" id="ma-secrets"><span>Secrets Vault${inst.secretCount > 0 ? ` (${inst.secretCount})` : ""}</span><span>🔑</span></button>
             <button class="action-sheet-btn" id="ma-snippets"><span>Quick Snippets</span><span>⚡</span></button>
+            <button class="action-sheet-btn" id="ma-save-template"><span>Save as Custom Template</span><span>📦</span></button>
+            <button class="action-sheet-btn" id="ma-templates"><span>Custom Templates &amp; Blueprints</span><span>🔨</span></button>
             <button class="action-sheet-btn" id="ma-clone"><span>Clone Instance</span><span>⧉</span></button>
             <button class="action-sheet-btn" id="ma-export"><span>Export Archive (.tar.gz)</span><span>⬇</span></button>
             <button class="action-sheet-btn" id="ma-api-tokens"><span>API Tokens &amp; MCP</span><span>🔌</span></button>
@@ -2624,6 +3175,15 @@ function renderModal(): void {
     });
     layer.querySelector("#ma-snippets")?.addEventListener("click", () => {
       state.modal = "snippets";
+      renderModal();
+    });
+    layer.querySelector("#ma-save-template")?.addEventListener("click", () => {
+      state.modal = "save-template";
+      renderModal();
+    });
+    layer.querySelector("#ma-templates")?.addEventListener("click", async () => {
+      await refreshTemplates();
+      state.modal = "templates";
       renderModal();
     });
     layer.querySelector("#ma-clone")?.addEventListener("click", () => {
@@ -3094,8 +3654,9 @@ function renderApp(connectIfRunning: boolean): void {
   const footerEl = document.getElementById("sidebar-footer")!;
   footerEl.innerHTML = `
     <div class="sidebar-footer-tools">
+      <button class="sidebar-tool-btn" id="btn-templates" title="Custom Templates &amp; Blueprint Builder">📦 Templates${state.templates.length > 0 ? ` (${state.templates.length})` : ""}</button>
       <button class="sidebar-tool-btn" id="btn-user-secrets" title="Encrypted Secret Vault">🔑 Secrets</button>
-      <button class="sidebar-tool-btn" id="btn-api-tokens" title="REST API Tokens & MCP">🔌 API / MCP</button>
+      <button class="sidebar-tool-btn" id="btn-api-tokens" title="REST API Tokens &amp; MCP">🔌 API</button>
     </div>
     <div class="sidebar-footer-user">
       <div class="avatar">${escapeHtml(initials(user.name))}</div>
@@ -3106,6 +3667,12 @@ function renderApp(connectIfRunning: boolean): void {
       <button class="btn-ghost btn-sm" id="btn-logout" title="Sign out">Out</button>
     </div>
   `;
+  document.getElementById("btn-templates")!.addEventListener("click", async () => {
+    setSidebarOpen(false);
+    await refreshTemplates();
+    state.modal = "templates";
+    renderModal();
+  });
   document.getElementById("btn-api-tokens")!.addEventListener("click", async () => {
     setSidebarOpen(false);
     try {
@@ -3249,6 +3816,7 @@ function renderApp(connectIfRunning: boolean): void {
                  <button class="dropdown-item" id="dm-settings" ${isBusy ? "disabled" : ""}><span>⚙ Settings</span><span class="dropdown-hint">RAM / Boot</span></button>
                  <button class="dropdown-item" id="dm-secrets"><span>🔑 Instance Secrets</span>${inst.secretCount > 0 ? `<span class="dropdown-hint">${inst.secretCount}</span>` : ""}</button>
                  <div class="dropdown-sep"></div>
+                 <button class="dropdown-item" id="dm-save-template" ${isBusy ? "disabled" : ""}><span>📦 Save as Template</span><span class="dropdown-hint">Golden</span></button>
                  <button class="dropdown-item" id="dm-clone" ${isBusy ? "disabled" : ""}><span>⧉ Clone Instance</span></button>
                  <button class="dropdown-item" id="dm-export"><span>⬇ Export Archive</span><span class="dropdown-hint">.tar.gz</span></button>
                  <div class="dropdown-sep"></div>
@@ -3312,6 +3880,12 @@ function renderApp(connectIfRunning: boolean): void {
   };
   document.getElementById("dm-snapshots")?.addEventListener("click", () => void openSnapshotsModal());
   document.getElementById("chip-snapshots")?.addEventListener("click", () => void openSnapshotsModal());
+  document.getElementById("dm-save-template")?.addEventListener("click", () => {
+    state.moreMenuOpen = false;
+    state.modal = "save-template";
+    renderApp(false);
+    renderModal();
+  });
   document.getElementById("dm-clone")?.addEventListener("click", () => {
     state.moreMenuOpen = false;
     void handleClone(inst.id);
@@ -3567,7 +4141,7 @@ async function bootstrapAuthenticated(): Promise<void> {
     state.unkernelVersion = me.unkernelVersion;
     browserVms.setUnkernelVersion(me.unkernelVersion);
   }
-  await refreshInstances(true);
+  await Promise.all([refreshInstances(true), refreshTemplates()]);
   if (state.filesOpen) void refreshFiles();
 
   if (pollTimer) window.clearInterval(pollTimer);

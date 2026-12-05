@@ -3,7 +3,7 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
     openapi: "3.1.0",
     info: {
       title: "Kernbox API",
-      version: "0.13.2",
+      version: "0.14.0",
       description:
         "Self-hosted Linux playground & code-execution sandbox API powered by unkernel on Cloudron. Authenticate using `Authorization: Bearer kbx_...` Personal Access Tokens. Path parameter `{id}` accepts either the full instance ID (e.g. `devbox-1a2b3c4d`) or a unique instance name (e.g. `devbox`)."
     },
@@ -39,13 +39,99 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
           responses: { "200": { description: "Available distros" } }
         }
       },
+      "/api/templates": {
+        get: {
+          summary: "List reusable custom VM templates (owned + shared) and recent blueprint builds (scope: read)",
+          responses: { "200": { description: "Visible templates and build jobs" } }
+        }
+      },
+      "/api/templates/from-instance": {
+        post: {
+          summary: "Save an existing instance as a reusable custom VM template / golden image (scope: full)",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["instanceId", "name"],
+                  properties: {
+                    instanceId: { type: "string", description: "Source instance ID or unique name" },
+                    name: { type: "string" },
+                    description: { type: "string" },
+                    shared: { type: "boolean", default: false },
+                    includeWork: { type: "boolean", default: false },
+                    recipe: { type: "string" }
+                  }
+                }
+              }
+            }
+          },
+          responses: { "201": { description: "Created template" } }
+        }
+      },
+      "/api/templates/build": {
+        post: {
+          summary: "Build a new custom VM template asynchronously from a declarative setup recipe (scope: full)",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["name", "recipe"],
+                  properties: {
+                    name: { type: "string" },
+                    description: { type: "string" },
+                    shared: { type: "boolean", default: false },
+                    distro: { type: "string", enum: ["alpine", "debian", "base"], default: "alpine" },
+                    recipe: { type: "string", description: "Shell script run as root inside a temporary build VM" },
+                    startupCommand: { type: "string" },
+                    memoryMiB: { type: "integer" },
+                    cpus: { type: "integer" },
+                    desktop: { type: "boolean" },
+                    keepAlive: { type: "boolean" }
+                  }
+                }
+              }
+            }
+          },
+          responses: { "202": { description: "Started blueprint build job" } }
+        }
+      },
+      "/api/templates/builds/{jobId}": {
+        get: {
+          summary: "Poll live status and log output of a blueprint template build job (scope: read)",
+          parameters: [{ name: "jobId", in: "path", required: true, schema: { type: "string" } }],
+          responses: { "200": { description: "TemplateBuildJob status and log" } }
+        }
+      },
+      "/api/templates/{id}": {
+        patch: {
+          summary: "Update owned template metadata, sharing, startupCommand, or recipe (scope: full)",
+          parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+          responses: { "200": { description: "Updated template" } }
+        },
+        delete: {
+          summary: "Delete an owned custom template (scope: full)",
+          parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+          responses: { "200": { description: "Deleted" } }
+        }
+      },
+      "/api/templates/{id}/rebuild": {
+        post: {
+          summary: "Rebuild an owned recipe-based template from scratch in a temporary VM (scope: full)",
+          parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+          responses: { "202": { description: "Started rebuild job" } }
+        }
+      },
       "/api/instances": {
         get: {
           summary: "List your Linux instances (scope: read)",
           responses: { "200": { description: "Array of instances" } }
         },
         post: {
-          summary: "Create a new Linux instance (scope: full)",
+          summary: "Create a new Linux instance from a base distro or custom template (scope: full)",
           requestBody: {
             required: true,
             content: {
@@ -56,6 +142,8 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
                   properties: {
                     name: { type: "string" },
                     distro: { type: "string", enum: ["alpine", "debian", "base"], default: "alpine" },
+                    templateId: { type: "string", description: "Optional custom template ID or unique name" },
+                    includeTemplateWork: { type: "boolean", default: true },
                     memoryMiB: { type: "integer", default: 512 },
                     cpus: { type: "integer", default: 2 },
                     network: { type: "boolean", default: true },
