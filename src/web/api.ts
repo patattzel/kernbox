@@ -128,22 +128,40 @@ export interface InstanceNetBirdStatusView {
   error?: string;
 }
 
+export type SharedMountMode = "off" | "ro" | "rw";
+
+export interface UserNotification {
+  id: number;
+  instanceId: string;
+  instanceName: string;
+  message: string;
+  kind: "info" | "success" | "error";
+  createdAt: string;
+}
+
 export interface InstanceView {
   id: string;
   userId: string;
   name: string;
   distro: DistroId;
+  templateId?: string;
   computeMode: ComputeMode;
   desktop: boolean;
   desktopSize: DesktopSizePreset;
   browserGpu: boolean;
   browserAudio: boolean;
   browserCamera: boolean;
+  browserSerial: boolean;
+  browserUsb: boolean;
+  browserBluetooth: boolean;
   displayActive?: boolean;
+  listeningPorts?: number[];
   memoryMiB: number;
   cpus: number;
   network: boolean;
   egressPolicy: InstanceEgressPolicy;
+  sharedMount: SharedMountMode;
+  allowGuestShare: boolean;
   keepAlive: boolean;
   autoStartOnBoot: boolean;
   startupCommand: string;
@@ -227,6 +245,11 @@ export interface TemplateView {
   browserGpu: boolean;
   browserAudio: boolean;
   browserCamera: boolean;
+  browserSerial?: boolean;
+  browserUsb?: boolean;
+  browserBluetooth?: boolean;
+  sharedMount?: SharedMountMode;
+  allowGuestShare?: boolean;
   memoryMiB: number;
   cpus: number;
   network: boolean;
@@ -290,8 +313,13 @@ export const api = {
   logout: () => requestJson<{ ok: boolean; logoutUrl: string | null }>("/auth/logout", { method: "POST" }),
 
   me: () => requestJson<{ user: AuthUser; unkernelVersion?: string; limits: UserLimits }>("/api/me"),
+  pollNotifications: (since = 0) =>
+    requestJson<{ notifications: UserNotification[]; latestId: number }>(
+      `/api/notifications?since=${encodeURIComponent(String(since))}`
+    ),
   distros: () => requestJson<{ distros: DistroOption[] }>("/api/distros"),
   listTemplates: () => requestJson<{ templates: TemplateView[]; builds: TemplateBuildJob[] }>("/api/templates"),
+  templateDiskUrl: (id: string) => `/api/templates/${encodeURIComponent(id)}/disk.kwsparse`,
   saveTemplateFromInstance: (payload: {
     instanceId: string;
     name: string;
@@ -363,6 +391,10 @@ export const api = {
     requestJson<{ ok: boolean }>(`/api/templates/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
   listInstances: () => requestJson<{ instances: InstanceView[] }>("/api/instances"),
+  listPorts: (id: string, fresh = false) =>
+    requestJson<{ ports: number[] }>(
+      `/api/instances/${encodeURIComponent(id)}/ports${fresh ? "?fresh=1" : ""}`
+    ),
   createInstance: (payload: {
     name: string;
     distro: DistroId;
@@ -374,10 +406,15 @@ export const api = {
     browserGpu?: boolean;
     browserAudio?: boolean;
     browserCamera?: boolean;
+    browserSerial?: boolean;
+    browserUsb?: boolean;
+    browserBluetooth?: boolean;
     memoryMiB: number;
     cpus: number;
     network: boolean;
     egressPolicy?: Partial<InstanceEgressPolicy>;
+    sharedMount?: SharedMountMode;
+    allowGuestShare?: boolean;
     keepAlive?: boolean;
     autoStartOnBoot?: boolean;
     startupCommand?: string;
@@ -397,10 +434,15 @@ export const api = {
       browserGpu?: boolean;
       browserAudio?: boolean;
       browserCamera?: boolean;
+      browserSerial?: boolean;
+      browserUsb?: boolean;
+      browserBluetooth?: boolean;
       memoryMiB?: number;
       cpus?: number;
       network?: boolean;
       egressPolicy?: Partial<InstanceEgressPolicy>;
+      sharedMount?: SharedMountMode;
+      allowGuestShare?: boolean;
       keepAlive?: boolean;
       autoStartOnBoot?: boolean;
       startupCommand?: string;
@@ -533,6 +575,18 @@ export const api = {
   listFiles: (id: string, relPath = "") =>
     requestJson<{ path: string; files: WorkFileEntry[] }>(
       `/api/instances/${encodeURIComponent(id)}/files?path=${encodeURIComponent(relPath)}`
+    ),
+  readFileContent: (id: string, relPath: string) =>
+    requestJson<{ path: string; content: string; size: number; modifiedAt: string }>(
+      `/api/instances/${encodeURIComponent(id)}/files/content?path=${encodeURIComponent(relPath)}`
+    ),
+  writeFileContent: (id: string, relPath: string, content: string) =>
+    requestJson<{ ok: boolean; path: string; size: number; modifiedAt: string }>(
+      `/api/instances/${encodeURIComponent(id)}/files/content`,
+      {
+        method: "PUT",
+        body: JSON.stringify({ path: relPath, content })
+      }
     ),
   mkdir: (id: string, relPath: string) =>
     requestJson<{ ok: boolean }>(`/api/instances/${encodeURIComponent(id)}/files/mkdir`, {

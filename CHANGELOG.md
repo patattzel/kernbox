@@ -2,6 +2,33 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.15.0] - 2026-12-06
+
+### Added
+- **WebSocket Upgrade Passthrough on `/preview/:id/:port/*`, `/preview-cap/:cap/*` & `/share/:token/*`**:
+  - Raw bidirectional HTTP Upgrade tunneling over vsock (`vm.connect(port)`) so modern WebSocket apps inside guest VMs — **OpenTerminal**, **Vite/Next.js HMR**, **code-server**, **JupyterLab**, **Streamlit**, **Gradio**, and **ttyd** — work seamlessly over both authenticated Private Previews and unauthenticated Public Share links.
+  - Browser HTML navigations to `/preview/:id/:port/` automatically redirect to a 12-hour port-scoped HMAC capability path (`/preview-cap/<cap>/`) so strict `CSP: sandbox` (opaque `null` origin, no `/api/*` access) works seamlessly with `fetch()` and `new WebSocket(...)` even when `SameSite=Lax` cookies are omitted.
+  - Preserves strict security isolation: strips `Cookie`, `Authorization` & `Proxy-Authorization`, validates request lines against CR/LF injection, caps concurrent tunnels per instance (`32`), keeps VMs alive on active WS traffic (`touchActivity`), and actively disconnects open tunnels immediately on share revocation or expiry.
+- **Built-In In-Guest Host CLI (`kernbox` via `vm.addCommand()`) & Live Web UI Notifications**:
+  - Every running Server-VM now ships `/run/kw/bin/kernbox` first on `PATH` with subcommands: `kernbox info`, `kernbox peers`, `kernbox ports`, `kernbox snapshot [list | create [name]]`, `kernbox share <port> [ttl-hours]`, and `kernbox notify [--info|--success|--error] <message>`.
+  - `kernbox share` is protected by a persistent per-instance opt-in setting (`allowGuestShare`, default `false`, toggleable live in Settings without restart and supporting permanent no-expiry shares once enabled) and automatically sends a Web UI toast notification whenever a share is published from inside the guest.
+  - Added `GET /api/notifications?since=<id>` polled by the Web UI to display real-time toast notifications sent from long-running builds or AI agents inside your VMs.
+- **Auto-Port Detection & Inline `/work` Code/Text Editor**:
+  - Added `GET /api/instances/:id/ports` scanning `/proc/net/tcp` + `/proc/net/tcp6` (`TCP_LISTEN` state) inside running Server-VMs, surfacing 1-click **`🌐 :PORT`** preview & share chips inside the **Preview & Public Share** modal (with `↻ Scan`) and topbar.
+  - Added `GET` / `PUT /api/instances/:id/files/content` (512 KiB UTF-8 limit, binary NUL rejection, strict path-traversal protection, atomic `O_NOFOLLOW` temp-file + `rename` preserving executable permissions) and an **Inline Code/Text Editor modal** in the `/work` drawer (`+ File` button, line/byte counter, `Tab` 2-space indent, `Ctrl/Cmd+S` save, explicit `⬇` download button).
+- **Per-User Shared Folder (`/shared`) Across Instances**:
+  - Configure `sharedMount` (`off`, `ro`, or `rw`) per Server-VM in Create, Settings, REST API, or MCP (`kernbox_create_instance`) to mount a private per-user directory (`/app/data/users/<user>/shared`) at `/shared` across your own VMs (including across live snapshot restores) with strict per-user isolation and a `📂 /shared` topbar indicator.
+- **Custom Templates for 💻 Browser-Compute & Local Browser Live Snapshots**:
+  - Added `GET /api/templates/:id/disk.kwsparse` exporting & caching gzipped `kwsparse` golden images (`encodeKwsparse`) so **💻 Browser-Compute** VMs boot custom templates directly via `DataDiskSpec.template`.
+  - Added **Local Browser Live Snapshots** (OPFS / IndexedDB checkpoint capture, suspend-on-capture, instant resume with surviving detachable PTYs, and delete) directly inside the **📸 Snapshots** modal for Browser-Compute VMs.
+- **Hardware Passthrough in 💻 Browser-VMs (Web Serial, WebUSB, Web Bluetooth LE)**:
+  - Opt-in per-instance toggles for **🔌 Web Serial (`/dev/ttyACM0`)**, **🔌 WebUSB (`lsusb`/`libusb`)**, and **📶 Web Bluetooth LE (`hci0` / `VirtualLeController`)** in Create & Settings, plus a dedicated **🔌 Hardware Devices** modal (`🔌 HW`) for 1-click connect/disconnect in Chromium-based browsers over HTTPS.
+- **MCP Server Expansion (21 Tools Total) & OpenAPI 3.1**:
+  - Added 3 new MCP tools (`kernbox_build_template`, `kernbox_rebuild_template`, `kernbox_list_ports`), added `sharedMount` & `allowGuestShare` support to `kernbox_create_instance`, updated `openapi.ts` to `0.15.0`, refreshed `docs/` screenshots & showcase videos, and bumped Service Worker cache to `kernbox-shell-v29`.
+
+### Fixed
+- **Alpine Blueprint Builder & Starter Presets (`go`, `ripgrep`, `uv`)**: Automatically enables Alpine's `community` repository in `/etc/apk/repositories` inside temporary Alpine Blueprint Builder VMs (and explicitly in the Alpine starter presets, alongside `kernbox-compat` for `uv`) so packages like `go` and `ripgrep` resolve cleanly out of the box.
+
 ## [0.14.0] - 2026-12-06
 
 ### Added

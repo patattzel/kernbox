@@ -43,6 +43,7 @@ import { getInstalledUnkernelVersion } from "./asset-compression.js";
 import type { AppConfig } from "./config.js";
 import type { DistroManager } from "./distro-manager.js";
 import { sanitizeEgressPolicy } from "./egress-policy.js";
+import { parseProcNetTcpListeningPorts, registerKernboxGuestCli } from "./guest-cli.js";
 import { NetBirdBinaryManager } from "./netbird-binary.js";
 import { NetBirdCredentialStore, sanitizeNetBirdConfig } from "./netbird-store.js";
 import type { SafeWispServer } from "./safe-wisp.js";
@@ -60,6 +61,7 @@ import {
   parseDesktopSize,
   sanitizeComputeMode,
   sanitizeDesktopSize,
+  sanitizeSharedMount,
   type InstanceStorage
 } from "./storage.js";
 import { sanitizeTailscaleConfig, TailscaleCredentialStore, validateControlUrl } from "./tailscale-store.js";
@@ -82,9 +84,11 @@ import type {
   InstanceTailscaleConfig,
   InstanceTailscaleStatusView,
   InstanceView,
+  SharedMountMode,
   TemplateBuildJob,
   TemplateView,
-  TerminalTabSummary
+  TerminalTabSummary,
+  UserNotification
 } from "./types.js";
 
 const SCROLLBACK_LIMIT_BYTES = 128 * 1024;
@@ -317,6 +321,8 @@ interface RunningInstance {
   netbirdPollTimer?: NodeJS.Timeout | null;
   netbirdSaveTimer?: NodeJS.Timeout | null;
   netbirdUnsubscribe?: (() => void) | null;
+  cachedPorts?: number[];
+  cachedPortsAt?: number;
   startPromise?: Promise<void>;
   stopPromise?: Promise<void>;
 }
@@ -337,6 +343,8 @@ export class VmManager {
   private readonly egressPolicies = new Map<string, InstanceEgressPolicy>();
   private readonly templateBuilds = new Map<string, TemplateBuildJob>();
   private readonly activeBuildByUser = new Map<string, string>();
+  private readonly notificationsByUser = new Map<string, UserNotification[]>();
+  private nextNotificationId = 1;
   private idleTimer: NodeJS.Timeout | null = null;
   private shuttingDown = false;
 
@@ -397,6 +405,37 @@ export class VmManager {
 
   private key(userId: string, instanceId: string): string {
     return `${userId}\0${instanceId}`;
+  }
+
+  pushNotification(
+    userId: string,
+    instanceId: string,
+    instanceName: string,
+    message: string,
+    kind: "info" | "success" | "error" = "info"
+  ): UserNotification {
+    const item: UserNotification = {
+      id: this.nextNotificationId++,
+      instanceId,
+      instanceName,
+      message: message.trim().slice(0, 300),
+      kind,
+      createdAt: new Date().toISOString()
+    };
+    const list = this.notificationsByUser.get(userId) ?? [];
+    list.push(item);
+    if (list.length > 50) {
+      list.splice(0, list.length - 50);
+    }
+    this.notificationsByUser.set(userId, list);
+    return item;
+  }
+
+  pollNotifications(userId: string, sinceId = 0): { notifications: UserNotification[]; latestId: number } {
+    const list = this.notificationsByUser.get(userId) ?? [];
+    const latestId = list.length > 0 ? list[list.length - 1].id : sinceId;
+    const notifications = sinceId > 0 ? list.filter((n) => n.id > sinceId) : list.slice(-10);
+    return { notifications, latestId };
   }
 
   private countUserRunning(userId: string): number {
@@ -482,6 +521,7 @@ export class VmManager {
       hasNetBirdState: Boolean(nbCreds.stateFiles && Object.keys(nbCreds.stateFiles).length > 0),
       netbirdStatus: rt?.netbirdStatus,
       displayActive: Boolean(rt?.vm?.display?.mode),
+      listeningPorts: rt?.status === "running" ? rt.cachedPorts : undefined,
       terminals: rt ? [...rt.terminals.values()].map((t) => t.summary()) : [],
       stats: statsView
     };
@@ -499,10 +539,15 @@ export class VmManager {
     browserGpu?: boolean;
     browserAudio?: boolean;
     browserCamera?: boolean;
+    browserSerial?: boolean;
+    browserUsb?: boolean;
+    browserBluetooth?: boolean;
     memoryMiB?: number;
     cpus?: number;
     network?: boolean;
     egressPolicy?: Partial<InstanceEgressPolicy>;
+    sharedMount?: SharedMountMode;
+    allowGuestShare?: boolean;
     keepAlive?: boolean;
     autoStartOnBoot?: boolean;
     startupCommand?: string;
@@ -537,6 +582,10 @@ export class VmManager {
     const browserAudio =
       params.browserAudio !== undefined ? Boolean(params.browserAudio) : tpl ? tpl.browserAudio : desktop;
     const browserCamera = params.browserCamera !== undefined ? Boolean(params.browserCamera) : Boolean(tpl?.browserCamera);
+    const browserSerial = params.browserSerial !== undefined ? Boolean(params.browserSerial) : Boolean(tpl?.browserSerial);
+    const browserUsb = params.browserUsb !== undefined ? Boolean(params.browserUsb) : Boolean(tpl?.browserUsb);
+    const browserBluetooth =
+      params.browserBluetooth !== undefined ? Boolean(params.browserBluetooth) : Boolean(tpl?.browserBluetooth);
     const memoryMiB = Math.max(
       this.config.minMemoryMiB,
       Math.min(this.config.maxMemoryMiB, Math.floor(params.memoryMiB ?? tpl?.memoryMiB ?? this.config.defaultMemoryMiB))
@@ -547,6 +596,9 @@ export class VmManager {
     );
     const network = params.network ?? tpl?.network ?? true;
     const egressPolicy = sanitizeEgressPolicy(params.egressPolicy ?? tpl?.egressPolicy);
+    const sharedMount = sanitizeSharedMount(params.sharedMount ?? tpl?.sharedMount);
+    const allowGuestShare =
+      params.allowGuestShare !== undefined ? Boolean(params.allowGuestShare) : Boolean(tpl?.allowGuestShare);
     const keepAlive = computeMode === "server" ? Boolean(params.keepAlive ?? tpl?.keepAlive) : false;
     const autoStartOnBoot = computeMode === "server" ? Boolean(params.autoStartOnBoot) : false;
     const startupCommand = (params.startupCommand ?? tpl?.startupCommand ?? "").trim().slice(0, 2000);
@@ -563,16 +615,22 @@ export class VmManager {
       userId: params.userId,
       name: cleanName,
       distro,
+      templateId: tpl?.id,
       computeMode,
       desktop,
       desktopSize,
       browserGpu,
       browserAudio,
       browserCamera,
+      browserSerial,
+      browserUsb,
+      browserBluetooth,
       memoryMiB,
       cpus,
       network,
       egressPolicy,
+      sharedMount,
+      allowGuestShare,
       keepAlive,
       autoStartOnBoot,
       startupCommand,
@@ -618,10 +676,15 @@ export class VmManager {
       browserGpu?: boolean;
       browserAudio?: boolean;
       browserCamera?: boolean;
+      browserSerial?: boolean;
+      browserUsb?: boolean;
+      browserBluetooth?: boolean;
       memoryMiB?: number;
       cpus?: number;
       network?: boolean;
       egressPolicy?: Partial<InstanceEgressPolicy>;
+      sharedMount?: SharedMountMode;
+      allowGuestShare?: boolean;
       keepAlive?: boolean;
       autoStartOnBoot?: boolean;
       startupCommand?: string;
@@ -663,6 +726,15 @@ export class VmManager {
     if (typeof patch.browserCamera === "boolean") {
       meta.browserCamera = patch.browserCamera;
     }
+    if (typeof patch.browserSerial === "boolean") {
+      meta.browserSerial = patch.browserSerial;
+    }
+    if (typeof patch.browserUsb === "boolean") {
+      meta.browserUsb = patch.browserUsb;
+    }
+    if (typeof patch.browserBluetooth === "boolean") {
+      meta.browserBluetooth = patch.browserBluetooth;
+    }
     if (typeof patch.memoryMiB === "number" && Number.isFinite(patch.memoryMiB)) {
       meta.memoryMiB = Math.max(
         this.config.minMemoryMiB,
@@ -677,6 +749,12 @@ export class VmManager {
     }
     if (patch.egressPolicy && typeof patch.egressPolicy === "object") {
       meta.egressPolicy = sanitizeEgressPolicy({ ...meta.egressPolicy, ...patch.egressPolicy });
+    }
+    if (patch.sharedMount === "off" || patch.sharedMount === "ro" || patch.sharedMount === "rw") {
+      meta.sharedMount = patch.sharedMount;
+    }
+    if (typeof patch.allowGuestShare === "boolean") {
+      meta.allowGuestShare = patch.allowGuestShare;
     }
     if (typeof patch.keepAlive === "boolean") {
       meta.keepAlive = patch.keepAlive;
@@ -1007,6 +1085,15 @@ export class VmManager {
           { mountPath: "/run/kernbox/secrets", fs: rt.secretsFs, readOnly: true }
         ];
 
+        if (meta.sharedMount !== "off") {
+          const sharedDir = await this.storage.ensureUserSharedDir(userId);
+          mountEntries.push({
+            mountPath: "/shared",
+            fs: nodeFs(sharedDir),
+            readOnly: meta.sharedMount === "ro"
+          });
+        }
+
         let nbLaunch: { setupKey?: string; managementURL?: string } | null = null;
         if (enableNetBird) {
           const validatedMgmtUrl = meta.netbird.managementURL
@@ -1082,7 +1169,7 @@ export class VmManager {
           }
         });
 
-        // On fresh boots, await explicit vm.mount() calls so /work, /run/kernbox/secrets,
+        // On fresh boots, await explicit vm.mount() calls so /work, /shared, /run/kernbox/secrets,
         // and NetBird mounts are 100% mounted before startupCommand or /exec runs.
         // (On restore, createKernel already awaited restoreMounts() for all entries in `mounts`.)
         if (!decodedRestore) {
@@ -1092,6 +1179,43 @@ export class VmManager {
         }
 
         await registerKernboxCompatCommand(vm);
+        await registerKernboxGuestCli(vm, {
+          getMeta: () => this.storage.readMeta(userId, instanceId),
+          getMeshHostname: (m) => meshHostnameForMeta(m),
+          listPeers: () => this.listViews(userId),
+          listListeningPorts: () => this.listListeningPorts(userId, instanceId, { fresh: true }),
+          listSnapshots: () => this.listSnapshots(userId, instanceId),
+          createSnapshot: (label) => this.createSnapshot(userId, instanceId, { name: label }),
+          createShare: async (port, ttlHours) => {
+            const latestMeta = await this.storage.readMeta(userId, instanceId);
+            if (!latestMeta?.allowGuestShare) {
+              throw new Error(
+                'disabled for this instance — enable "Allow guest CLI public shares" in Instance Settings to allow publishing public /share/ links from inside the VM'
+              );
+            }
+            const share = await this.shares.createShare({
+              userId,
+              instanceId,
+              port,
+              label: `Guest CLI :${port}`,
+              ttlHours: ttlHours ?? null
+            });
+            const origin = this.config.appOrigin.replace(/\/+$/, "");
+            const url = `${origin}/share/${encodeURIComponent(share.token)}/`;
+            this.pushNotification(
+              userId,
+              instanceId,
+              latestMeta.name,
+              `Guest CLI published public share for :${port}${share.expiresAt ? ` (expires ${share.expiresAt})` : " (no expiry)"}`,
+              "info"
+            );
+            return { share, url };
+          },
+          notify: (message, kind) => {
+            this.pushNotification(userId, instanceId, meta.name, message, kind);
+          },
+          appOrigin: this.config.appOrigin
+        });
 
         rt.vm = vm;
         rt.status = "running";
@@ -1280,16 +1404,22 @@ export class VmManager {
       userId,
       name: cloneName,
       distro: source.distro,
+      templateId: source.templateId,
       computeMode: source.computeMode,
       desktop: source.desktop,
       desktopSize: source.desktopSize,
       browserGpu: source.browserGpu,
       browserAudio: source.browserAudio,
       browserCamera: source.browserCamera,
+      browserSerial: source.browserSerial,
+      browserUsb: source.browserUsb,
+      browserBluetooth: source.browserBluetooth,
       memoryMiB: source.memoryMiB,
       cpus: source.cpus,
       network: source.network,
       egressPolicy: source.egressPolicy,
+      sharedMount: source.sharedMount,
+      allowGuestShare: source.allowGuestShare,
       keepAlive: source.keepAlive,
       autoStartOnBoot: false,
       startupCommand: source.startupCommand
@@ -1319,6 +1449,24 @@ export class VmManager {
 
   async getTemplate(userId: string, idOrName: string): Promise<TemplateView | null> {
     return this.templates.getVisible(userId, idOrName);
+  }
+
+  async exportTemplateKwsparse(
+    userId: string,
+    idOrName: string
+  ): Promise<{ filePath: string; template: TemplateView }> {
+    return this.templates.ensureTemplateKwsparse(userId, idOrName);
+  }
+
+  async waitForTemplateBuild(userId: string, jobId: string, timeoutMs = 180_000): Promise<TemplateBuildJob> {
+    const deadline = Date.now() + Math.max(5_000, Math.min(600_000, timeoutMs));
+    while (true) {
+      const job = this.getTemplateBuild(userId, jobId);
+      if (!job) throw new Error("Build job not found");
+      if (job.status !== "running") return job;
+      if (Date.now() >= deadline) return job;
+      await new Promise((r) => setTimeout(r, 400));
+    }
   }
 
   async saveInstanceAsTemplate(
@@ -1366,6 +1514,11 @@ export class VmManager {
         browserGpu: source.browserGpu,
         browserAudio: source.browserAudio,
         browserCamera: source.browserCamera,
+        browserSerial: source.browserSerial,
+        browserUsb: source.browserUsb,
+        browserBluetooth: source.browserBluetooth,
+        sharedMount: source.sharedMount,
+        allowGuestShare: source.allowGuestShare,
         memoryMiB: source.memoryMiB,
         cpus: source.cpus,
         network: source.network,
@@ -1535,6 +1688,21 @@ export class VmManager {
         });
 
         await registerKernboxCompatCommand(vm);
+
+        // Alpine base images ship with only `main` enabled in /etc/apk/repositories;
+        // automatically enable `community` so packages like `go`, `ripgrep`, `uv`, `tmux`, etc. resolve out of the box.
+        if (params.distro === "alpine") {
+          await vm
+            .exec(
+              "/bin/sh",
+              [
+                "-c",
+                'if [ -f /etc/apk/repositories ] && ! grep -q "/community" /etc/apk/repositories; then sed -n "s#/main#/community#p" /etc/apk/repositories >> /etc/apk/repositories; fi'
+              ],
+              { user: "root" }
+            )
+            .catch(() => {});
+        }
 
         // Write recipe into temp VM and execute with live streaming output
         const writeRes = await vm.exec(
@@ -2316,6 +2484,53 @@ export class VmManager {
     rt.lastActivityMs = Date.now();
     const normalizedPath = targetPath.startsWith("/") ? targetPath : `/${targetPath}`;
     return rt.vm.fetch(`http://127.0.0.1:${port}${normalizedPath}`, init);
+  }
+
+  /**
+   * Opens a raw bidirectional vsock TCP stream to `127.0.0.1:<port>` inside a running VM.
+   * Used for WebSocket upgrade passthrough on `/preview/:id/:port/*` and `/share/:token/*`.
+   */
+  async connectToGuestPort(userId: string, instanceId: string, port: number, timeoutMs = 10_000): Promise<GuestSocket> {
+    const rt = this.runtime.get(this.key(userId, instanceId));
+    if (!rt || !rt.vm || rt.status !== "running") {
+      throw new Error("Instance is not running");
+    }
+    rt.lastActivityMs = Date.now();
+    return rt.vm.connect(port, { timeout: timeoutMs });
+  }
+
+  /**
+   * Scans `/proc/net/tcp` and `/proc/net/tcp6` inside a running Server-Compute VM to detect
+   * active listening TCP ports (`0A` state) for 1-click Preview & Public Share chips.
+   */
+  async listListeningPorts(
+    userId: string,
+    instanceId: string,
+    opts?: { fresh?: boolean }
+  ): Promise<number[]> {
+    const rt = this.runtime.get(this.key(userId, instanceId));
+    if (!rt || !rt.vm || rt.status !== "running") {
+      return [];
+    }
+    const now = Date.now();
+    if (!opts?.fresh && rt.cachedPorts && rt.cachedPortsAt && now - rt.cachedPortsAt < 2_000) {
+      return rt.cachedPorts;
+    }
+    try {
+      const res = await rt.vm.exec(
+        "/bin/sh",
+        ["-c", "cat /proc/net/tcp 2>/dev/null; echo '---TCP6---'; cat /proc/net/tcp6 2>/dev/null || true"],
+        { user: "root" }
+      );
+      const out = typeof res.stdout === "string" ? res.stdout : Buffer.from(res.stdout).toString("utf8");
+      const [tcp4 = "", tcp6 = ""] = out.split("---TCP6---");
+      const ports = parseProcNetTcpListeningPorts(tcp4, tcp6);
+      rt.cachedPorts = ports;
+      rt.cachedPortsAt = Date.now();
+      return ports;
+    } catch {
+      return rt.cachedPorts ?? [];
+    }
   }
 
   /**

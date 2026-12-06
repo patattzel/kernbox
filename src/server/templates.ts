@@ -2,16 +2,24 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
+import { promisify } from "node:util";
+import zlib from "node:zlib";
+import { encodeKwsparse, isZeroBlock } from "unkernel/node";
 import { sanitizeEgressPolicy } from "./egress-policy.js";
 import { copySparseFilePreserve } from "./snapshots.js";
+import { sanitizeSharedMount } from "./storage.js";
 import type {
   ComputeMode,
   DesktopSizePreset,
   DistroId,
   InstanceEgressPolicy,
+  SharedMountMode,
   TemplateMeta,
   TemplateView
 } from "./types.js";
+
+const gzipAsync = promisify(zlib.gzip);
+const KWSPARSE_BLOCK_SIZE = 4096;
 
 const TEMPLATE_ID_RE = /^[a-z0-9][a-z0-9-]{2,63}$/;
 const MAX_RECIPE_BYTES = 32 * 1024;
@@ -108,6 +116,11 @@ export interface CreateTemplateInput {
   browserGpu?: boolean;
   browserAudio?: boolean;
   browserCamera?: boolean;
+  browserSerial?: boolean;
+  browserUsb?: boolean;
+  browserBluetooth?: boolean;
+  sharedMount?: SharedMountMode;
+  allowGuestShare?: boolean;
   memoryMiB: number;
   cpus: number;
   network?: boolean;
@@ -138,13 +151,20 @@ export interface UpdateTemplatePatch {
  */
 export class TemplateStore {
   private readonly rootDir: string;
+  private readonly kwsparseInFlight = new Map<string, Promise<string>>();
 
   constructor(dataDir: string) {
     this.rootDir = path.join(dataDir, "templates");
     fs.mkdirSync(this.rootDir, { recursive: true });
   }
 
-  templatePaths(id: string): { dir: string; metaPath: string; dataImgPath: string; workDir: string } {
+  templatePaths(id: string): {
+    dir: string;
+    metaPath: string;
+    dataImgPath: string;
+    kwsparsePath: string;
+    workDir: string;
+  } {
     if (!isValidTemplateId(id)) {
       throw new Error("Invalid template ID");
     }
@@ -153,6 +173,7 @@ export class TemplateStore {
       dir,
       metaPath: path.join(dir, "meta.json"),
       dataImgPath: path.join(dir, "kwdata.img"),
+      kwsparsePath: path.join(dir, "kwdata.kwsparse.gz"),
       workDir: path.join(dir, "work")
     };
   }
@@ -176,6 +197,11 @@ export class TemplateStore {
       browserGpu: Boolean(parsed.browserGpu),
       browserAudio: parsed.browserAudio !== undefined ? Boolean(parsed.browserAudio) : desktop,
       browserCamera: Boolean(parsed.browserCamera),
+      browserSerial: Boolean(parsed.browserSerial),
+      browserUsb: Boolean(parsed.browserUsb),
+      browserBluetooth: Boolean(parsed.browserBluetooth),
+      sharedMount: sanitizeSharedMount(parsed.sharedMount),
+      allowGuestShare: Boolean(parsed.allowGuestShare),
       memoryMiB: typeof parsed.memoryMiB === "number" && Number.isFinite(parsed.memoryMiB) ? parsed.memoryMiB : 512,
       cpus: typeof parsed.cpus === "number" && Number.isFinite(parsed.cpus) ? parsed.cpus : 2,
       network: parsed.network !== false,
@@ -301,6 +327,11 @@ export class TemplateStore {
         browserGpu: Boolean(input.browserGpu),
         browserAudio: input.browserAudio !== undefined ? Boolean(input.browserAudio) : desktop,
         browserCamera: Boolean(input.browserCamera),
+        browserSerial: Boolean(input.browserSerial),
+        browserUsb: Boolean(input.browserUsb),
+        browserBluetooth: Boolean(input.browserBluetooth),
+        sharedMount: sanitizeSharedMount(input.sharedMount),
+        allowGuestShare: Boolean(input.allowGuestShare),
         memoryMiB: input.memoryMiB,
         cpus: input.cpus,
         network: input.network !== false,
@@ -350,6 +381,8 @@ export class TemplateStore {
     const tmpImg = `${paths.dataImgPath}.tmp-${crypto.randomBytes(4).toString("hex")}`;
     await copySparseFilePreserve(srcDataImgPath, tmpImg);
     await fsp.rename(tmpImg, paths.dataImgPath);
+    // Invalidate any cached browser kwsparse export since the disk changed
+    await fsp.rm(paths.kwsparsePath, { force: true }).catch(() => {});
     const diskBytes = await allocatedBytes(paths.dataImgPath);
 
     const updated: TemplateMeta = {
@@ -399,6 +432,82 @@ export class TemplateStore {
     };
     await this.writeMeta(updated);
     return { ...updated, isOwner: true };
+  }
+
+  /**
+   * Produces (and caches) a gzip-compressed `kwsparse` image of a template's sparse ext4 disk
+   * so Browser-Compute VMs can boot custom templates directly in IndexedDB/OPFS via `DataDiskSpec.template`.
+   */
+  async ensureTemplateKwsparse(
+    userId: string,
+    idOrName: string
+  ): Promise<{ filePath: string; template: TemplateView }> {
+    const template = await this.getVisible(userId, idOrName);
+    if (!template) {
+      throw new Error("Template not found or not accessible");
+    }
+    const paths = this.templatePaths(template.id);
+    const imgStat = await fsp.stat(paths.dataImgPath).catch(() => null);
+    if (!imgStat || !imgStat.isFile()) {
+      throw new Error("Template disk image is missing");
+    }
+
+    const cachedStat = await fsp.stat(paths.kwsparsePath).catch(() => null);
+    if (cachedStat && cachedStat.isFile() && cachedStat.mtimeMs >= imgStat.mtimeMs && cachedStat.size > 0) {
+      return { filePath: paths.kwsparsePath, template };
+    }
+
+    let pending = this.kwsparseInFlight.get(template.id);
+    if (!pending) {
+      pending = (async () => {
+        const blocks: Array<[number, Uint8Array]> = [];
+        const fh = await fsp.open(paths.dataImgPath, "r");
+        try {
+          const st = await fh.stat();
+          const totalSize = st.size;
+          const chunkBlocks = 256; // 1 MiB per read
+          const readBuf = Buffer.allocUnsafe(chunkBlocks * KWSPARSE_BLOCK_SIZE);
+          let offset = 0;
+          while (offset < totalSize) {
+            const toRead = Math.min(readBuf.byteLength, totalSize - offset);
+            const { bytesRead } = await fh.read(readBuf, 0, toRead, offset);
+            if (bytesRead <= 0) break;
+            for (let inner = 0; inner < bytesRead; inner += KWSPARSE_BLOCK_SIZE) {
+              const len = Math.min(KWSPARSE_BLOCK_SIZE, bytesRead - inner);
+              const slice = readBuf.subarray(inner, inner + len);
+              if (len === KWSPARSE_BLOCK_SIZE && isZeroBlock(slice)) continue;
+              if (len < KWSPARSE_BLOCK_SIZE) {
+                const padded = new Uint8Array(KWSPARSE_BLOCK_SIZE);
+                padded.set(slice);
+                if (isZeroBlock(padded)) continue;
+                blocks.push([(offset + inner) / KWSPARSE_BLOCK_SIZE, padded]);
+              } else {
+                blocks.push([(offset + inner) / KWSPARSE_BLOCK_SIZE, new Uint8Array(slice)]);
+              }
+            }
+            offset += bytesRead;
+          }
+          const rawSparse = encodeKwsparse({
+            size: totalSize,
+            blockSize: KWSPARSE_BLOCK_SIZE,
+            blocks
+          });
+          const gz = await gzipAsync(rawSparse, { level: 6 });
+          const tmpPath = `${paths.kwsparsePath}.tmp-${crypto.randomBytes(4).toString("hex")}`;
+          await fsp.writeFile(tmpPath, gz, { mode: 0o600 });
+          await fsp.rename(tmpPath, paths.kwsparsePath);
+          return paths.kwsparsePath;
+        } finally {
+          await fh.close();
+        }
+      })().finally(() => {
+        this.kwsparseInFlight.delete(template.id);
+      });
+      this.kwsparseInFlight.set(template.id, pending);
+    }
+
+    const filePath = await pending;
+    return { filePath, template };
   }
 
   async deleteTemplate(userId: string, idOrName: string): Promise<void> {

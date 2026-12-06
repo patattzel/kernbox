@@ -10,6 +10,7 @@ import type {
   InstanceMeta,
   InstanceNetBirdConfig,
   InstanceTailscaleConfig,
+  SharedMountMode,
   WorkFileEntry
 } from "./types.js";
 import { sanitizeEgressPolicy } from "./egress-policy.js";
@@ -20,6 +21,11 @@ const INSTANCE_ID_RE = /^[a-z0-9][a-z0-9-]{2,47}$/;
 
 export function sanitizeComputeMode(input: unknown): ComputeMode {
   return input === "browser" ? "browser" : "server";
+}
+
+export function sanitizeSharedMount(input: unknown): SharedMountMode {
+  if (input === "ro" || input === "rw") return input;
+  return "off";
 }
 
 export function sanitizeDesktopSize(input: unknown): DesktopSizePreset {
@@ -94,6 +100,20 @@ export class InstanceStorage {
     return path.join(this.dataDir, "users", safeUserDirName(userId), "instances");
   }
 
+  /**
+   * Per-user shared directory mounted at `/shared` across opt-in VMs belonging strictly
+   * to the same user (never shared across different Cloudron accounts).
+   */
+  userSharedDir(userId: string): string {
+    return path.join(this.dataDir, "users", safeUserDirName(userId), "shared");
+  }
+
+  async ensureUserSharedDir(userId: string): Promise<string> {
+    const dir = this.userSharedDir(userId);
+    await fsp.mkdir(dir, { recursive: true, mode: 0o700 });
+    return dir;
+  }
+
   instancePaths(userId: string, instanceId: string): InstancePaths {
     if (!isValidInstanceId(instanceId)) {
       throw new Error(`Invalid instance ID: ${instanceId}`);
@@ -158,13 +178,19 @@ export class InstanceStorage {
           if (safeUserDirName(parsed.userId) !== userEntry.name) continue;
           metas.push({
             ...(parsed as InstanceMeta),
+            templateId: typeof parsed.templateId === "string" && parsed.templateId.trim() ? parsed.templateId.trim() : undefined,
             computeMode: sanitizeComputeMode(parsed.computeMode),
             desktop: Boolean(parsed.desktop),
             desktopSize: sanitizeDesktopSize(parsed.desktopSize),
             browserGpu: parsed.browserGpu !== undefined ? Boolean(parsed.browserGpu) : parsed.distro === "debian",
             browserAudio: parsed.browserAudio !== undefined ? Boolean(parsed.browserAudio) : Boolean(parsed.desktop),
             browserCamera: Boolean(parsed.browserCamera),
+            browserSerial: Boolean(parsed.browserSerial),
+            browserUsb: Boolean(parsed.browserUsb),
+            browserBluetooth: Boolean(parsed.browserBluetooth),
             egressPolicy: sanitizeEgressPolicy(parsed.egressPolicy),
+            sharedMount: sanitizeSharedMount(parsed.sharedMount),
+            allowGuestShare: Boolean(parsed.allowGuestShare),
             keepAlive: Boolean(parsed.keepAlive),
             autoStartOnBoot: Boolean(parsed.autoStartOnBoot),
             startupCommand: typeof parsed.startupCommand === "string" ? parsed.startupCommand : "",
@@ -188,13 +214,19 @@ export class InstanceStorage {
       if (parsed.userId !== userId || parsed.id !== instanceId) return null;
       return {
         ...(parsed as InstanceMeta),
+        templateId: typeof parsed.templateId === "string" && parsed.templateId.trim() ? parsed.templateId.trim() : undefined,
         computeMode: sanitizeComputeMode(parsed.computeMode),
         desktop: Boolean(parsed.desktop),
         desktopSize: sanitizeDesktopSize(parsed.desktopSize),
         browserGpu: parsed.browserGpu !== undefined ? Boolean(parsed.browserGpu) : parsed.distro === "debian",
         browserAudio: parsed.browserAudio !== undefined ? Boolean(parsed.browserAudio) : Boolean(parsed.desktop),
         browserCamera: Boolean(parsed.browserCamera),
+        browserSerial: Boolean(parsed.browserSerial),
+        browserUsb: Boolean(parsed.browserUsb),
+        browserBluetooth: Boolean(parsed.browserBluetooth),
         egressPolicy: sanitizeEgressPolicy(parsed.egressPolicy),
+        sharedMount: sanitizeSharedMount(parsed.sharedMount),
+        allowGuestShare: Boolean(parsed.allowGuestShare),
         keepAlive: Boolean(parsed.keepAlive),
         autoStartOnBoot: Boolean(parsed.autoStartOnBoot),
         startupCommand: typeof parsed.startupCommand === "string" ? parsed.startupCommand : "",
@@ -255,16 +287,22 @@ export class InstanceStorage {
     userId: string;
     name: string;
     distro: DistroId;
+    templateId?: string;
     computeMode?: ComputeMode;
     desktop?: boolean;
     desktopSize?: DesktopSizePreset;
     browserGpu?: boolean;
     browserAudio?: boolean;
     browserCamera?: boolean;
+    browserSerial?: boolean;
+    browserUsb?: boolean;
+    browserBluetooth?: boolean;
     memoryMiB: number;
     cpus: number;
     network: boolean;
     egressPolicy?: Partial<InstanceEgressPolicy>;
+    sharedMount?: SharedMountMode;
+    allowGuestShare?: boolean;
     keepAlive?: boolean;
     autoStartOnBoot?: boolean;
     startupCommand?: string;
@@ -279,16 +317,22 @@ export class InstanceStorage {
       userId: params.userId,
       name: params.name,
       distro: params.distro,
+      ...(params.templateId ? { templateId: params.templateId } : {}),
       computeMode: sanitizeComputeMode(params.computeMode),
       desktop,
       desktopSize: sanitizeDesktopSize(params.desktopSize),
       browserGpu: params.browserGpu !== undefined ? Boolean(params.browserGpu) : params.distro === "debian",
       browserAudio: params.browserAudio !== undefined ? Boolean(params.browserAudio) : desktop,
       browserCamera: Boolean(params.browserCamera),
+      browserSerial: Boolean(params.browserSerial),
+      browserUsb: Boolean(params.browserUsb),
+      browserBluetooth: Boolean(params.browserBluetooth),
       memoryMiB: params.memoryMiB,
       cpus: params.cpus,
       network: params.network,
       egressPolicy: sanitizeEgressPolicy(params.egressPolicy),
+      sharedMount: sanitizeSharedMount(params.sharedMount),
+      allowGuestShare: Boolean(params.allowGuestShare),
       keepAlive: Boolean(params.keepAlive),
       autoStartOnBoot: Boolean(params.autoStartOnBoot),
       startupCommand: (params.startupCommand ?? "").trim().slice(0, 2000),

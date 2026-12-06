@@ -3,7 +3,7 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
     openapi: "3.1.0",
     info: {
       title: "Kernbox API",
-      version: "0.14.0",
+      version: "0.15.0",
       description:
         "Self-hosted Linux playground & code-execution sandbox API powered by unkernel on Cloudron. Authenticate using `Authorization: Bearer kbx_...` Personal Access Tokens. Path parameter `{id}` accepts either the full instance ID (e.g. `devbox-1a2b3c4d`) or a unique instance name (e.g. `devbox`)."
     },
@@ -31,6 +31,13 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
         get: {
           summary: "Current authenticated user & quota limits",
           responses: { "200": { description: "User profile and instance quotas" } }
+        }
+      },
+      "/api/notifications": {
+        get: {
+          summary: "Poll real-time notifications emitted by in-guest `kernbox notify` (scope: read)",
+          parameters: [{ name: "since", in: "query", schema: { type: "integer", default: 0 } }],
+          responses: { "200": { description: "Recent user notifications and latest cursor ID" } }
         }
       },
       "/api/distros": {
@@ -118,6 +125,13 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
           responses: { "200": { description: "Deleted" } }
         }
       },
+      "/api/templates/{id}/disk.kwsparse": {
+        get: {
+          summary: "Download gzipped kwsparse golden image for booting a custom template inside Browser-Compute VMs (scope: read)",
+          parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+          responses: { "200": { description: "Gzipped kwsparse disk binary" } }
+        }
+      },
       "/api/templates/{id}/rebuild": {
         post: {
           summary: "Rebuild an owned recipe-based template from scratch in a temporary VM (scope: full)",
@@ -144,9 +158,15 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
                     distro: { type: "string", enum: ["alpine", "debian", "base"], default: "alpine" },
                     templateId: { type: "string", description: "Optional custom template ID or unique name" },
                     includeTemplateWork: { type: "boolean", default: true },
+                    computeMode: { type: "string", enum: ["server", "browser"], default: "server" },
                     memoryMiB: { type: "integer", default: 512 },
                     cpus: { type: "integer", default: 2 },
                     network: { type: "boolean", default: true },
+                    sharedMount: { type: "string", enum: ["off", "ro", "rw"], default: "off" },
+                    allowGuestShare: { type: "boolean", default: false },
+                    browserSerial: { type: "boolean", default: false },
+                    browserUsb: { type: "boolean", default: false },
+                    browserBluetooth: { type: "boolean", default: false },
                     keepAlive: { type: "boolean", default: false },
                     autoStartOnBoot: { type: "boolean", default: false },
                     startupCommand: { type: "string", default: "" },
@@ -174,6 +194,13 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
           summary: "Delete instance and all data (scope: full)",
           parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
           responses: { "200": { description: "Deleted" } }
+        }
+      },
+      "/api/instances/{id}/ports": {
+        get: {
+          summary: "List active listening TCP ports inside a running instance (scope: read)",
+          parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+          responses: { "200": { description: "Sorted listening TCP port numbers" } }
         }
       },
       "/api/instances/{id}/start": {
@@ -258,6 +285,21 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
             { name: "path", in: "query", required: true, schema: { type: "string" } }
           ],
           responses: { "200": { description: "Deleted" } }
+        }
+      },
+      "/api/instances/{id}/files/content": {
+        get: {
+          summary: "Read a UTF-8 text/code file from /work for inline editing (up to 512 KiB, scope: read)",
+          parameters: [
+            { name: "id", in: "path", required: true, schema: { type: "string" } },
+            { name: "path", in: "query", required: true, schema: { type: "string" } }
+          ],
+          responses: { "200": { description: "UTF-8 file content and metadata" } }
+        },
+        put: {
+          summary: "Save UTF-8 text/code content to a file inside /work (scope: exec)",
+          parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+          responses: { "200": { description: "Saved file metadata" } }
         }
       },
       "/api/instances/{id}/files/upload": {

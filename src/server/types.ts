@@ -100,21 +100,38 @@ export interface InstanceSnapshotSummary {
   desktop: boolean;
 }
 
+export type SharedMountMode = "off" | "ro" | "rw";
+
+export interface UserNotification {
+  id: number;
+  instanceId: string;
+  instanceName: string;
+  message: string;
+  kind: "info" | "success" | "error";
+  createdAt: string;
+}
+
 export interface InstanceMeta {
   id: string;
   userId: string;
   name: string;
   distro: DistroId;
+  templateId?: string;
   computeMode: ComputeMode;
   desktop: boolean;
   desktopSize: DesktopSizePreset;
   browserGpu: boolean;
   browserAudio: boolean;
   browserCamera: boolean;
+  browserSerial: boolean;
+  browserUsb: boolean;
+  browserBluetooth: boolean;
   memoryMiB: number;
   cpus: number;
   network: boolean;
   egressPolicy: InstanceEgressPolicy;
+  sharedMount: SharedMountMode;
+  allowGuestShare: boolean;
   keepAlive: boolean;
   autoStartOnBoot: boolean;
   startupCommand: string;
@@ -161,6 +178,7 @@ export interface InstanceView extends InstanceMeta {
   hasNetBirdState: boolean;
   netbirdStatus?: InstanceNetBirdStatusView;
   displayActive?: boolean;
+  listeningPorts?: number[];
   terminals: TerminalTabSummary[];
   stats?: InstanceStatsView;
 }
@@ -220,6 +238,11 @@ export interface TemplateMeta {
   browserGpu: boolean;
   browserAudio: boolean;
   browserCamera: boolean;
+  browserSerial?: boolean;
+  browserUsb?: boolean;
+  browserBluetooth?: boolean;
+  sharedMount?: SharedMountMode;
+  allowGuestShare?: boolean;
   memoryMiB: number;
   cpus: number;
   network: boolean;
