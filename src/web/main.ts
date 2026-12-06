@@ -20,6 +20,7 @@ import {
   type InstanceView,
   type PublicShare,
   type SecretSummary,
+  type SharedMountMode,
   type TemplateBuildJob,
   type TemplateView,
   type TokenScope,
@@ -106,12 +107,23 @@ interface SnippetItem {
 
 const DEFAULT_SNIPPETS: SnippetItem[] = [
   { id: "sys", title: "System & vCPUs", command: 'uname -a && echo "vCPUs: $(nproc)"' },
+  { id: "kbx", title: "Kernbox Host CLI Help", command: "kernbox help" },
+  { id: "ports", title: "List Listening Ports", command: "kernbox ports" },
   { id: "work", title: "List /work files", command: "ls -la /work" },
   { id: "sec", title: "List Secrets (RAM)", command: "ls -la /run/kernbox/secrets" },
   { id: "tools", title: "Install git, curl & jq (Alpine)", command: "sudo apk add --no-cache git curl jq" },
   { id: "agy", title: "Patch & install Antigravity CLI", command: "kernbox-compat ~/.local/bin/agy && ~/.local/bin/agy install" },
   { id: "clear", title: "Clear screen", command: "clear" }
 ];
+
+const BINARY_FILE_EXT_RE =
+  /\.(png|jpe?g|gif|webp|ico|bmp|pdf|zip|gz|tgz|tar|xz|bz2|7z|rar|wasm|exe|bin|so|dll|dylib|o|a|mp4|webm|mp3|wav|ogg|woff2?|ttf|otf|eot|sqlite|db|img|iso|pyc)$/i;
+
+function isLikelyEditableTextFile(entry: WorkFileEntry): boolean {
+  if (entry.type !== "file") return false;
+  if (entry.size > 512 * 1024) return false;
+  return !BINARY_FILE_EXT_RE.test(entry.name);
+}
 
 function loadSnippets(): SnippetItem[] {
   try {
@@ -139,6 +151,15 @@ interface BeforeInstallPromptEvent extends Event {
   userChoice: Promise<{ outcome: "accepted" | "dismissed" }>;
 }
 
+interface EditingFileState {
+  path: string;
+  content: string;
+  size: number;
+  modifiedAt: string;
+  dirty: boolean;
+  isNew?: boolean;
+}
+
 interface AppState {
   auth: AuthStatus | null;
   limits: UserLimits | null;
@@ -157,6 +178,11 @@ interface AppState {
   filesPath: string;
   files: WorkFileEntry[];
   filesLoading: boolean;
+  editingFile: EditingFileState | null;
+  instancePorts: number[];
+  portsLoading: boolean;
+  lastNotificationId: number;
+  notificationsPrimed: boolean;
   searchOpen: boolean;
   sidebarOpen: boolean;
   sidebarFilter: string;
@@ -173,6 +199,8 @@ interface AppState {
     | "reset"
     | "preview"
     | "snapshots"
+    | "hardware"
+    | "edit-file"
     | "templates"
     | "save-template"
     | "rename"
@@ -213,6 +241,11 @@ const state: AppState = {
   filesPath: "",
   files: [],
   filesLoading: false,
+  editingFile: null,
+  instancePorts: [],
+  portsLoading: false,
+  lastNotificationId: 0,
+  notificationsPrimed: false,
   searchOpen: false,
   sidebarOpen: false,
   sidebarFilter: "",
@@ -1015,18 +1048,24 @@ function renderFilesDrawer(): void {
     ? `<div style="padding:18px;color:var(--text-muted);text-align:center;">Loading /work...</div>`
     : state.files.length === 0
       ? `<div style="padding:18px;color:var(--text-muted);text-align:center;">
-           Empty directory.<br/>Drop files here or create them inside the VM at <code>/work</code>.
+           Empty directory.<br/>Drop files here, click <strong>+ File</strong>, or create them at <code>/work</code>.
          </div>`
       : state.files
           .map((f) => {
-            const icon = f.type === "directory" ? "📁" : f.type === "symlink" ? "🔗" : "📄";
+            const editable = isLikelyEditableTextFile(f);
+            const icon = f.type === "directory" ? "📁" : f.type === "symlink" ? "🔗" : editable ? "📝" : "📄";
             return `
               <div class="file-row">
                 <span>${icon}</span>
-                <button class="file-name" data-open-type="${f.type}" data-path="${escapeHtml(f.path)}" title="${escapeHtml(f.path)}">
+                <button class="file-name" data-open-type="${f.type}" data-editable="${editable ? "1" : "0"}" data-path="${escapeHtml(f.path)}" title="${editable ? `Click to edit /work/${escapeHtml(f.path)}` : escapeHtml(f.path)}">
                   ${escapeHtml(f.name)}
                 </button>
                 ${f.type === "file" ? `<span class="file-size">${formatBytes(f.size)}</span>` : ""}
+                ${
+                  f.type === "file"
+                    ? `<button class="btn-ghost btn-sm" data-download-path="${escapeHtml(f.path)}" title="Download file">⬇</button>`
+                    : ""
+                }
                 <button class="btn-ghost btn-sm" data-del-path="${escapeHtml(f.path)}" title="Delete">✕</button>
               </div>
             `;
@@ -1037,6 +1076,7 @@ function renderFilesDrawer(): void {
     <div class="files-header">
       <div class="files-title">/work Files</div>
       <div style="display:flex;gap:4px;">
+        <button class="btn btn-sm" id="btn-new-file" title="Create &amp; edit new text file">+ File</button>
         <button class="btn btn-sm" id="btn-mkdir" title="New folder">+ Dir</button>
         <button class="btn btn-sm" id="btn-upload" title="Upload file">Upload</button>
         <button class="btn-ghost btn-sm" id="btn-files-refresh" title="Refresh">↻</button>
@@ -1047,7 +1087,7 @@ function renderFilesDrawer(): void {
     <div class="files-breadcrumb">${crumbsHtml}</div>
     <div class="files-list">${listHtml}</div>
     <div class="files-hint">
-      Synced live to <code>/work</code> inside your VM and stored in Cloudron <code>/app/data</code> backups.
+      Click any text/code file to edit inline · Synced live to <code>/work</code>${inst.sharedMount !== "off" ? ` · <code>/shared</code> (${inst.sharedMount})` : ""}.
     </div>
   `;
 
@@ -1059,14 +1099,45 @@ function renderFilesDrawer(): void {
   });
 
   drawer.querySelectorAll<HTMLButtonElement>(".file-name").forEach((btn) => {
-    btn.addEventListener("click", () => {
+    btn.addEventListener("click", async () => {
       const p = btn.dataset.path || "";
       if (btn.dataset.openType === "directory") {
         state.filesPath = p;
         void refreshFiles();
       } else if (btn.dataset.openType === "file") {
-        window.open(api.downloadUrl(inst.id, p), "_blank");
+        if (btn.dataset.editable === "1") {
+          try {
+            const loaded = await api.readFileContent(inst.id, p);
+            state.editingFile = {
+              path: loaded.path,
+              content: loaded.content,
+              size: loaded.size,
+              modifiedAt: loaded.modifiedAt,
+              dirty: false
+            };
+            state.modal = "edit-file";
+            renderModal();
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : String(err);
+            if (msg.toLowerCase().includes("binary") || msg.toLowerCase().includes("limit")) {
+              toast(`${msg} — downloading instead`, "info");
+              window.open(api.downloadUrl(inst.id, p), "_blank");
+            } else {
+              toast(msg, "error");
+            }
+          }
+        } else {
+          window.open(api.downloadUrl(inst.id, p), "_blank");
+        }
       }
+    });
+  });
+
+  drawer.querySelectorAll<HTMLButtonElement>("[data-download-path]").forEach((btn) => {
+    btn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      const p = btn.dataset.downloadPath || "";
+      if (p) window.open(api.downloadUrl(inst.id, p), "_blank");
     });
   });
 
@@ -1090,6 +1161,23 @@ function renderFilesDrawer(): void {
     localStorage.setItem("kernbox:filesOpen", "0");
     renderApp(false);
     window.setTimeout(() => fitAddon?.fit(), 50);
+  });
+
+  drawer.querySelector("#btn-new-file")?.addEventListener("click", () => {
+    const fileName = window.prompt("New file name (e.g. app.py or boot.sh):");
+    if (!fileName?.trim()) return;
+    const clean = fileName.trim().replace(/^\/+/, "");
+    const target = state.filesPath ? `${state.filesPath}/${clean}` : clean;
+    state.editingFile = {
+      path: target,
+      content: "",
+      size: 0,
+      modifiedAt: new Date().toISOString(),
+      dirty: true,
+      isNew: true
+    };
+    state.modal = "edit-file";
+    renderModal();
   });
 
   drawer.querySelector("#btn-mkdir")?.addEventListener("click", async () => {
@@ -1343,12 +1431,34 @@ function renderModal(): void {
                   <input type="checkbox" id="new-browser-camera" ${initialTpl?.browserCamera ? "checked" : ""} />
                   <span>📷 V4L2 Webcam (<code>/dev/video0</code>, prompted on use)</span>
                 </label>
+                <div style="display:flex;gap:12px;flex-wrap:wrap;margin-top:6px;padding-top:6px;border-top:1px dashed var(--border);">
+                  <label class="checkbox-row" style="margin:2px 0;">
+                    <input type="checkbox" id="new-browser-serial" ${initialTpl?.browserSerial ? "checked" : ""} />
+                    <span>🔌 Web Serial (<code>/dev/ttyACM0</code>)</span>
+                  </label>
+                  <label class="checkbox-row" style="margin:2px 0;">
+                    <input type="checkbox" id="new-browser-usb" ${initialTpl?.browserUsb ? "checked" : ""} />
+                    <span>🔌 WebUSB</span>
+                  </label>
+                  <label class="checkbox-row" style="margin:2px 0;">
+                    <input type="checkbox" id="new-browser-bt" ${initialTpl?.browserBluetooth ? "checked" : ""} />
+                    <span>📶 Web Bluetooth (BLE)</span>
+                  </label>
+                </div>
               </div>
 
               <div id="new-server-only-opts" style="display:${chosenCompute === "browser" ? "none" : "block"};">
                 <details class="collapsible-section" id="new-adv-details" ${advOpen ? "open" : ""}>
-                  <summary>⚙ Advanced: Keep-Alive, Auto-Boot &amp; Startup Command</summary>
+                  <summary>⚙ Advanced: /shared Folder, Keep-Alive &amp; Startup Command</summary>
                   <div class="collapsible-body">
+                    <div class="field" style="margin-top:6px;margin-bottom:8px;">
+                      <label for="new-shared-mount">📂 Per-User Shared Folder (<code>/shared</code> across your VMs)</label>
+                      <select id="new-shared-mount" class="input">
+                        <option value="off" ${!initialTpl?.sharedMount || initialTpl.sharedMount === "off" ? "selected" : ""}>Off (fully isolated)</option>
+                        <option value="ro" ${initialTpl?.sharedMount === "ro" ? "selected" : ""}>Read-Only (/shared mounted ro)</option>
+                        <option value="rw" ${initialTpl?.sharedMount === "rw" ? "selected" : ""}>Read-Write (/shared mounted rw)</option>
+                      </select>
+                    </div>
                     <label class="checkbox-row">
                       <input type="checkbox" id="new-keepalive" ${initialTpl?.keepAlive ? "checked" : ""} />
                       <span>Keep running (never auto-stop while idle)</span>
@@ -1418,10 +1528,12 @@ function renderModal(): void {
       (document.getElementById("new-net") as HTMLInputElement).checked = tpl.network;
       (document.getElementById("new-keepalive") as HTMLInputElement).checked = tpl.keepAlive;
       (document.getElementById("new-startup-cmd") as HTMLTextAreaElement).value = tpl.startupCommand || "";
+      const sharedSel = document.getElementById("new-shared-mount") as HTMLSelectElement | null;
+      if (sharedSel) sharedSel.value = tpl.sharedMount || "off";
       const workWrap = document.getElementById("new-tpl-work-wrap");
       if (workWrap) workWrap.style.display = tpl.includeWork ? "flex" : "none";
       const advDet = document.getElementById("new-adv-details") as HTMLDetailsElement | null;
-      if (advDet && (tpl.keepAlive || tpl.startupCommand)) advDet.open = true;
+      if (advDet && (tpl.keepAlive || tpl.startupCommand || (tpl.sharedMount && tpl.sharedMount !== "off"))) advDet.open = true;
     };
 
     const setSourceMode = (mode: "base" | "template") => {
@@ -1541,7 +1653,14 @@ function renderModal(): void {
       const browserGpu = (document.getElementById("new-browser-gpu") as HTMLInputElement).checked;
       const browserAudio = (document.getElementById("new-browser-audio") as HTMLInputElement).checked;
       const browserCamera = (document.getElementById("new-browser-camera") as HTMLInputElement).checked;
+      const browserSerial = (document.getElementById("new-browser-serial") as HTMLInputElement).checked;
+      const browserUsb = (document.getElementById("new-browser-usb") as HTMLInputElement).checked;
+      const browserBluetooth = (document.getElementById("new-browser-bt") as HTMLInputElement).checked;
       const network = (document.getElementById("new-net") as HTMLInputElement).checked;
+      const sharedMount =
+        chosenCompute === "server"
+          ? (((document.getElementById("new-shared-mount") as HTMLSelectElement)?.value || "off") as SharedMountMode)
+          : "off";
       const keepAlive = chosenCompute === "server" && (document.getElementById("new-keepalive") as HTMLInputElement).checked;
       const autoStartOnBoot = chosenCompute === "server" && (document.getElementById("new-autostart-boot") as HTMLInputElement).checked;
       const startupCommand = chosenCompute === "server" ? (document.getElementById("new-startup-cmd") as HTMLTextAreaElement).value.trim() : "";
@@ -1562,9 +1681,13 @@ function renderModal(): void {
           browserGpu,
           browserAudio,
           browserCamera,
+          browserSerial,
+          browserUsb,
+          browserBluetooth,
           memoryMiB,
           cpus,
           network,
+          sharedMount,
           keepAlive,
           autoStartOnBoot,
           startupCommand,
@@ -1687,10 +1810,29 @@ function renderModal(): void {
       }
     });
   } else if (state.modal === "preview" && inst) {
+    const detectedPorts = state.instancePorts;
+    const defaultPort = detectedPorts.length > 0 ? detectedPorts[0] : 8000;
+    const portsStripHtml =
+      inst.status !== "running"
+        ? `<span style="color:var(--text-muted);font-size:12px;">Start the instance to auto-detect listening TCP ports.</span>`
+        : state.portsLoading
+          ? `<span style="color:var(--text-muted);font-size:12px;">Scanning <code>/proc/net/tcp</code>…</span>`
+          : detectedPorts.length === 0
+            ? `<span style="color:var(--text-muted);font-size:12px;">No listening TCP ports detected yet — start a dev server or OpenTerminal inside the VM and click <strong>↻ Scan</strong>.</span>`
+            : detectedPorts
+                .map(
+                  (p) => `
+                  <div class="port-chip-group">
+                    <button type="button" class="port-chip-open" data-port-open="${p}" title="Open Private Preview for port ${p} (HTTP + WebSocket)">🌐 :${p} ↗</button>
+                    <button type="button" class="port-chip-select" data-port-pick="${p}" title="Use port ${p} below">Use</button>
+                  </div>`
+                )
+                .join("");
+
     const sharesHtml =
       state.instanceShares.length === 0
         ? `<div style="padding:10px;color:var(--text-muted);font-size:12.5px;text-align:center;border:1px dashed var(--border);border-radius:8px;">
-             No public links active. Create one below to share a guest port without login.
+             No public links active. Create one below to share a guest HTTP/WebSocket port without login.
            </div>`
         : state.instanceShares
             .map((s) => {
@@ -1720,21 +1862,33 @@ function renderModal(): void {
     layer.innerHTML = `
       <div class="modal-backdrop" id="modal-backdrop">
         <div class="modal modal-wide">
-          <h3>Preview &amp; Public Share Port</h3>
-          <p style="color:var(--text-secondary);font-size:13px;margin:0 0 10px;">
-            Connect to a web server listening on <code>127.0.0.1:&lt;port&gt;</code> inside <strong>${escapeHtml(inst.name)}</strong> over vsock.
-            ${inst.status !== "running" ? `<strong style="color:var(--warning);">Instance is currently stopped.</strong>` : ""}
-          </p>
+          <div class="modal-header-row">
+            <div>
+              <h3>🌐 Preview &amp; Public Share Port</h3>
+              <p class="modal-subtitle">
+                HTTP &amp; WebSocket passthrough to <code>127.0.0.1:&lt;port&gt;</code> inside <strong>${escapeHtml(inst.name)}</strong> (Vite HMR, OpenTerminal, code-server, Jupyter, ttyd).
+                ${inst.status !== "running" ? `<strong style="color:var(--warning);">Instance is currently stopped.</strong>` : ""}
+              </p>
+            </div>
+            <button type="button" class="modal-close-x" id="modal-close-x" aria-label="Close">✕</button>
+          </div>
+          <div class="detected-ports-box">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
+              <span style="font-size:12px;font-weight:600;color:var(--text-secondary);">🔎 Active Listening Ports</span>
+              <button type="button" class="btn btn-sm" id="btn-scan-ports" ${inst.status !== "running" || state.portsLoading ? "disabled" : ""}>↻ Scan</button>
+            </div>
+            <div class="port-chip-list">${portsStripHtml}</div>
+          </div>
           <form id="preview-form" style="display:flex;gap:8px;align-items:flex-end;margin-bottom:14px;">
             <div class="field" style="flex:1;margin:0;">
               <label for="preview-port">Guest Port</label>
-              <input id="preview-port" class="input" type="number" min="1" max="65535" value="8000" required />
+              <input id="preview-port" class="input" type="number" min="1" max="65535" value="${defaultPort}" required />
             </div>
             <button type="submit" class="btn btn-primary" ${inst.status !== "running" ? "disabled" : ""}>Private Preview ↗</button>
           </form>
 
           <div style="border-top:1px solid var(--border);padding-top:14px;">
-            <div style="font-size:13px;font-weight:600;margin-bottom:4px;">🌐 Public Share Links (No Login)</div>
+            <div style="font-size:13px;font-weight:600;margin-bottom:4px;">🔗 Public Share Links (No Login · HTTP + WebSocket)</div>
             <p style="color:var(--text-muted);font-size:12px;margin:0 0 10px;">
               Anyone with the link can access the sandboxed web app while this VM is running. Revoke anytime.
             </p>
@@ -1763,9 +1917,37 @@ function renderModal(): void {
         </div>
       </div>
     `;
-    layer.querySelector("#modal-cancel")?.addEventListener("click", () => {
-      state.modal = null;
+    layer.querySelector("#modal-close-x")?.addEventListener("click", () => closeActiveModal());
+    layer.querySelector("#modal-cancel")?.addEventListener("click", () => closeActiveModal());
+    layer.querySelector("#btn-scan-ports")?.addEventListener("click", async () => {
+      state.portsLoading = true;
       renderModal();
+      try {
+        state.instancePorts = (await api.listPorts(inst.id, true)).ports;
+      } catch {
+        state.instancePorts = [];
+      } finally {
+        state.portsLoading = false;
+        if (state.modal === "preview") renderModal();
+      }
+    });
+    layer.querySelectorAll<HTMLButtonElement>("[data-port-open]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const p = Number(btn.dataset.portOpen);
+        if (p >= 1 && p <= 65535) {
+          window.open(`/preview/${encodeURIComponent(inst.id)}/${p}/`, "_blank", "noopener");
+        }
+      });
+    });
+    layer.querySelectorAll<HTMLButtonElement>("[data-port-pick]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const p = Number(btn.dataset.portPick);
+        const inp = document.getElementById("preview-port") as HTMLInputElement | null;
+        if (inp && p >= 1 && p <= 65535) {
+          inp.value = String(p);
+          inp.focus();
+        }
+      });
     });
     layer.querySelector("#preview-form")?.addEventListener("submit", (e) => {
       e.preventDefault();
@@ -1926,6 +2108,28 @@ function renderModal(): void {
                   <input type="checkbox" id="edit-browser-camera" ${inst.browserCamera ? "checked" : ""} />
                   <span>📷 V4L2 Webcam (<code>/dev/video0</code>, prompted on use)</span>
                 </label>
+                <div style="display:flex;gap:12px;flex-wrap:wrap;margin-top:6px;padding-top:6px;border-top:1px dashed var(--border);">
+                  <label class="checkbox-row" style="margin:2px 0;">
+                    <input type="checkbox" id="edit-browser-serial" ${inst.browserSerial ? "checked" : ""} />
+                    <span>🔌 Web Serial (<code>/dev/ttyACM0</code>)</span>
+                  </label>
+                  <label class="checkbox-row" style="margin:2px 0;">
+                    <input type="checkbox" id="edit-browser-usb" ${inst.browserUsb ? "checked" : ""} />
+                    <span>🔌 WebUSB</span>
+                  </label>
+                  <label class="checkbox-row" style="margin:2px 0;">
+                    <input type="checkbox" id="edit-browser-bt" ${inst.browserBluetooth ? "checked" : ""} />
+                    <span>📶 Web Bluetooth (BLE)</span>
+                  </label>
+                </div>
+              </div>
+              <div class="field" style="margin:8px 0;">
+                <label for="edit-shared-mount">📂 Per-User Shared Folder (<code>/shared</code> across your Server VMs · applies on next start)</label>
+                <select id="edit-shared-mount" class="input">
+                  <option value="off" ${!inst.sharedMount || inst.sharedMount === "off" ? "selected" : ""}>Off (fully isolated)</option>
+                  <option value="ro" ${inst.sharedMount === "ro" ? "selected" : ""}>Read-Only (/shared mounted ro)</option>
+                  <option value="rw" ${inst.sharedMount === "rw" ? "selected" : ""}>Read-Write (/shared mounted rw)</option>
+                </select>
               </div>
               <label class="checkbox-row">
                 <input type="checkbox" id="edit-keepalive" ${inst.keepAlive ? "checked" : ""} />
@@ -2181,7 +2385,11 @@ function renderModal(): void {
       const browserGpu = (document.getElementById("edit-browser-gpu") as HTMLInputElement).checked;
       const browserAudio = (document.getElementById("edit-browser-audio") as HTMLInputElement).checked;
       const browserCamera = (document.getElementById("edit-browser-camera") as HTMLInputElement).checked;
+      const browserSerial = (document.getElementById("edit-browser-serial") as HTMLInputElement).checked;
+      const browserUsb = (document.getElementById("edit-browser-usb") as HTMLInputElement).checked;
+      const browserBluetooth = (document.getElementById("edit-browser-bt") as HTMLInputElement).checked;
       const network = (document.getElementById("edit-net") as HTMLInputElement).checked;
+      const sharedMount = ((document.getElementById("edit-shared-mount") as HTMLSelectElement)?.value || "off") as SharedMountMode;
       const egressMode = (document.getElementById("edit-egress-mode") as HTMLSelectElement).value as EgressPolicyMode;
       const rawEgressDomains = (document.getElementById("edit-egress-domains") as HTMLTextAreaElement).value;
       const egressDomains = rawEgressDomains
@@ -2220,9 +2428,13 @@ function renderModal(): void {
           browserGpu,
           browserAudio,
           browserCamera,
+          browserSerial,
+          browserUsb,
+          browserBluetooth,
           memoryMiB,
           cpus,
           network,
+          sharedMount,
           egressPolicy: { mode: egressMode, domains: egressDomains },
           keepAlive,
           autoStartOnBoot,
@@ -2243,139 +2455,493 @@ function renderModal(): void {
   } else if (state.modal === "snapshots" && inst) {
     const isServer = inst.computeMode !== "browser";
     const isRunning = inst.status === "running";
-    const maxSnaps = state.limits?.maxSnapshotsPerInstance ?? 8;
-    const rowsHtml =
-      state.instanceSnapshots.length === 0
-        ? `<div style="padding:16px;color:var(--text-muted);text-align:center;font-size:12.5px;">No checkpoints saved yet. Capture a live RAM + disk snapshot while the VM is running to roll back or resume instantaneously later.</div>`
-        : state.instanceSnapshots
-            .map((s) => {
-              const dt = new Date(s.createdAt).toLocaleString();
-              return `
-                <div class="secret-row">
-                  <div style="min-width:0;flex:1;">
-                    <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
-                      <strong style="font-size:13px;">${escapeHtml(s.name)}</strong>
-                      <span class="badge ${s.compatible ? "badge-alpine" : "badge-muted"}">${s.compatible ? "Ready" : "Kernel mismatch"}</span>
-                      <span style="font-size:11px;color:var(--text-muted);font-family:var(--font-mono);">${formatBytes(s.sizeBytes)}</span>
+    if (!isServer) {
+      const localSnap = browserVms.getLocalSnapshotMeta(inst.id);
+      layer.innerHTML = `
+        <div class="modal-backdrop" id="modal-backdrop">
+          <div class="modal modal-wide">
+            <div class="modal-header-row">
+              <div>
+                <h3>📸 Local Browser Checkpoint — ${escapeHtml(inst.name)}</h3>
+                <p class="modal-subtitle">
+                  Freeze &amp; resume this 💻 Browser-Compute VM's exact RAM &amp; open shell state directly in your browser's OPFS / IndexedDB storage (0 server storage).
+                </p>
+              </div>
+              <button type="button" class="modal-close-x" id="modal-close-x" aria-label="Close">✕</button>
+            </div>
+            <form id="browser-snap-create-form" style="margin-bottom:14px;padding:10px 12px;border-radius:10px;background:var(--bg-root);border:1px solid var(--border);">
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                <input id="bsnap-name" class="input" type="text" maxlength="48" placeholder="Checkpoint name (e.g. before-experiment)" style="flex:1;min-width:180px;" ${!isRunning ? "disabled" : ""} />
+                <button type="submit" class="btn btn-primary btn-sm" id="bsnap-create-btn" ${!isRunning ? "disabled" : ""}>📸 Save Local Checkpoint</button>
+              </div>
+              <label class="checkbox-row" style="margin:8px 0 0;font-size:12px;">
+                <input type="checkbox" id="bsnap-stop-after" ${!isRunning ? "disabled" : ""} />
+                <span>Suspend / stop Browser VM immediately after saving checkpoint</span>
+              </label>
+              ${!isRunning ? `<div style="font-size:11.5px;color:var(--text-muted);margin-top:6px;">Start this Browser VM first to capture a live checkpoint (or restore an existing checkpoint below).</div>` : ""}
+            </form>
+            <div style="border:1px solid var(--border);border-radius:10px;padding:10px 12px;">
+              ${
+                !localSnap
+                  ? `<div style="padding:12px;color:var(--text-muted);text-align:center;font-size:12.5px;">No local checkpoint saved in this browser yet.</div>`
+                  : `<div class="secret-row" style="border:none;padding:0;">
+                       <div style="min-width:0;flex:1;">
+                         <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                           <strong style="font-size:13px;">${escapeHtml(localSnap.name)}</strong>
+                           <span class="badge badge-alpine">${escapeHtml(localSnap.storageBackend.toUpperCase())}</span>
+                           <span style="font-size:11px;color:var(--text-muted);font-family:var(--font-mono);">${formatBytes(localSnap.sizeBytes)}</span>
+                         </div>
+                         <div style="font-size:11px;color:var(--text-muted);margin-top:2px;">
+                           ${escapeHtml(new Date(localSnap.createdAt).toLocaleString())} · ${localSnap.cpus} vCPU · ${localSnap.memoryMiB} MiB
+                         </div>
+                       </div>
+                       <div style="display:flex;gap:6px;flex-shrink:0;">
+                         <button type="button" class="btn btn-primary btn-sm" id="bsnap-restore-btn">⚡ Resume Checkpoint</button>
+                         <button type="button" class="btn btn-sm" id="bsnap-delete-btn" title="Delete local checkpoint">✕</button>
+                       </div>
+                     </div>`
+              }
+            </div>
+            <div class="modal-actions">
+              <button type="button" class="btn" id="modal-cancel">Close</button>
+            </div>
+          </div>
+        </div>
+      `;
+      layer.querySelector("#modal-close-x")?.addEventListener("click", () => closeActiveModal());
+      layer.querySelector("#modal-cancel")?.addEventListener("click", () => closeActiveModal());
+      layer.querySelector("#browser-snap-create-form")?.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const btn = document.getElementById("bsnap-create-btn") as HTMLButtonElement | null;
+        const nameInput = document.getElementById("bsnap-name") as HTMLInputElement | null;
+        const stopAfter = (document.getElementById("bsnap-stop-after") as HTMLInputElement | null)?.checked === true;
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = "Capturing...";
+        }
+        try {
+          const saved = await browserVms.captureLocalSnapshot(inst, {
+            name: nameInput?.value.trim() || undefined,
+            stopAfter
+          });
+          renderModal();
+          toast(`Saved local checkpoint "${saved.name}" (${formatBytes(saved.sizeBytes)})`, "success");
+        } catch (err) {
+          toast(err instanceof Error ? err.message : String(err), "error");
+          if (btn) {
+            btn.disabled = false;
+            btn.textContent = "📸 Save Local Checkpoint";
+          }
+        }
+      });
+      layer.querySelector("#bsnap-restore-btn")?.addEventListener("click", async () => {
+        const btn = document.getElementById("bsnap-restore-btn") as HTMLButtonElement | null;
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = "Resuming...";
+        }
+        try {
+          disconnectWs();
+          await browserVms.restoreLocalSnapshot(inst);
+          state.modal = null;
+          state.activeTabId = inst.desktop ? DESKTOP_TAB_ID : browserVms.getTerminalSummaries(inst.id)[0]?.id || "default";
+          renderModal();
+          renderApp(true);
+          toast("Local Browser VM checkpoint resumed!", "success");
+        } catch (err) {
+          toast(err instanceof Error ? err.message : String(err), "error");
+          if (btn) {
+            btn.disabled = false;
+            btn.textContent = "⚡ Resume Checkpoint";
+          }
+        }
+      });
+      layer.querySelector("#bsnap-delete-btn")?.addEventListener("click", async () => {
+        await browserVms.deleteLocalSnapshot(inst.id);
+        renderModal();
+        toast("Local checkpoint deleted", "info");
+      });
+    } else {
+      const maxSnaps = state.limits?.maxSnapshotsPerInstance ?? 8;
+      const rowsHtml =
+        state.instanceSnapshots.length === 0
+          ? `<div style="padding:16px;color:var(--text-muted);text-align:center;font-size:12.5px;">No checkpoints saved yet. Capture a live RAM + disk snapshot while the VM is running to roll back or resume instantaneously later.</div>`
+          : state.instanceSnapshots
+              .map((s) => {
+                const dt = new Date(s.createdAt).toLocaleString();
+                return `
+                  <div class="secret-row">
+                    <div style="min-width:0;flex:1;">
+                      <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                        <strong style="font-size:13px;">${escapeHtml(s.name)}</strong>
+                        <span class="badge ${s.compatible ? "badge-alpine" : "badge-muted"}">${s.compatible ? "Ready" : "Kernel mismatch"}</span>
+                        <span style="font-size:11px;color:var(--text-muted);font-family:var(--font-mono);">${formatBytes(s.sizeBytes)}</span>
+                      </div>
+                      <div style="font-size:11px;color:var(--text-muted);margin-top:2px;">
+                        ${escapeHtml(dt)} · ${s.cpus} vCPU · ${s.memoryMiB} MiB · RAM ${formatBytes(s.ramSnapBytes)} + Disk ${formatBytes(s.diskSnapBytes)}
+                      </div>
                     </div>
-                    <div style="font-size:11px;color:var(--text-muted);margin-top:2px;">
-                      ${escapeHtml(dt)} · ${s.cpus} vCPU · ${s.memoryMiB} MiB · RAM ${formatBytes(s.ramSnapBytes)} + Disk ${formatBytes(s.diskSnapBytes)}
+                    <div style="display:flex;gap:6px;flex-shrink:0;">
+                      <button type="button" class="btn btn-primary btn-sm" data-snap-restore="${escapeHtml(s.id)}" ${!s.compatible ? "disabled" : ""} title="Restore VM RAM &amp; OS overlay to this checkpoint">⚡ Restore</button>
+                      <button type="button" class="btn btn-sm" data-snap-delete="${escapeHtml(s.id)}" title="Delete snapshot">✕</button>
                     </div>
                   </div>
-                  <div style="display:flex;gap:6px;flex-shrink:0;">
-                    <button type="button" class="btn btn-primary btn-sm" data-snap-restore="${escapeHtml(s.id)}" ${!s.compatible ? "disabled" : ""} title="Restore VM RAM &amp; OS overlay to this checkpoint">⚡ Restore</button>
-                    <button type="button" class="btn btn-sm" data-snap-delete="${escapeHtml(s.id)}" title="Delete snapshot">✕</button>
-                  </div>
-                </div>
-              `;
-            })
-            .join("");
+                `;
+              })
+              .join("");
 
+      layer.innerHTML = `
+        <div class="modal-backdrop" id="modal-backdrop">
+          <div class="modal modal-wide">
+            <div class="modal-header-row">
+              <div>
+                <h3>📸 VM Snapshots — ${escapeHtml(inst.name)}</h3>
+                <p class="modal-subtitle">
+                  Freeze &amp; checkpoint a running Server-VM's exact RAM and <code>ext4</code> OS overlay (${state.instanceSnapshots.length}/${maxSnaps}). Ideal for instant rollbacks before risky installs or AI agent runs.
+                </p>
+              </div>
+              <button type="button" class="modal-close-x" id="modal-close-x" aria-label="Close">✕</button>
+            </div>
+            <form id="snapshot-create-form" style="margin-bottom:14px;padding:10px 12px;border-radius:10px;background:var(--bg-root);border:1px solid var(--border);">
+              <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
+                <input id="snap-name" class="input" type="text" maxlength="48" placeholder="Checkpoint name (e.g. clean-install, before-upgrade)" style="flex:1;min-width:180px;" ${!isRunning ? "disabled" : ""} />
+                <button type="submit" class="btn btn-primary btn-sm" id="snap-create-btn" ${!isRunning ? "disabled" : ""}>📸 Capture Snapshot</button>
+              </div>
+              <label class="checkbox-row" style="margin:8px 0 0;font-size:12px;">
+                <input type="checkbox" id="snap-stop-after" ${!isRunning ? "disabled" : ""} />
+                <span>Suspend / stop VM immediately after saving snapshot</span>
+              </label>
+              ${!isRunning ? `<div style="font-size:11.5px;color:var(--text-muted);margin-top:6px;">Start the instance first to capture a live checkpoint (you can still restore any existing snapshot below).</div>` : ""}
+            </form>
+            <div style="max-height:300px;overflow-y:auto;border:1px solid var(--border);border-radius:10px;padding:4px 10px;">
+              ${rowsHtml}
+            </div>
+            <div class="modal-actions">
+              <button type="button" class="btn" id="modal-cancel">Close</button>
+            </div>
+          </div>
+        </div>
+      `;
+
+      layer.querySelector("#modal-close-x")?.addEventListener("click", () => closeActiveModal());
+      layer.querySelector("#modal-cancel")?.addEventListener("click", () => closeActiveModal());
+
+      layer.querySelector("#snapshot-create-form")?.addEventListener("submit", async (e) => {
+        e.preventDefault();
+        const btn = document.getElementById("snap-create-btn") as HTMLButtonElement | null;
+        const nameInput = document.getElementById("snap-name") as HTMLInputElement | null;
+        const stopAfter = (document.getElementById("snap-stop-after") as HTMLInputElement | null)?.checked === true;
+        if (btn) {
+          btn.disabled = true;
+          btn.textContent = "Capturing...";
+        }
+        try {
+          const { snapshot } = await api.createSnapshot(inst.id, {
+            name: nameInput?.value.trim() || undefined,
+            stopAfter
+          });
+          state.instanceSnapshots = (await api.listSnapshots(inst.id)).snapshots;
+          await refreshInstances(false);
+          renderModal();
+          toast(`Saved snapshot "${snapshot.name}" (${formatBytes(snapshot.sizeBytes)})`, "success");
+        } catch (err) {
+          toast(err instanceof Error ? err.message : String(err), "error");
+          if (btn) {
+            btn.disabled = false;
+            btn.textContent = "📸 Capture Snapshot";
+          }
+        }
+      });
+
+      layer.querySelectorAll<HTMLButtonElement>("[data-snap-restore]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const snapId = btn.dataset.snapRestore!;
+          if (!window.confirm("Restore this snapshot? Unsaved RAM & OS overlay changes since the snapshot will be rolled back (/work files are kept).")) {
+            return;
+          }
+          btn.disabled = true;
+          btn.textContent = "Restoring...";
+          try {
+            disconnectWs();
+            await api.restoreSnapshot(inst.id, snapId);
+            state.modal = null;
+            state.activeTabId = inst.desktop ? DESKTOP_TAB_ID : "default";
+            renderModal();
+            await refreshInstances(true);
+            toast("Snapshot restored & resumed!", "success");
+          } catch (err) {
+            toast(err instanceof Error ? err.message : String(err), "error");
+            btn.disabled = false;
+            btn.textContent = "⚡ Restore";
+          }
+        });
+      });
+
+      layer.querySelectorAll<HTMLButtonElement>("[data-snap-delete]").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const snapId = btn.dataset.snapDelete!;
+          btn.disabled = true;
+          try {
+            await api.deleteSnapshot(inst.id, snapId);
+            state.instanceSnapshots = (await api.listSnapshots(inst.id)).snapshots;
+            await refreshInstances(false);
+            renderModal();
+            toast("Snapshot deleted", "info");
+          } catch (err) {
+            toast(err instanceof Error ? err.message : String(err), "error");
+            btn.disabled = false;
+          }
+        });
+      });
+    }
+  } else if (state.modal === "edit-file" && inst && state.editingFile) {
+    const ef = state.editingFile;
+    const lineCount = ef.content ? ef.content.split("\n").length : 1;
     layer.innerHTML = `
       <div class="modal-backdrop" id="modal-backdrop">
-        <div class="modal modal-wide">
-          <h3>📸 VM Snapshots — ${escapeHtml(inst.name)}</h3>
-          <p class="modal-subtitle">
-            Freeze &amp; checkpoint a running Server-VM's exact RAM and <code>ext4</code> OS overlay (${state.instanceSnapshots.length}/${maxSnaps}). Ideal for instant rollbacks before risky installs or AI agent runs. Snapshots stay private on the server and are never exported.
-          </p>
-          ${
-            !isServer
-              ? `<div style="padding:12px;border-radius:8px;background:var(--bg-root);border:1px solid var(--border);font-size:12.5px;color:var(--text-secondary);margin-bottom:12px;">
-                   Snapshots are available for <strong>☁️ Server-Compute</strong> instances. Switch compute mode to Server in Settings to use checkpoints.
-                 </div>`
-              : `<form id="snapshot-create-form" style="margin-bottom:14px;padding:10px 12px;border-radius:10px;background:var(--bg-root);border:1px solid var(--border);">
-                   <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;">
-                     <input id="snap-name" class="input" type="text" maxlength="48" placeholder="Checkpoint name (e.g. clean-install, before-upgrade)" style="flex:1;min-width:180px;" ${!isRunning ? "disabled" : ""} />
-                     <button type="submit" class="btn btn-primary btn-sm" id="snap-create-btn" ${!isRunning ? "disabled" : ""}>📸 Capture Snapshot</button>
-                   </div>
-                   <label class="checkbox-row" style="margin:8px 0 0;font-size:12px;">
-                     <input type="checkbox" id="snap-stop-after" ${!isRunning ? "disabled" : ""} />
-                     <span>Suspend / stop VM immediately after saving snapshot</span>
-                   </label>
-                   ${!isRunning ? `<div style="font-size:11.5px;color:var(--text-muted);margin-top:6px;">Start the instance first to capture a live checkpoint (you can still restore any existing snapshot below).</div>` : ""}
-                 </form>`
-          }
-          <div style="max-height:300px;overflow-y:auto;border:1px solid var(--border);border-radius:10px;padding:4px 10px;">
-            ${rowsHtml}
+        <div class="modal modal-editor">
+          <div class="modal-header-row">
+            <div style="min-width:0;flex:1;">
+              <h3 style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+                <span>📝 /work/${escapeHtml(ef.path)}</span>
+                <span id="editor-dirty-dot" class="badge ${ef.dirty ? "badge-alpine" : "badge-muted"}">${ef.dirty ? "Unsaved" : "Saved"}</span>
+              </h3>
+              <p class="modal-subtitle" id="editor-meta-line">
+                ${lineCount} line${lineCount === 1 ? "" : "s"} · ${formatBytes(new TextEncoder().encode(ef.content).byteLength)} · Press <code>Ctrl/Cmd+S</code> to save · <code>Tab</code> inserts 2 spaces
+              </p>
+            </div>
+            <button type="button" class="modal-close-x" id="modal-close-x" aria-label="Close">✕</button>
           </div>
-          <div class="modal-actions">
-            <button type="button" class="btn" id="modal-cancel">Close</button>
+          <textarea id="inline-file-editor" class="code-editor-area" spellcheck="false" autocapitalize="off" autocorrect="off" autocomplete="off">${escapeHtml(ef.content)}</textarea>
+          <div class="modal-actions" style="justify-content:space-between;flex-wrap:wrap;">
+            <div style="display:flex;gap:6px;">
+              ${!ef.isNew ? `<a class="btn btn-sm" href="${escapeHtml(api.downloadUrl(inst.id, ef.path))}" target="_blank" rel="noopener" style="text-decoration:none;">⬇ Download</a>` : ""}
+            </div>
+            <div style="display:flex;gap:8px;">
+              <button type="button" class="btn" id="modal-cancel">Close</button>
+              <button type="button" class="btn btn-primary" id="btn-editor-save">💾 Save File</button>
+            </div>
           </div>
         </div>
       </div>
     `;
 
-    layer.querySelector("#modal-cancel")?.addEventListener("click", () => {
-      state.modal = null;
-      renderModal();
-    });
+    const textarea = document.getElementById("inline-file-editor") as HTMLTextAreaElement;
+    const dirtyDot = document.getElementById("editor-dirty-dot");
+    const metaLine = document.getElementById("editor-meta-line");
+    const saveBtn = document.getElementById("btn-editor-save") as HTMLButtonElement;
 
-    layer.querySelector("#snapshot-create-form")?.addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const btn = document.getElementById("snap-create-btn") as HTMLButtonElement | null;
-      const nameInput = document.getElementById("snap-name") as HTMLInputElement | null;
-      const stopAfter = (document.getElementById("snap-stop-after") as HTMLInputElement | null)?.checked === true;
-      if (btn) {
-        btn.disabled = true;
-        btn.textContent = "Capturing...";
+    const updateEditorMeta = () => {
+      if (!state.editingFile) return;
+      state.editingFile.content = textarea.value;
+      const lines = textarea.value ? textarea.value.split("\n").length : 1;
+      const bytes = new TextEncoder().encode(textarea.value).byteLength;
+      if (metaLine) {
+        metaLine.innerHTML = `${lines} line${lines === 1 ? "" : "s"} · ${formatBytes(bytes)} · Press <code>Ctrl/Cmd+S</code> to save · <code>Tab</code> inserts 2 spaces`;
       }
+      if (dirtyDot) {
+        dirtyDot.textContent = state.editingFile.dirty ? "Unsaved" : "Saved";
+        dirtyDot.className = `badge ${state.editingFile.dirty ? "badge-alpine" : "badge-muted"}`;
+      }
+    };
+
+    const doSaveFile = async () => {
+      if (!state.editingFile) return;
+      saveBtn.disabled = true;
+      saveBtn.textContent = "Saving...";
       try {
-        const { snapshot } = await api.createSnapshot(inst.id, {
-          name: nameInput?.value.trim() || undefined,
-          stopAfter
-        });
-        state.instanceSnapshots = (await api.listSnapshots(inst.id)).snapshots;
-        await refreshInstances(false);
-        renderModal();
-        toast(`Saved snapshot "${snapshot.name}" (${formatBytes(snapshot.sizeBytes)})`, "success");
+        const res = await api.writeFileContent(inst.id, state.editingFile.path, textarea.value);
+        state.editingFile.content = textarea.value;
+        state.editingFile.size = res.size;
+        state.editingFile.modifiedAt = res.modifiedAt;
+        state.editingFile.dirty = false;
+        state.editingFile.isNew = false;
+        updateEditorMeta();
+        if (state.filesOpen) void refreshFiles();
+        toast(`Saved /work/${state.editingFile.path}`, "success");
       } catch (err) {
         toast(err instanceof Error ? err.message : String(err), "error");
-        if (btn) {
-          btn.disabled = false;
-          btn.textContent = "📸 Capture Snapshot";
-        }
+      } finally {
+        saveBtn.disabled = false;
+        saveBtn.textContent = "💾 Save File";
+      }
+    };
+
+    textarea.addEventListener("input", () => {
+      if (state.editingFile) state.editingFile.dirty = true;
+      updateEditorMeta();
+    });
+    textarea.addEventListener("keydown", (e) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
+        e.preventDefault();
+        void doSaveFile();
+        return;
+      }
+      if (e.key === "Tab") {
+        e.preventDefault();
+        const start = textarea.selectionStart;
+        const end = textarea.selectionEnd;
+        textarea.value = textarea.value.slice(0, start) + "  " + textarea.value.slice(end);
+        textarea.selectionStart = textarea.selectionEnd = start + 2;
+        if (state.editingFile) state.editingFile.dirty = true;
+        updateEditorMeta();
       }
     });
+    saveBtn.addEventListener("click", () => void doSaveFile());
+    const closeEditor = () => {
+      if (state.editingFile?.dirty && !window.confirm("Discard unsaved changes?")) return;
+      state.editingFile = null;
+      closeActiveModal();
+    };
+    layer.querySelector("#modal-close-x")?.addEventListener("click", closeEditor);
+    layer.querySelector("#modal-cancel")?.addEventListener("click", closeEditor);
+    window.setTimeout(() => textarea.focus(), 30);
+  } else if (state.modal === "hardware" && inst) {
+    const hw = browserVms.getHardwareStatus(inst.id, inst);
+    const isRunning = inst.status === "running";
+    layer.innerHTML = `
+      <div class="modal-backdrop" id="modal-backdrop">
+        <div class="modal modal-wide">
+          <div class="modal-header-row">
+            <div>
+              <h3>🔌 Browser Hardware Passthrough — ${escapeHtml(inst.name)}</h3>
+              <p class="modal-subtitle">
+                Attach physical Serial, USB, or Bluetooth LE devices directly from your browser into this 💻 Local Linux VM (Chromium / Chrome / Edge over HTTPS).
+              </p>
+            </div>
+            <button type="button" class="modal-close-x" id="modal-close-x" aria-label="Close">✕</button>
+          </div>
+          <div class="hw-grid">
+            <div class="hw-card">
+              <div class="hw-card-head">
+                <strong>🔌 Web Serial (<code>/dev/ttyACM0</code>)</strong>
+                <span class="badge ${hw.serialEnabled ? "badge-alpine" : "badge-muted"}">${hw.serialEnabled ? "Enabled" : "Off in Settings"}</span>
+              </div>
+              <p class="hw-card-desc">Flash Arduino / ESP32 / RP2040 boards or talk to UART consoles directly from Linux.</p>
+              ${
+                hw.serialSlots.length > 0
+                  ? hw.serialSlots
+                      .map(
+                        (s) => `
+                        <div class="hw-slot-row">
+                          <span><code>/dev/ttyACM${s.slot}</code> · ${escapeHtml(s.label)}</span>
+                          <button type="button" class="btn btn-sm" data-detach-serial="${s.slot}">Disconnect</button>
+                        </div>`
+                      )
+                      .join("")
+                  : `<div class="hw-empty">No serial port attached.</div>`
+              }
+              <button type="button" class="btn btn-primary btn-sm" id="btn-hw-serial" ${!isRunning || !hw.serialEnabled || !hw.serialSupported ? "disabled" : ""}>
+                ${!hw.serialSupported ? "Unsupported in this browser" : "+ Connect Serial Port"}
+              </button>
+            </div>
 
-    layer.querySelectorAll<HTMLButtonElement>("[data-snap-restore]").forEach((btn) => {
+            <div class="hw-card">
+              <div class="hw-card-head">
+                <strong>🔌 WebUSB</strong>
+                <span class="badge ${hw.usbEnabled ? "badge-alpine" : "badge-muted"}">${hw.usbEnabled ? "Enabled" : "Off in Settings"}</span>
+              </div>
+              <p class="hw-card-desc">Expose USB devices (debug probes, SDRs, microcontrollers) to <code>lsusb</code> and <code>libusb</code>.</p>
+              ${
+                hw.usbSlots.length > 0
+                  ? hw.usbSlots
+                      .map(
+                        (s) => `
+                        <div class="hw-slot-row">
+                          <span>Slot ${s.slot + 1} · ${escapeHtml(s.label)}</span>
+                          <button type="button" class="btn btn-sm" data-detach-usb="${s.slot}">Disconnect</button>
+                        </div>`
+                      )
+                      .join("")
+                  : `<div class="hw-empty">No USB device attached.</div>`
+              }
+              <button type="button" class="btn btn-primary btn-sm" id="btn-hw-usb" ${!isRunning || !hw.usbEnabled || !hw.usbSupported ? "disabled" : ""}>
+                ${!hw.usbSupported ? "Unsupported in this browser" : "+ Connect USB Device"}
+              </button>
+            </div>
+
+            <div class="hw-card">
+              <div class="hw-card-head">
+                <strong>📶 Web Bluetooth LE (<code>hci0</code>)</strong>
+                <span class="badge ${hw.bluetoothEnabled ? "badge-alpine" : "badge-muted"}">${hw.bluetoothEnabled ? "Enabled" : "Off in Settings"}</span>
+              </div>
+              <p class="hw-card-desc">Bridge Web Bluetooth GATT peripherals into Linux BlueZ (<code>bluetoothctl</code> / <code>hci0</code>).</p>
+              ${
+                hw.bluetoothAttached
+                  ? `<div class="hw-slot-row">
+                       <span><code>hci0</code> · ${escapeHtml(hw.bluetoothLabel || "Virtual LE Controller")}</span>
+                       <button type="button" class="btn btn-sm" id="btn-detach-bt">Disconnect</button>
+                     </div>`
+                  : `<div class="hw-empty">No Bluetooth controller attached.</div>`
+              }
+              <button type="button" class="btn btn-primary btn-sm" id="btn-hw-bt" ${!isRunning || !hw.bluetoothEnabled || !hw.bluetoothSupported ? "disabled" : ""}>
+                ${!hw.bluetoothSupported ? "Unsupported in this browser" : "+ Pair BLE Device"}
+              </button>
+            </div>
+          </div>
+          ${
+            !hw.serialEnabled || !hw.usbEnabled || !hw.bluetoothEnabled
+              ? `<div style="font-size:12px;color:var(--text-muted);margin-top:10px;">Tip: Enable Serial, WebUSB, or Web Bluetooth checkboxes in <strong>⚙ Settings</strong> and restart this Browser VM to activate disabled buses.</div>`
+              : ""
+          }
+          <div class="modal-actions">
+            <button type="button" class="btn" id="btn-hw-open-settings">⚙ Open Settings</button>
+            <button type="button" class="btn btn-primary" id="modal-cancel">Done</button>
+          </div>
+        </div>
+      </div>
+    `;
+    layer.querySelector("#modal-close-x")?.addEventListener("click", () => closeActiveModal());
+    layer.querySelector("#modal-cancel")?.addEventListener("click", () => closeActiveModal());
+    layer.querySelector("#btn-hw-open-settings")?.addEventListener("click", () => {
+      state.modal = "rename";
+      renderModal();
+    });
+    layer.querySelector("#btn-hw-serial")?.addEventListener("click", async () => {
+      try {
+        const res = await browserVms.connectSerialPort(inst.id);
+        renderModal();
+        toast(`Attached ${res.label} as /dev/ttyACM${res.slot}`, "success");
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), "error");
+      }
+    });
+    layer.querySelectorAll<HTMLButtonElement>("[data-detach-serial]").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        const snapId = btn.dataset.snapRestore!;
-        if (!window.confirm("Restore this snapshot? Unsaved RAM & OS overlay changes since the snapshot will be rolled back (/work files are kept).")) {
-          return;
-        }
-        btn.disabled = true;
-        btn.textContent = "Restoring...";
-        try {
-          disconnectWs();
-          await api.restoreSnapshot(inst.id, snapId);
-          state.modal = null;
-          state.activeTabId = inst.desktop ? DESKTOP_TAB_ID : "default";
-          renderModal();
-          await refreshInstances(true);
-          toast("Snapshot restored & resumed!", "success");
-        } catch (err) {
-          toast(err instanceof Error ? err.message : String(err), "error");
-          btn.disabled = false;
-          btn.textContent = "⚡ Restore";
-        }
+        await browserVms.disconnectSerialPort(inst.id, Number(btn.dataset.detachSerial));
+        renderModal();
+        toast("Serial port disconnected", "info");
       });
     });
-
-    layer.querySelectorAll<HTMLButtonElement>("[data-snap-delete]").forEach((btn) => {
+    layer.querySelector("#btn-hw-usb")?.addEventListener("click", async () => {
+      try {
+        const res = await browserVms.connectUsbDevice(inst.id);
+        renderModal();
+        toast(`Attached USB device: ${res.label}`, "success");
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), "error");
+      }
+    });
+    layer.querySelectorAll<HTMLButtonElement>("[data-detach-usb]").forEach((btn) => {
       btn.addEventListener("click", async () => {
-        const snapId = btn.dataset.snapDelete!;
-        btn.disabled = true;
-        try {
-          await api.deleteSnapshot(inst.id, snapId);
-          state.instanceSnapshots = (await api.listSnapshots(inst.id)).snapshots;
-          await refreshInstances(false);
-          renderModal();
-          toast("Snapshot deleted", "info");
-        } catch (err) {
-          toast(err instanceof Error ? err.message : String(err), "error");
-          btn.disabled = false;
-        }
+        await browserVms.disconnectUsbDevice(inst.id, Number(btn.dataset.detachUsb));
+        renderModal();
+        toast("USB device disconnected", "info");
       });
+    });
+    layer.querySelector("#btn-hw-bt")?.addEventListener("click", async () => {
+      try {
+        const res = await browserVms.connectBluetoothDevice(inst.id);
+        renderModal();
+        toast(`Paired BLE device: ${res.name} (hci0)`, "success");
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), "error");
+      }
+    });
+    layer.querySelector("#btn-detach-bt")?.addEventListener("click", async () => {
+      await browserVms.disconnectBluetooth(inst.id);
+      renderModal();
+      toast("Bluetooth controller disconnected", "info");
     });
   } else if (state.modal === "save-template" && inst) {
     const defaultTplName = `${inst.name}-template`.slice(0, 48);
@@ -3270,8 +3836,9 @@ function renderModal(): void {
           </div>
           <div class="action-sheet-list">
             ${isRunning ? `<button class="action-sheet-btn" id="ma-restart"><span>Restart Instance</span><span>↻</span></button>` : ""}
-            ${inst.computeMode !== "browser" ? `<button class="action-sheet-btn" id="ma-snapshots"><span>VM Snapshots${inst.snapshotCount > 0 ? ` (${inst.snapshotCount})` : ""}</span><span>📸</span></button>` : ""}
-            <button class="action-sheet-btn" id="ma-preview"><span>Preview &amp; Public Share${inst.publicShareCount > 0 ? ` (${inst.publicShareCount})` : ""}</span><span>🌐</span></button>
+            <button class="action-sheet-btn" id="ma-snapshots"><span>${inst.computeMode === "browser" ? "Local Browser Checkpoint" : `VM Snapshots${inst.snapshotCount > 0 ? ` (${inst.snapshotCount})` : ""}`}</span><span>📸</span></button>
+            ${inst.computeMode === "browser" ? `<button class="action-sheet-btn" id="ma-hardware"><span>Hardware (Serial / USB / BLE)</span><span>🔌</span></button>` : ""}
+            ${inst.computeMode !== "browser" ? `<button class="action-sheet-btn" id="ma-preview"><span>Preview &amp; Public Share${inst.publicShareCount > 0 ? ` (${inst.publicShareCount})` : ""}</span><span>🌐</span></button>` : ""}
             <button class="action-sheet-btn" id="ma-secrets"><span>Secrets Vault${inst.secretCount > 0 ? ` (${inst.secretCount})` : ""}</span><span>🔑</span></button>
             <button class="action-sheet-btn" id="ma-snippets"><span>Quick Snippets</span><span>⚡</span></button>
             <button class="action-sheet-btn" id="ma-save-template"><span>Save as Custom Template</span><span>📦</span></button>
@@ -3300,15 +3867,23 @@ function renderModal(): void {
       void handleRestart(inst.id);
     });
     layer.querySelector("#ma-snapshots")?.addEventListener("click", async () => {
-      try {
-        state.instanceSnapshots = (await api.listSnapshots(inst.id)).snapshots;
-      } catch {
-        state.instanceSnapshots = [];
+      if (inst.computeMode !== "browser") {
+        try {
+          state.instanceSnapshots = (await api.listSnapshots(inst.id)).snapshots;
+        } catch {
+          state.instanceSnapshots = [];
+        }
       }
       state.modal = "snapshots";
       renderModal();
     });
+    layer.querySelector("#ma-hardware")?.addEventListener("click", () => {
+      state.modal = "hardware";
+      renderModal();
+    });
     layer.querySelector("#ma-preview")?.addEventListener("click", async () => {
+      state.portsLoading = inst.status === "running";
+      state.instancePorts = inst.listeningPorts ?? [];
       try {
         state.instanceShares = (await api.listShares(inst.id)).shares;
       } catch {
@@ -3316,6 +3891,16 @@ function renderModal(): void {
       }
       state.modal = "preview";
       renderModal();
+      if (inst.status === "running") {
+        try {
+          state.instancePorts = (await api.listPorts(inst.id, true)).ports;
+        } catch {
+          state.instancePorts = [];
+        } finally {
+          state.portsLoading = false;
+          if (state.modal === "preview") renderModal();
+        }
+      }
     });
     layer.querySelector("#ma-export")?.addEventListener("click", () => {
       closeSheet();
@@ -3956,13 +4541,26 @@ function renderApp(connectIfRunning: boolean): void {
             : ""
         }
         ${inst.desktop ? `<span class="flag-chip ${inst.displayActive ? "green" : ""}" title="Graphical Desktop (/dev/fb0 · ${inst.desktopSize})">🖥️</span>` : ""}
+        ${inst.sharedMount && inst.sharedMount !== "off" ? `<span class="flag-chip teal" title="Per-user shared folder mounted at /shared (${inst.sharedMount})">📂 /shared:${inst.sharedMount}</span>` : ""}
         ${inst.keepAlive ? `<span class="flag-chip accent" title="Keep running (idle auto-stop disabled)">∞</span>` : ""}
         ${inst.autoStartOnBoot ? `<span class="flag-chip green" title="Auto-starts on Cloudron/app restart">↻</span>` : ""}
         ${inst.startupCommand ? `<span class="flag-chip" title="Startup command: ${escapeHtml(inst.startupCommand)}">⚡</span>` : ""}
         ${inst.egressPolicy && inst.egressPolicy.mode !== "allow-all" ? `<span class="flag-chip amber" title="Outbound egress ${escapeHtml(inst.egressPolicy.mode)} (${inst.egressPolicy.domains.length} rule(s))">🛡️ ${escapeHtml(inst.egressPolicy.mode === "allowlist" ? "Allow" : "Deny")}</span>` : ""}
         ${inst.snapshotCount > 0 ? `<button type="button" class="flag-chip accent" id="chip-snapshots" style="border:none;cursor:pointer;" title="${inst.snapshotCount} saved VM snapshot(s) — click to manage">📸 ${inst.snapshotCount}</button>` : ""}
+        ${inst.computeMode === "browser" && browserVms.getLocalSnapshotMeta(inst.id) ? `<button type="button" class="flag-chip teal" id="chip-snapshots" style="border:none;cursor:pointer;" title="Local browser checkpoint saved — click to resume or manage">📸 Local</button>` : ""}
         ${inst.diskError ? `<span class="flag-chip" style="background:rgba(248,113,113,0.18);color:var(--red);" title="Disk write error: ${escapeHtml(inst.diskError)}">⚠️ Disk</span>` : ""}
-        ${inst.publicShareCount > 0 ? `<span class="flag-chip accent" title="${inst.publicShareCount} active public share link(s)">🌐 ${inst.publicShareCount}</span>` : ""}
+        ${
+          inst.computeMode !== "browser" && isRunning && inst.listeningPorts && inst.listeningPorts.length > 0
+            ? inst.listeningPorts
+                .slice(0, 2)
+                .map(
+                  (p) =>
+                    `<a class="flag-chip accent" href="/preview/${encodeURIComponent(inst.id)}/${p}/" target="_blank" rel="noopener" style="text-decoration:none;" title="Open live HTTP/WS preview on port ${p}">🌐 :${p}</a>`
+                )
+                .join("")
+            : ""
+        }
+        ${inst.publicShareCount > 0 ? `<span class="flag-chip accent" title="${inst.publicShareCount} active public share link(s)">🔗 ${inst.publicShareCount}</span>` : ""}
         ${
           inst.tailscaleStatus?.authURL && inst.tailscaleStatus.state === "needs-login"
             ? `<a class="flag-chip accent" href="${escapeHtml(inst.tailscaleStatus.authURL)}" target="_blank" rel="noopener" style="text-decoration:none;" title="Complete Tailscale login">TS Login ↗</a>`
@@ -3994,10 +4592,15 @@ function renderApp(connectIfRunning: boolean): void {
           ? `<button class="btn btn-sm" id="act-sync-work" title="Sync browser /work files to Cloudron /app/data">⇅ Sync</button>`
           : ""
       }
+      ${
+        inst.computeMode === "browser" && (inst.browserSerial || inst.browserUsb || inst.browserBluetooth)
+          ? `<button class="btn btn-sm desktop-only" id="act-hardware" title="Attach Serial, USB, or Bluetooth LE hardware">🔌 HW</button>`
+          : ""
+      }
       <button class="btn btn-sm ${state.filesOpen ? "is-active" : ""}" id="act-files">/work</button>
       ${
         inst.computeMode !== "browser"
-          ? `<button class="btn btn-sm desktop-only" id="act-preview" title="Preview or publicly share a guest HTTP port">Preview${inst.publicShareCount > 0 ? ` · ${inst.publicShareCount}` : ""}</button>`
+          ? `<button class="btn btn-sm desktop-only" id="act-preview" title="Preview or publicly share a guest HTTP/WebSocket port">Preview${inst.publicShareCount > 0 ? ` · ${inst.publicShareCount}` : ""}</button>`
           : ""
       }
       <button class="btn btn-sm desktop-only" id="act-snippets" title="Quick Snippets">⚡</button>
@@ -4007,7 +4610,8 @@ function renderApp(connectIfRunning: boolean): void {
           state.moreMenuOpen
             ? `<div class="dropdown-menu" id="desktop-more-menu">
                  ${isRunning ? `<button class="dropdown-item" id="dm-restart" ${isBusy ? "disabled" : ""}><span>↻ Restart Instance</span></button>` : ""}
-                 ${inst.computeMode !== "browser" ? `<button class="dropdown-item" id="dm-snapshots"><span>📸 Snapshots</span>${inst.snapshotCount > 0 ? `<span class="dropdown-hint">${inst.snapshotCount}</span>` : `<span class="dropdown-hint">RAM+Disk</span>`}</button>` : ""}
+                 <button class="dropdown-item" id="dm-snapshots"><span>📸 ${inst.computeMode === "browser" ? "Local Checkpoint" : "Snapshots"}</span>${inst.computeMode === "browser" ? `<span class="dropdown-hint">${browserVms.getLocalSnapshotMeta(inst.id) ? "Saved" : "OPFS/IDB"}</span>` : inst.snapshotCount > 0 ? `<span class="dropdown-hint">${inst.snapshotCount}</span>` : `<span class="dropdown-hint">RAM+Disk</span>`}</button>
+                 ${inst.computeMode === "browser" ? `<button class="dropdown-item" id="dm-hardware"><span>🔌 Hardware Devices</span><span class="dropdown-hint">Serial/USB/BLE</span></button>` : ""}
                  <button class="dropdown-item" id="dm-settings" ${isBusy ? "disabled" : ""}><span>⚙ Settings</span><span class="dropdown-hint">RAM / Boot</span></button>
                  <button class="dropdown-item" id="dm-secrets"><span>🔑 Instance Secrets</span>${inst.secretCount > 0 ? `<span class="dropdown-hint">${inst.secretCount}</span>` : ""}</button>
                  <div class="dropdown-sep"></div>
@@ -4040,6 +4644,14 @@ function renderApp(connectIfRunning: boolean): void {
     state.modal = "snippets";
     renderModal();
   });
+  const openHardwareModal = () => {
+    state.moreMenuOpen = false;
+    state.modal = "hardware";
+    renderApp(false);
+    renderModal();
+  };
+  document.getElementById("act-hardware")?.addEventListener("click", openHardwareModal);
+  document.getElementById("dm-hardware")?.addEventListener("click", openHardwareModal);
 
   document.getElementById("act-start")?.addEventListener("click", () => {
     state.moreMenuOpen = false;
@@ -4064,10 +4676,12 @@ function renderApp(connectIfRunning: boolean): void {
   });
   const openSnapshotsModal = async () => {
     state.moreMenuOpen = false;
-    try {
-      state.instanceSnapshots = (await api.listSnapshots(inst.id)).snapshots;
-    } catch {
-      state.instanceSnapshots = [];
+    if (inst.computeMode !== "browser") {
+      try {
+        state.instanceSnapshots = (await api.listSnapshots(inst.id)).snapshots;
+      } catch {
+        state.instanceSnapshots = [];
+      }
     }
     state.modal = "snapshots";
     renderApp(false);
@@ -4097,6 +4711,8 @@ function renderApp(connectIfRunning: boolean): void {
   });
   document.getElementById("act-preview")?.addEventListener("click", async () => {
     state.moreMenuOpen = false;
+    state.portsLoading = inst.status === "running";
+    state.instancePorts = inst.listeningPorts ?? [];
     try {
       state.instanceShares = (await api.listShares(inst.id)).shares;
     } catch {
@@ -4104,6 +4720,16 @@ function renderApp(connectIfRunning: boolean): void {
     }
     state.modal = "preview";
     renderModal();
+    if (inst.status === "running") {
+      try {
+        state.instancePorts = (await api.listPorts(inst.id, true)).ports;
+      } catch {
+        state.instancePorts = [];
+      } finally {
+        state.portsLoading = false;
+        if (state.modal === "preview") renderModal();
+      }
+    }
   });
   document.getElementById("dm-settings")?.addEventListener("click", () => {
     state.moreMenuOpen = false;
@@ -4350,6 +4976,25 @@ function adjustFont(delta: number): void {
   if (inc) inc.title = `Larger font (${state.fontSize}px)`;
 }
 
+async function pollGuestNotifications(): Promise<void> {
+  try {
+    const res = await api.pollNotifications(state.lastNotificationId);
+    if (!state.notificationsPrimed) {
+      state.lastNotificationId = res.latestId;
+      state.notificationsPrimed = true;
+      return;
+    }
+    if (res.latestId > state.lastNotificationId) {
+      state.lastNotificationId = res.latestId;
+    }
+    for (const n of res.notifications) {
+      toast(`[${n.instanceName}] ${n.message}`, n.kind);
+    }
+  } catch {
+    // ignore transient poll failures
+  }
+}
+
 async function bootstrapAuthenticated(): Promise<void> {
   state.auth = await api.authStatus();
   if (!state.auth.authenticated) {
@@ -4362,12 +5007,13 @@ async function bootstrapAuthenticated(): Promise<void> {
     state.unkernelVersion = me.unkernelVersion;
     browserVms.setUnkernelVersion(me.unkernelVersion);
   }
-  await Promise.all([refreshInstances(true), refreshTemplates()]);
+  await Promise.all([refreshInstances(true), refreshTemplates(), pollGuestNotifications()]);
   if (state.filesOpen) void refreshFiles();
 
   if (pollTimer) window.clearInterval(pollTimer);
   pollTimer = window.setInterval(() => {
     void refreshInstances(false);
+    void pollGuestNotifications();
   }, 5000);
 }
 

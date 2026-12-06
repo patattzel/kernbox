@@ -7,6 +7,7 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import zlib from "node:zlib";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
+import { readKwsparse } from "unkernel/node";
 import { WebSocket } from "ws";
 import { patchElf64Buffer } from "../src/server/arm64-compat.js";
 import {
@@ -16,6 +17,7 @@ import {
   encodeDisplayFramePacket
 } from "../src/server/display-stream.js";
 import { isHostAllowedByEgressPolicy, matchesDomainRule, sanitizeEgressPolicy } from "../src/server/egress-policy.js";
+import { parseProcNetTcpListeningPorts } from "../src/server/guest-cli.js";
 import { createKernboxServer, type KernboxServerHandle } from "../src/server/index.js";
 import { isBlockedIp, SafeWispServer } from "../src/server/safe-wisp.js";
 
@@ -1719,6 +1721,377 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
     assert.equal((await alice.json(`/api/instances/${mcpCreated.instance.id}`, { method: "DELETE" })).status, 200);
     assert.equal((await alice.json(`/api/instances/${mcpCloned.instance.id}`, { method: "DELETE" })).status, 200);
     assert.equal((await bob.json(`/api/instances/${vpSecRes.data.instance.id}`, { method: "DELETE" })).status, 200);
+  });
+
+  it("supports v0.15.0 power platform: WS preview/share passthrough, kernbox guest CLI, /shared isolation, port detection, inline file editor, kwsparse template export & 21 MCP tools", async () => {
+    const alice = new CookieClient(baseUrl);
+    await alice.json("/auth/dev-login", { method: "POST", body: JSON.stringify({ username: "alice-v15" }) });
+    const bob = new CookieClient(baseUrl);
+    await bob.json("/auth/dev-login", { method: "POST", body: JSON.stringify({ username: "bob-v15" }) });
+
+    // 1. Unit-check /proc/net/tcp + tcp6 parser
+    const parsedPorts = parseProcNetTcpListeningPorts(
+      [
+        "  sl  local_address rem_address   st tx_queue rx_queue",
+        "   0: 0100007F:1F90 00000000:0000 0A 00000000:00000000",
+        "   1: 00000000:0BB8 00000000:0000 01 00000000:00000000"
+      ].join("\n"),
+      [
+        "  sl  local_address                         remote_address                        st",
+        "   0: 00000000000000000000000000000000:1435 00000000000000000000000000000000:0000 0A"
+      ].join("\n")
+    );
+    assert.deepEqual(parsedPorts, [5173, 8080]);
+
+    // 2. Per-user /shared mount (rw in Alice VM1 -> ro in Alice VM2 -> completely isolated from Bob)
+    const vm1Res = await alice.json<{ instance: { id: string; sharedMount: string } }>("/api/instances", {
+      method: "POST",
+      body: JSON.stringify({
+        name: "v15-main",
+        distro: "alpine",
+        memoryMiB: 256,
+        cpus: 1,
+        sharedMount: "rw",
+        autoStart: true
+      })
+    });
+    assert.equal(vm1Res.status, 201);
+    const vm1Id = vm1Res.data.instance.id;
+    assert.equal(vm1Res.data.instance.sharedMount, "rw");
+
+    const writeShared = await alice.json<{ exitCode: number; stdout: string }>(`/api/instances/${vm1Id}/exec`, {
+      method: "POST",
+      body: JSON.stringify({ shell: true, command: "echo ALICE_SHARED_OK > /shared/team.txt && cat /shared/team.txt" })
+    });
+    assert.equal(writeShared.status, 200);
+    assert.equal(writeShared.data.exitCode, 0);
+    assert.equal(writeShared.data.stdout.trim(), "ALICE_SHARED_OK");
+
+    const vm2Res = await alice.json<{ instance: { id: string; sharedMount: string } }>("/api/instances", {
+      method: "POST",
+      body: JSON.stringify({
+        name: "v15-reader",
+        distro: "alpine",
+        memoryMiB: 256,
+        cpus: 1,
+        sharedMount: "ro",
+        autoStart: true
+      })
+    });
+    assert.equal(vm2Res.status, 201);
+    const vm2Id = vm2Res.data.instance.id;
+    assert.equal(vm2Res.data.instance.sharedMount, "ro");
+
+    const readSharedRo = await alice.json<{ exitCode: number; stdout: string }>(`/api/instances/${vm2Id}/exec`, {
+      method: "POST",
+      body: JSON.stringify({
+        shell: true,
+        command: "cat /shared/team.txt && (echo NO > /shared/ro-fail.txt 2>/dev/null && echo WRITABLE || echo READ_ONLY_OK)"
+      })
+    });
+    assert.equal(readSharedRo.status, 200);
+    assert.equal(readSharedRo.data.exitCode, 0);
+    assert.match(readSharedRo.data.stdout, /ALICE_SHARED_OK/);
+    assert.match(readSharedRo.data.stdout, /READ_ONLY_OK/);
+    // Stop VM2 right away to stay comfortably under maxRunningPerUser: 2
+    assert.equal((await alice.json(`/api/instances/${vm2Id}/stop`, { method: "POST" })).status, 200);
+
+    const bobVmRes = await bob.json<{ instance: { id: string } }>("/api/instances", {
+      method: "POST",
+      body: JSON.stringify({ name: "bob-shared", distro: "alpine", memoryMiB: 256, cpus: 1, sharedMount: "rw", autoStart: true })
+    });
+    assert.equal(bobVmRes.status, 201);
+    const bobVmId = bobVmRes.data.instance.id;
+    const bobSharedCheck = await bob.json<{ exitCode: number; stdout: string }>(`/api/instances/${bobVmId}/exec`, {
+      method: "POST",
+      body: JSON.stringify({ shell: true, command: "test ! -e /shared/team.txt && echo BOB_ISOLATED_OK" })
+    });
+    assert.equal(bobSharedCheck.data.exitCode, 0);
+    assert.equal(bobSharedCheck.data.stdout.trim(), "BOB_ISOLATED_OK");
+    assert.equal((await bob.json(`/api/instances/${bobVmId}/stop`, { method: "POST" })).status, 200);
+
+    // 3. Inline /work Code & Text Editor API (PUT/GET UTF-8, reject NUL binary with 415, reject traversal with 400)
+    const putTxt = await alice.json<{ ok: boolean; size: number }>(`/api/instances/${vm1Id}/files/content`, {
+      method: "PUT",
+      body: JSON.stringify({ path: "scripts/hello.sh", content: "#!/bin/sh\necho HELLO_EDITOR\n" })
+    });
+    assert.equal(putTxt.status, 200);
+    assert.equal(putTxt.data.ok, true);
+
+    const getTxt = await alice.json<{ path: string; content: string; size: number }>(
+      `/api/instances/${vm1Id}/files/content?path=${encodeURIComponent("scripts/hello.sh")}`
+    );
+    assert.equal(getTxt.status, 200);
+    assert.match(getTxt.data.content, /HELLO_EDITOR/);
+
+    // Upload a binary file with NUL bytes and verify inline editor rejects it with 415
+    const binUpload = await alice.fetch(`/api/instances/${vm1Id}/files/upload?path=blob.bin`, {
+      method: "PUT",
+      headers: { "content-type": "application/octet-stream" },
+      body: Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x00, 0x01, 0x02])
+    });
+    assert.equal(binUpload.status, 201);
+    const binRead = await alice.json(`/api/instances/${vm1Id}/files/content?path=blob.bin`);
+    assert.equal(binRead.status, 415);
+
+    const traversalRead = await alice.json(`/api/instances/${vm1Id}/files/content?path=${encodeURIComponent("../meta.json")}`);
+    assert.equal(traversalRead.status, 400);
+
+    // 4. WebSocket Upgrade Passthrough on BOTH /preview/:id/:port/* AND /share/:token/* + Auto-Port Detection
+    // Write a tiny RFC 6455 WebSocket handler script in /work/ws-handler.sh (uses Alpine BusyBox sh/sha1sum/base64/nc)
+    const wsHandlerScript = [
+      "#!/bin/sh",
+      "REQ_LINE=''",
+      "WS_KEY=''",
+      "HAS_CREDS=0",
+      "while IFS= read -r LINE; do",
+      "  LINE=$(printf '%s' \"$LINE\" | tr -d '\\r')",
+      "  [ -z \"$LINE\" ] && break",
+      "  if [ -z \"$REQ_LINE\" ]; then",
+      "    REQ_LINE=\"$LINE\"",
+      "    continue",
+      "  fi",
+      "  case \"$LINE\" in",
+      "    [Ss]ec-[Ww]eb[Ss]ocket-[Kk]ey:*|[Ss]ec-[Ww]ebsocket-[Kk]ey:*) WS_KEY=$(printf '%s' \"${LINE#*:}\" | tr -d ' ') ;;",
+      "    [Cc]ookie:*|[Aa]uthorization:*) HAS_CREDS=1 ;;",
+      "  esac",
+      "done",
+      "REQ_PATH=$(printf '%s' \"$REQ_LINE\" | awk '{print $2}')",
+      "HEX=$(printf '%s258EAFA5-E914-47DA-95CA-C5AB0DC85B11' \"$WS_KEY\" | sha1sum | awk '{print $1}')",
+      "ESC=$(printf '%s' \"$HEX\" | sed 's/../\\\\x&/g')",
+      "ACCEPT=$(printf \"$ESC\" | base64 | tr -d '\\r\\n')",
+      "printf 'HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: %s\\r\\n\\r\\n' \"$ACCEPT\"",
+      "# Read client's 1st masked WS frame bytes (2 header + 4 mask + 4 payload = 10 bytes) to prove bidirectional client->guest",
+      "dd bs=1 count=10 of=/dev/null 2>/dev/null",
+      "MSG=\"WS_OK:${REQ_PATH}:CREDS=${HAS_CREDS}\"",
+      "LEN=${#MSG}",
+      "LEN_HEX=$(printf '%02x' \"$LEN\")",
+      "printf \"\\x81\\x${LEN_HEX}%s\" \"$MSG\"",
+      "sleep 0.2"
+    ].join("\n");
+
+    await alice.json(`/api/instances/${vm1Id}/files/content`, {
+      method: "PUT",
+      body: JSON.stringify({ path: "ws-handler.sh", content: wsHandlerScript + "\n" })
+    });
+    const startWsSrv = await alice.json<{ exitCode: number; stderr: string }>(`/api/instances/${vm1Id}/exec`, {
+      method: "POST",
+      body: JSON.stringify({
+        shell: true,
+        command:
+          "chmod +x /work/ws-handler.sh && nohup nc -lk -p 8765 -e /work/ws-handler.sh </dev/null >/tmp/ws-srv.log 2>&1 & sleep 0.3"
+      })
+    });
+    assert.equal(startWsSrv.data.exitCode, 0, startWsSrv.data.stderr);
+
+    // 4a. Auto-Port Detection via REST API & in-guest `kernbox ports`
+    const portsRes = await alice.json<{ ports: number[] }>(`/api/instances/${vm1Id}/ports?fresh=1`);
+    assert.equal(portsRes.status, 200);
+    assert.ok(portsRes.data.ports.includes(8765), `Expected port 8765 in detected ports: ${JSON.stringify(portsRes.data.ports)}`);
+
+    const cliPorts = await alice.json<{ exitCode: number; stdout: string }>(`/api/instances/${vm1Id}/exec`, {
+      method: "POST",
+      body: JSON.stringify({ shell: true, command: "kernbox ports" })
+    });
+    assert.equal(cliPorts.data.exitCode, 0);
+    assert.match(cliPorts.data.stdout, /:8765/);
+
+    // 4b. Authenticated WebSocket passthrough via /preview/:id/8765/live?x=1 (Cookie must be stripped!)
+    const wsBaseUrl = baseUrl.replace(/^http/, "ws");
+    const previewWsMsg = await new Promise<string>((resolve, reject) => {
+      const ws = new WebSocket(`${wsBaseUrl}/preview/${vm1Id}/8765/live?x=1`, {
+        headers: { cookie: alice.cookieHeader, origin: baseUrl }
+      });
+      const timer = setTimeout(() => {
+        ws.terminate();
+        reject(new Error("Preview WebSocket timed out"));
+      }, 6000);
+      ws.on("open", () => {
+        ws.send("PING");
+      });
+      ws.on("message", (data) => {
+        clearTimeout(timer);
+        ws.close();
+        resolve(data.toString("utf8"));
+      });
+      ws.on("error", (err) => {
+        clearTimeout(timer);
+        reject(new Error(`Preview WS error: ${err.message}`));
+      });
+    });
+    assert.equal(previewWsMsg, "WS_OK:/live?x=1:CREDS=0");
+
+    // Bob MUST NOT be able to open a WebSocket to Alice's /preview/
+    const bobWsRejected = await new Promise<boolean>((resolve) => {
+      const ws = new WebSocket(`${wsBaseUrl}/preview/${vm1Id}/8765/live`, {
+        headers: { cookie: bob.cookieHeader, origin: baseUrl }
+      });
+      ws.on("unexpected-response", (_req, res) => {
+        resolve(res.statusCode === 404 || res.statusCode === 403 || res.statusCode === 401);
+        ws.terminate();
+      });
+      ws.on("open", () => {
+        ws.close();
+        resolve(false);
+      });
+      ws.on("error", () => resolve(true));
+    });
+    assert.equal(bobWsRejected, true, "Bob should not be able to WS-connect to Alice's preview");
+
+    // 5. In-Guest `kernbox` Host CLI: info, peers, notify, share (and WS over that public share!), snapshot
+    const cliInfo = await alice.json<{ exitCode: number; stdout: string }>(`/api/instances/${vm1Id}/exec`, {
+      method: "POST",
+      body: JSON.stringify({ shell: true, command: "kernbox info && echo ---PEERS--- && kernbox peers" })
+    });
+    assert.equal(cliInfo.data.exitCode, 0);
+    assert.match(cliInfo.data.stdout, /v15-main/);
+    assert.match(cliInfo.data.stdout, /\/shared \(read-write/);
+    assert.match(cliInfo.data.stdout, /v15-reader\.kernbox\.local/);
+
+    const cliNotify = await alice.json<{ exitCode: number; stdout: string }>(`/api/instances/${vm1Id}/exec`, {
+      method: "POST",
+      body: JSON.stringify({ shell: true, command: 'kernbox notify --success "Deploy complete from VM"' })
+    });
+    assert.equal(cliNotify.data.exitCode, 0);
+    const aliceNotifs = await alice.json<{
+      notifications: Array<{ id: number; instanceName: string; message: string; kind: string }>;
+      latestId: number;
+    }>("/api/notifications?since=0");
+    assert.equal(aliceNotifs.status, 200);
+    assert.ok(
+      aliceNotifs.data.notifications.some(
+        (n) => n.instanceName === "v15-main" && n.kind === "success" && n.message === "Deploy complete from VM"
+      )
+    );
+    const bobNotifs = await bob.json<{ notifications: Array<{ message: string }> }>("/api/notifications?since=0");
+    assert.equal(bobNotifs.data.notifications.some((n) => n.message === "Deploy complete from VM"), false);
+
+    // Create public share directly from inside guest via `kernbox share 8765 1`
+    const cliShare = await alice.json<{ exitCode: number; stdout: string }>(`/api/instances/${vm1Id}/exec`, {
+      method: "POST",
+      body: JSON.stringify({ shell: true, command: "kernbox share 8765 1" })
+    });
+    assert.equal(cliShare.data.exitCode, 0, cliShare.data.stdout);
+    const shareMatch = cliShare.data.stdout.match(/\/share\/([A-Za-z0-9_-]+)\//);
+    assert.ok(shareMatch, `Expected /share/<token>/ URL in output: ${cliShare.data.stdout}`);
+    const shareToken = shareMatch[1];
+
+    // 4c. Unauthenticated Public Share WebSocket passthrough (with forged Cookie/Auth headers that MUST be stripped!)
+    const shareWsMsg = await new Promise<string>((resolve, reject) => {
+      const ws = new WebSocket(`${wsBaseUrl}/share/${shareToken}/pubws?hello=world`, {
+        headers: { cookie: "kernbox_session=secret-should-strip", authorization: "Bearer kbx_secret" }
+      });
+      const timer = setTimeout(() => {
+        ws.terminate();
+        reject(new Error("Public share WebSocket timed out"));
+      }, 6000);
+      ws.on("open", () => {
+        ws.send("PONG");
+      });
+      ws.on("message", (data) => {
+        clearTimeout(timer);
+        ws.close();
+        resolve(data.toString("utf8"));
+      });
+      ws.on("error", (err) => {
+        clearTimeout(timer);
+        reject(new Error(`Share WS error: ${err.message}`));
+      });
+    });
+    assert.equal(shareWsMsg, "WS_OK:/pubws?hello=world:CREDS=0");
+
+    // Capture & list live snapshot directly from inside guest via `kernbox snapshot`
+    const cliSnap = await alice.json<{ exitCode: number; stdout: string }>(`/api/instances/${vm1Id}/exec`, {
+      method: "POST",
+      body: JSON.stringify({ shell: true, command: "kernbox snapshot create guest-cli-cp && kernbox snapshot list" })
+    });
+    assert.equal(cliSnap.data.exitCode, 0, cliSnap.data.stdout);
+    assert.match(cliSnap.data.stdout, /guest-cli-cp/);
+
+    // 6. MCP Tools (21 total): kernbox_list_ports, kernbox_build_template, kernbox_rebuild_template + Template kwsparse export!
+    const tokRes = await alice.json<{ token: string }>("/api/tokens", {
+      method: "POST",
+      body: JSON.stringify({ name: "v15-mcp-token", scope: "full" })
+    });
+    assert.equal(tokRes.status, 201);
+    const mcpPost = async (method: string, params?: Record<string, unknown>) => {
+      const r = await fetch(`${baseUrl}/mcp`, {
+        method: "POST",
+        headers: {
+          authorization: `Bearer ${tokRes.data.token}`,
+          "content-type": "application/json"
+        },
+        body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, ...(params ? { params } : {}) })
+      });
+      assert.equal(r.status, 200);
+      return (await r.json()) as { result: Record<string, unknown> };
+    };
+
+    const toolsList = await mcpPost("tools/list");
+    const toolNames = ((toolsList.result.tools as Array<{ name: string }>) || []).map((t) => t.name);
+    assert.equal(toolNames.length, 21, `Expected 21 MCP tools, got ${toolNames.length}: ${toolNames.join(", ")}`);
+    assert.ok(toolNames.includes("kernbox_build_template"));
+    assert.ok(toolNames.includes("kernbox_rebuild_template"));
+    assert.ok(toolNames.includes("kernbox_list_ports"));
+
+    const callMcp = async (name: string, args: Record<string, unknown>) => {
+      const resp = await mcpPost("tools/call", { name, arguments: args });
+      const resObj = resp.result as { isError?: boolean; content: Array<{ text: string }> };
+      assert.ok(!resObj.isError, `MCP tool ${name} failed: ${resObj.content[0]?.text}`);
+      return JSON.parse(resObj.content[0].text) as Record<string, unknown>;
+    };
+
+    const mcpPorts = (await callMcp("kernbox_list_ports", { instanceId: "v15-main" })) as {
+      ports: number[];
+      previews: Array<{ port: number; previewUrl: string }>;
+    };
+    assert.ok(mcpPorts.ports.includes(8765));
+    assert.ok(mcpPorts.previews.some((p) => p.port === 8765 && p.previewUrl.includes(`/preview/${vm1Id}/8765/`)));
+
+    // Stop vm1 before running MCP blueprint build
+    assert.equal((await alice.json(`/api/instances/${vm1Id}/stop`, { method: "POST" })).status, 200);
+
+    const mcpBuilt = (await callMcp("kernbox_build_template", {
+      name: "mcp-browser-tpl",
+      distro: "alpine",
+      recipe: "printf '#!/bin/sh\\necho MCP_TPL_V1\\n' > /usr/local/bin/mcp-cli && chmod 755 /usr/local/bin/mcp-cli && mcp-cli",
+      shared: false,
+      wait: true
+    })) as { job: { status: string }; template: { id: string } };
+    assert.equal(mcpBuilt.job.status, "succeeded");
+    const mcpTplId = mcpBuilt.template.id;
+
+    // 7. Browser-Compute Custom Template kwsparse export (`GET /api/templates/:id/disk.kwsparse`)
+    const kwRes = await alice.fetch(`/api/templates/${mcpTplId}/disk.kwsparse`);
+    assert.equal(kwRes.status, 200);
+    const kwBytes = new Uint8Array(await kwRes.arrayBuffer());
+    assert.ok(kwBytes.byteLength > 100, "kwsparse gzip payload should be non-empty");
+    // Verify gzip magic (0x1f 0x8b) and valid unkernel kwsparse decoding!
+    assert.equal(kwBytes[0], 0x1f);
+    assert.equal(kwBytes[1], 0x8b);
+    const decodedKw = await readKwsparse(kwBytes);
+    assert.ok(decodedKw.size > 0);
+    assert.equal(decodedKw.blockSize, 4096);
+    assert.ok(decodedKw.indices.length > 0);
+
+    // Bob MUST NOT be able to download Alice's private template kwsparse disk!
+    const bobKwRes = await bob.fetch(`/api/templates/${mcpTplId}/disk.kwsparse`);
+    assert.equal(bobKwRes.status, 404);
+
+    // Rebuild via MCP `kernbox_rebuild_template`
+    const mcpRebuilt = (await callMcp("kernbox_rebuild_template", {
+      templateId: mcpTplId,
+      recipe: "printf '#!/bin/sh\\necho MCP_TPL_V2\\n' > /usr/local/bin/mcp-cli && chmod 755 /usr/local/bin/mcp-cli && mcp-cli",
+      wait: true
+    })) as { job: { status: string; log: string } };
+    assert.equal(mcpRebuilt.job.status, "succeeded");
+    assert.match(mcpRebuilt.job.log, /MCP_TPL_V2/);
+
+    // Cleanup
+    await callMcp("kernbox_delete_template", { templateId: mcpTplId });
+    assert.equal((await alice.json(`/api/instances/${vm1Id}`, { method: "DELETE" })).status, 200);
+    assert.equal((await alice.json(`/api/instances/${vm2Id}`, { method: "DELETE" })).status, 200);
+    assert.equal((await bob.json(`/api/instances/${bobVmId}`, { method: "DELETE" })).status, 200);
   });
 });
 

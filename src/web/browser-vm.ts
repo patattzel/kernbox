@@ -1,5 +1,5 @@
-import type { DisplayFrame, Evdev, MemoryFs, Pty, WorkerKernel } from "unkernel/web";
-import { api, type DesktopSizePreset, type InstanceStatsView, type InstanceView, type TerminalTabSummary } from "./api";
+import type { DisplayFrame, Evdev, MemoryFs, Pty, WebBluetoothCentral, WorkerKernel } from "unkernel/web";
+import { api, type DesktopSizePreset, type DistroId, type InstanceStatsView, type InstanceView, type TerminalTabSummary } from "./api";
 
 export interface LocalTerminalTab {
   id: string;
@@ -13,6 +13,38 @@ export interface LocalTerminalTab {
 }
 
 export type BrowserAudioState = "idle" | "waiting" | "running" | "closed" | "unavailable";
+
+export interface BrowserLocalSnapshotMeta {
+  instanceId: string;
+  name: string;
+  createdAt: string;
+  sizeBytes: number;
+  distro: DistroId;
+  cpus: number;
+  memoryMiB: number;
+  desktop: boolean;
+  storageBackend: "opfs" | "idb";
+}
+
+export interface BrowserHardwareSlot {
+  slot: number;
+  label: string;
+  phase: string;
+  error?: string;
+}
+
+export interface BrowserHardwareStatus {
+  serialEnabled: boolean;
+  serialSupported: boolean;
+  serialSlots: BrowserHardwareSlot[];
+  usbEnabled: boolean;
+  usbSupported: boolean;
+  usbSlots: BrowserHardwareSlot[];
+  bluetoothEnabled: boolean;
+  bluetoothSupported: boolean;
+  bluetoothAttached: boolean;
+  bluetoothLabel: string;
+}
 
 interface AudioOutLike {
   readonly state: string;
@@ -39,6 +71,12 @@ export interface BrowserVmRecord {
   workUnsub: (() => void) | null;
   storageBackend: "opfs" | "idb" | "memory";
   gpuEnabled: boolean;
+  serialEnabled: boolean;
+  usbEnabled: boolean;
+  bluetoothEnabled: boolean;
+  serialLabels: Map<number, string>;
+  usbLabels: Map<number, string>;
+  btCentral: WebBluetoothCentral | null;
   audioOut: AudioOutLike | null;
   audioIn: ClosableMedia | null;
   camera: ClosableMedia | null;
@@ -53,6 +91,9 @@ export interface BrowserVmRecord {
 const MAX_SCROLLBACK_BYTES = 64 * 1024;
 const MAX_SYNC_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_SYNC_TOTAL_BYTES = 16 * 1024 * 1024;
+const SNAP_META_PREFIX = "kernbox:browser-snap:";
+const SNAP_IDB_NAME = "kernbox-browser-snapshots";
+const SNAP_IDB_STORE = "snaps";
 
 function parseDesktopSize(preset: DesktopSizePreset): { width: number; height: number } {
   const [w, h] = (preset || "1024x640").split("x").map((n) => Number.parseInt(n, 10));
@@ -62,6 +103,100 @@ function parseDesktopSize(preset: DesktopSizePreset): { width: number; height: n
 function buildMemoryFallback(targetMiB: number): number[] {
   const ladder = [1024, 512, 384, 256, 128];
   return ladder.filter((m) => m < targetMiB);
+}
+
+function openSnapIdb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(SNAP_IDB_NAME, 1);
+    req.onupgradeneeded = () => {
+      const db = req.result;
+      if (!db.objectStoreNames.contains(SNAP_IDB_STORE)) {
+        db.createObjectStore(SNAP_IDB_STORE);
+      }
+    };
+    req.onsuccess = () => resolve(req.result);
+    req.onerror = () => reject(req.error || new Error("Failed to open IndexedDB snapshot store"));
+  });
+}
+
+async function writeSnapBlob(instanceId: string, bytes: Uint8Array, preferOpfs: boolean): Promise<"opfs" | "idb"> {
+  if (preferOpfs && navigator.storage?.getDirectory) {
+    try {
+      const root = await navigator.storage.getDirectory();
+      const fh = await root.getFileHandle(`kernbox-snap-${instanceId}.bin`, { create: true });
+      const writable = await fh.createWritable();
+      await writable.write(bytes as unknown as BufferSource);
+      await writable.close();
+      return "opfs";
+    } catch {
+      // fall through to IndexedDB
+    }
+  }
+  const db = await openSnapIdb();
+  try {
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(SNAP_IDB_STORE, "readwrite");
+      tx.objectStore(SNAP_IDB_STORE).put(bytes, instanceId);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error || new Error("Failed to write snapshot to IndexedDB"));
+    });
+    return "idb";
+  } finally {
+    db.close();
+  }
+}
+
+async function readSnapBlob(instanceId: string, backend: "opfs" | "idb"): Promise<Uint8Array | null> {
+  if (backend === "opfs" && navigator.storage?.getDirectory) {
+    try {
+      const root = await navigator.storage.getDirectory();
+      const fh = await root.getFileHandle(`kernbox-snap-${instanceId}.bin`);
+      const file = await fh.getFile();
+      return new Uint8Array(await file.arrayBuffer());
+    } catch {
+      return null;
+    }
+  }
+  if (typeof indexedDB === "undefined") return null;
+  const db = await openSnapIdb();
+  try {
+    return await new Promise<Uint8Array | null>((resolve, reject) => {
+      const tx = db.transaction(SNAP_IDB_STORE, "readonly");
+      const req = tx.objectStore(SNAP_IDB_STORE).get(instanceId);
+      req.onsuccess = () => {
+        const v = req.result;
+        resolve(v instanceof Uint8Array ? v : v instanceof ArrayBuffer ? new Uint8Array(v) : null);
+      };
+      req.onerror = () => reject(req.error || new Error("Failed to read snapshot from IndexedDB"));
+    });
+  } finally {
+    db.close();
+  }
+}
+
+async function deleteSnapBlob(instanceId: string): Promise<void> {
+  if (navigator.storage?.getDirectory) {
+    try {
+      const root = await navigator.storage.getDirectory();
+      await root.removeEntry(`kernbox-snap-${instanceId}.bin`).catch(() => {});
+    } catch {
+      // ignore
+    }
+  }
+  if (typeof indexedDB !== "undefined") {
+    try {
+      const db = await openSnapIdb();
+      await new Promise<void>((resolve) => {
+        const tx = db.transaction(SNAP_IDB_STORE, "readwrite");
+        tx.objectStore(SNAP_IDB_STORE).delete(instanceId);
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => resolve();
+      });
+      db.close();
+    } catch {
+      // ignore
+    }
+  }
 }
 
 /**
@@ -271,7 +406,229 @@ export class BrowserVmManager {
     };
   }
 
-  async start(inst: InstanceView): Promise<void> {
+  getLocalSnapshotMeta(instanceId: string): BrowserLocalSnapshotMeta | null {
+    try {
+      const raw = window.localStorage.getItem(`${SNAP_META_PREFIX}${instanceId}`);
+      if (!raw) return null;
+      const parsed = JSON.parse(raw) as Partial<BrowserLocalSnapshotMeta>;
+      if (!parsed || parsed.instanceId !== instanceId || typeof parsed.createdAt !== "string") return null;
+      return parsed as BrowserLocalSnapshotMeta;
+    } catch {
+      return null;
+    }
+  }
+
+  async captureLocalSnapshot(
+    inst: InstanceView,
+    opts?: { name?: string; stopAfter?: boolean }
+  ): Promise<BrowserLocalSnapshotMeta> {
+    const rec = this.records.get(inst.id);
+    if (!rec?.vm || rec.status !== "running") {
+      throw new Error("Browser instance must be running to capture a local checkpoint");
+    }
+    if (rec.workDirty) {
+      await this.syncWorkToServer(inst.id).catch(() => {});
+    }
+    const uk = await import("unkernel/web");
+    const cleanName = (opts?.name?.trim() || `Browser Checkpoint ${new Date().toISOString().slice(11, 19)}`).slice(0, 48);
+    const stopAfter = Boolean(opts?.stopAfter);
+    const preferOpfs = rec.storageBackend === "opfs";
+
+    let savedMeta: BrowserLocalSnapshotMeta | null = null;
+    await rec.vm.snapshot({
+      dropCaches: true,
+      commitTimeoutMs: 45_000,
+      commit: async (snap) => {
+        const encoded = uk.encodeSnapshot(snap);
+        const backend = await writeSnapBlob(inst.id, encoded, preferOpfs);
+        savedMeta = {
+          instanceId: inst.id,
+          name: cleanName,
+          createdAt: new Date().toISOString(),
+          sizeBytes: encoded.byteLength,
+          distro: inst.distro,
+          cpus: snap.cpus ?? Math.max(1, Math.min(4, inst.cpus || 2)),
+          memoryMiB: inst.memoryMiB,
+          desktop: inst.desktop,
+          storageBackend: backend
+        };
+        try {
+          window.localStorage.setItem(`${SNAP_META_PREFIX}${inst.id}`, JSON.stringify(savedMeta));
+        } catch {
+          // ignore quota error
+        }
+      },
+      hold: () => (stopAfter ? "stop" : "continue")
+    });
+
+    if (stopAfter && rec.vm) {
+      await Promise.race([rec.vm.exited, new Promise((r) => setTimeout(r, 3_000))]).catch(() => {});
+    }
+    if (!savedMeta) {
+      throw new Error("Local browser snapshot commit did not produce metadata");
+    }
+    this.onChangeCallback();
+    return savedMeta;
+  }
+
+  async restoreLocalSnapshot(inst: InstanceView): Promise<void> {
+    const meta = this.getLocalSnapshotMeta(inst.id);
+    if (!meta) {
+      throw new Error("No local browser checkpoint saved for this instance");
+    }
+    const bytes = await readSnapBlob(inst.id, meta.storageBackend);
+    if (!bytes || bytes.byteLength === 0) {
+      await this.deleteLocalSnapshot(inst.id);
+      throw new Error("Saved local browser checkpoint data is missing — deleted stale entry");
+    }
+    await this.stop(inst.id);
+    await this.start(inst, { restoreBytes: bytes });
+  }
+
+  async deleteLocalSnapshot(instanceId: string): Promise<void> {
+    await deleteSnapBlob(instanceId);
+    try {
+      window.localStorage.removeItem(`${SNAP_META_PREFIX}${instanceId}`);
+    } catch {
+      // ignore
+    }
+    this.onChangeCallback();
+  }
+
+  getHardwareStatus(instanceId: string, inst?: InstanceView): BrowserHardwareStatus {
+    const rec = this.records.get(instanceId);
+    const nav = typeof navigator !== "undefined" ? (navigator as Navigator & { serial?: unknown; usb?: unknown; bluetooth?: unknown }) : undefined;
+    const serialSupported = Boolean(nav && "serial" in nav);
+    const usbSupported = Boolean(nav && "usb" in nav);
+    const bluetoothSupported = Boolean(nav && "bluetooth" in nav);
+
+    const serialSlots: BrowserHardwareSlot[] = [];
+    if (rec?.vm?.serial) {
+      for (const st of rec.vm.serial.states) {
+        if (st.attached) {
+          serialSlots.push({
+            slot: st.slot,
+            label: rec.serialLabels.get(st.slot) || `/dev/ttyACM${st.slot}`,
+            phase: st.phase,
+            error: st.error
+          });
+        }
+      }
+    }
+
+    const usbSlots: BrowserHardwareSlot[] = [];
+    if (rec?.vm?.usb) {
+      for (const st of rec.vm.usb.states) {
+        if (st.attached) {
+          usbSlots.push({
+            slot: st.slot,
+            label: rec.usbLabels.get(st.slot) || `USB Slot ${st.slot + 1}`,
+            phase: st.phase,
+            error: st.error
+          });
+        }
+      }
+    }
+
+    const btState = rec?.vm?.bluetooth?.state;
+    return {
+      serialEnabled: Boolean(rec ? rec.serialEnabled : inst?.browserSerial),
+      serialSupported,
+      serialSlots,
+      usbEnabled: Boolean(rec ? rec.usbEnabled : inst?.browserUsb),
+      usbSupported,
+      usbSlots,
+      bluetoothEnabled: Boolean(rec ? rec.bluetoothEnabled : inst?.browserBluetooth),
+      bluetoothSupported,
+      bluetoothAttached: Boolean(btState?.attached),
+      bluetoothLabel: rec?.vm?.bluetooth?.controller?.label || ""
+    };
+  }
+
+  async connectSerialPort(instanceId: string): Promise<{ slot: number; label: string }> {
+    const rec = this.records.get(instanceId);
+    if (!rec?.vm || rec.status !== "running") throw new Error("Start this Browser VM first");
+    if (!rec.vm.serial) throw new Error("Enable Web Serial in instance Settings and restart this Browser VM");
+    const nav = navigator as Navigator & { serial?: { requestPort: () => Promise<unknown> } };
+    if (!nav.serial) throw new Error("Web Serial API is not supported in this browser (use Chromium/Chrome/Edge over HTTPS)");
+    const port = await nav.serial.requestPort();
+    const uk = await import("unkernel/web");
+    const backend = uk.webSerialBackend(port as Parameters<typeof uk.webSerialBackend>[0]);
+    const slot = rec.vm.serial.attach(backend);
+    const label =
+      typeof uk.serialPortLabel === "function"
+        ? uk.serialPortLabel(port as Parameters<typeof uk.serialPortLabel>[0]) || `/dev/ttyACM${slot}`
+        : `/dev/ttyACM${slot}`;
+    rec.serialLabels.set(slot, label);
+    this.onChangeCallback();
+    return { slot, label };
+  }
+
+  async disconnectSerialPort(instanceId: string, slot: number): Promise<void> {
+    const rec = this.records.get(instanceId);
+    if (!rec?.vm?.serial) return;
+    await rec.vm.serial.detach(slot);
+    rec.serialLabels.delete(slot);
+    this.onChangeCallback();
+  }
+
+  async connectUsbDevice(instanceId: string): Promise<{ slot: number; label: string }> {
+    const rec = this.records.get(instanceId);
+    if (!rec?.vm || rec.status !== "running") throw new Error("Start this Browser VM first");
+    if (!rec.vm.usb) throw new Error("Enable WebUSB in instance Settings and restart this Browser VM");
+    const nav = navigator as Navigator & { usb?: { requestDevice: (opts: { filters: unknown[] }) => Promise<unknown> } };
+    if (!nav.usb) throw new Error("WebUSB API is not supported in this browser (use Chromium/Chrome/Edge over HTTPS)");
+    const device = await nav.usb.requestDevice({ filters: [] });
+    const uk = await import("unkernel/web");
+    const backend = uk.webUsbBackend(device as Parameters<typeof uk.webUsbBackend>[0]);
+    const slot = await rec.vm.usb.attach(backend);
+    const label =
+      typeof uk.usbDeviceLabel === "function"
+        ? uk.usbDeviceLabel(device as Parameters<typeof uk.usbDeviceLabel>[0]) || `USB Slot ${slot + 1}`
+        : `USB Slot ${slot + 1}`;
+    rec.usbLabels.set(slot, label);
+    this.onChangeCallback();
+    return { slot, label };
+  }
+
+  async disconnectUsbDevice(instanceId: string, slot: number): Promise<void> {
+    const rec = this.records.get(instanceId);
+    if (!rec?.vm?.usb) return;
+    await rec.vm.usb.detach(slot);
+    rec.usbLabels.delete(slot);
+    this.onChangeCallback();
+  }
+
+  async connectBluetoothDevice(instanceId: string): Promise<{ name: string }> {
+    const rec = this.records.get(instanceId);
+    if (!rec?.vm || rec.status !== "running") throw new Error("Start this Browser VM first");
+    if (!rec.vm.bluetooth) throw new Error("Enable Web Bluetooth in instance Settings and restart this Browser VM");
+    const uk = await import("unkernel/web");
+    if (!uk.webBluetoothAvailable()) {
+      throw new Error("Web Bluetooth API is not available in this browser (use Chromium/Chrome over HTTPS)");
+    }
+    if (!rec.btCentral) {
+      rec.btCentral = new uk.WebBluetoothCentral();
+      await rec.btCentral.init().catch(() => {});
+    }
+    if (!rec.vm.bluetooth.controller) {
+      const ctrl = new uk.VirtualLeController({ central: rec.btCentral });
+      await rec.vm.bluetooth.attach(ctrl);
+    }
+    const dev = await rec.btCentral.requestDevice();
+    this.onChangeCallback();
+    return { name: dev.name || dev.id || "BLE Device" };
+  }
+
+  async disconnectBluetooth(instanceId: string): Promise<void> {
+    const rec = this.records.get(instanceId);
+    if (!rec?.vm?.bluetooth) return;
+    await rec.vm.bluetooth.detach();
+    rec.btCentral = null;
+    this.onChangeCallback();
+  }
+
+  async start(inst: InstanceView, opts?: { restoreBytes?: Uint8Array }): Promise<void> {
     const existing = this.records.get(inst.id);
     if (existing?.status === "running") return;
     if (existing?.startPromise) return existing.startPromise;
@@ -293,6 +650,12 @@ export class BrowserVmManager {
       workUnsub: null,
       storageBackend: "idb",
       gpuEnabled: Boolean(inst.browserGpu),
+      serialEnabled: Boolean(inst.browserSerial),
+      usbEnabled: Boolean(inst.browserUsb),
+      bluetoothEnabled: Boolean(inst.browserBluetooth),
+      serialLabels: new Map(),
+      usbLabels: new Map(),
+      btCentral: null,
       audioOut: null,
       audioIn: null,
       camera: null,
@@ -321,6 +684,20 @@ export class BrowserVmManager {
         const distroUrl = `${window.location.origin}/api/distros/${encodeURIComponent(inst.distro)}/image`;
         const kernelUrl = this.assetUrl("unkernel.wasm");
 
+        // If this instance was created from a Custom Template, fetch its gzipped kwsparse golden disk
+        // so first boot in OPFS/IDB starts with all pre-installed tools from the template!
+        let diskTemplate: Uint8Array | "bundled" = "bundled";
+        if (inst.templateId && !opts?.restoreBytes) {
+          try {
+            const tplRes = await fetch(api.templateDiskUrl(inst.templateId), { credentials: "same-origin" });
+            if (tplRes.ok) {
+              diskTemplate = new Uint8Array(await tplRes.arrayBuffer());
+            }
+          } catch {
+            this.onNotifyCallback?.("Could not load custom template disk — booting base image instead", "info");
+          }
+        }
+
         let audioOut: ReturnType<typeof uk.createAudioOut> | undefined;
         let audioIn: ReturnType<typeof uk.createAudioIn> | undefined;
         let camera: ReturnType<typeof uk.createCamera> | undefined;
@@ -343,6 +720,19 @@ export class BrowserVmManager {
           rec.camera = camera as unknown as ClosableMedia;
         }
 
+        // Prepare RAM-backed /work hydrated from Cloudron /app/data/.../work before createKernel
+        // so both fresh boot and live snapshot restore mount /work seamlessly.
+        const workFs = new uk.MemoryFs();
+        await this.pullWorkFromServer(inst.id, workFs).catch(() => {});
+        rec.workFs = workFs;
+        rec.workUnsub = workFs.onChange(() => {
+          rec.workDirty = true;
+          this.scheduleWorkSync(inst.id);
+        });
+
+        const decodedRestore = opts?.restoreBytes ? uk.decodeSnapshot(opts.restoreBytes) : undefined;
+        const restoreTtys = decodedRestore?.ttys ? [...decodedRestore.ttys] : [];
+
         const enableGpu = Boolean(inst.browserGpu);
         const hasWebGpu = typeof navigator !== "undefined" && "gpu" in navigator;
         const memoryFallbackMiB = buildMemoryFallback(inst.memoryMiB);
@@ -352,11 +742,12 @@ export class BrowserVmManager {
         const vm = await uk.createKernel({
           worker: true,
           kernel: compiledKernel,
+          ...(decodedRestore ? { restore: decodedRestore, transferRestore: true, mounts: { "/work": workFs } } : {}),
           ...(inst.distro !== "base" ? { distro: distroUrl } : {}),
           disks: [
             {
               kind: "data",
-              template: "bundled",
+              template: diskTemplate,
               name: `kernbox-${inst.id}`,
               backend: useOpfs ? "opfs" : "idb",
               mode: "persistent"
@@ -367,6 +758,9 @@ export class BrowserVmManager {
           cpus: requestedCpus,
           jit: true,
           display: inst.desktop ? parseDesktopSize(inst.desktopSize) : false,
+          ...(inst.browserSerial ? { serial: true } : {}),
+          ...(inst.browserUsb ? { usb: true } : {}),
+          ...(inst.browserBluetooth ? { bluetooth: true } : {}),
           ...(enableGpu
             ? {
                 gl: {
@@ -406,22 +800,48 @@ export class BrowserVmManager {
           );
         }
 
-        // Mount RAM-backed /work hydrated from Cloudron /app/data/.../work
-        const workFs = new uk.MemoryFs();
-        await this.pullWorkFromServer(inst.id, workFs).catch(() => {});
-        rec.workFs = workFs;
-        rec.workUnsub = workFs.onChange(() => {
-          rec.workDirty = true;
-          this.scheduleWorkSync(inst.id);
-        });
-        await vm.mount("/work", workFs);
+        if (!decodedRestore) {
+          await vm.mount("/work", workFs);
+        }
 
         rec.vm = vm;
         rec.status = "running";
+
+        // Re-attach surviving detachable PTYs from a restored browser snapshot
+        if (restoreTtys.length > 0) {
+          for (const ttySnap of restoreTtys) {
+            try {
+              const pty = await vm.attach(ttySnap, {
+                cols: ttySnap.cols || 100,
+                rows: ttySnap.rows || 30,
+                replay: true
+              });
+              const id = `local-tab-${Math.random().toString(36).slice(2, 10)}`;
+              const title = `Shell ${rec.nextTabNum++}`;
+              const tab: LocalTerminalTab = {
+                id,
+                title,
+                createdAt: new Date().toISOString(),
+                pty,
+                scrollback: [],
+                scrollbackBytes: 0,
+                closed: false,
+                listeners: new Set()
+              };
+              rec.terminals.set(id, tab);
+              this.pumpTabOutput(rec, tab);
+            } catch {
+              // ignore stale tty
+            }
+          }
+        }
+
         this.onChangeCallback();
 
-        // Spawn initial shell automatically
-        await this.spawnTerminal(inst, 100, 30);
+        // Spawn initial shell automatically if no restored shell was attached
+        if (rec.terminals.size === 0) {
+          await this.spawnTerminal(inst, 100, 30);
+        }
 
         void vm.exited.then(() => {
           if (this.records.get(inst.id) === rec) {
@@ -501,8 +921,8 @@ export class BrowserVmManager {
     }
     const pty =
       inst.distro === "base"
-        ? await rec.vm.spawn("/bin/sh", [], { cols, rows, term: "xterm-256color" })
-        : await rec.vm.spawn(undefined, undefined, { cols, rows, term: "xterm-256color" });
+        ? await rec.vm.spawn("/bin/sh", [], { cols, rows, term: "xterm-256color", detachable: true, detachTimeout: 120_000 })
+        : await rec.vm.spawn(undefined, undefined, { cols, rows, term: "xterm-256color", detachable: true, detachTimeout: 120_000 });
 
     const id = `local-tab-${Math.random().toString(36).slice(2, 10)}`;
     const title = `Shell ${rec.nextTabNum++}`;
@@ -640,6 +1060,7 @@ export class BrowserVmManager {
 
   async resetLocalDisk(instanceId: string): Promise<void> {
     await this.stop(instanceId);
+    await this.deleteLocalSnapshot(instanceId).catch(() => {});
     try {
       const uk = await import("unkernel/web");
       if (typeof indexedDB !== "undefined") {
@@ -752,6 +1173,9 @@ export class BrowserVmManager {
       tab.listeners.clear();
     }
     rec.terminals.clear();
+    rec.serialLabels.clear();
+    rec.usbLabels.clear();
+    rec.btCentral = null;
     if (rec.audioOut) {
       void rec.audioOut.close().catch(() => {});
       rec.audioOut = null;

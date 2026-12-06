@@ -54,6 +54,11 @@ const MCP_TOOLS: McpToolDef[] = [
         memoryMiB: { type: "integer", description: "Guest RAM in MiB (default 512 or template default)" },
         cpus: { type: "integer", description: "Number of vCPUs (1-4)" },
         network: { type: "boolean", description: "Enable SSRF-safe internet access (default true)" },
+        sharedMount: {
+          type: "string",
+          enum: ["off", "ro", "rw"],
+          description: "Optional per-user shared folder mounted at /shared across your VMs (off, ro, or rw)"
+        },
         keepAlive: { type: "boolean", description: "Disable idle auto-stop (default false)" },
         autoStartOnBoot: { type: "boolean", description: "Auto-start after app restart (default false)" },
         startupCommand: { type: "string", description: "Optional command run on VM boot" },
@@ -108,6 +113,18 @@ const MCP_TOOLS: McpToolDef[] = [
     }
   },
   {
+    name: "kernbox_list_ports",
+    description: "Detect active listening TCP ports inside a running Linux instance and return their preview URLs.",
+    requiredScope: "read",
+    inputSchema: {
+      type: "object",
+      required: ["instanceId"],
+      properties: {
+        instanceId: { type: "string", description: "Target instance ID or unique name" }
+      }
+    }
+  },
+  {
     name: "kernbox_list_files",
     description: "List files and directories inside an instance's persistent /work folder.",
     requiredScope: "read",
@@ -149,7 +166,7 @@ const MCP_TOOLS: McpToolDef[] = [
   },
   {
     name: "kernbox_create_share",
-    description: "Publish a guest loopback HTTP port (127.0.0.1:<port>) via an unguessable public /share/<token>/ URL.",
+    description: "Publish a guest loopback HTTP/WebSocket port (127.0.0.1:<port>) via an unguessable public /share/<token>/ URL.",
     requiredScope: "exec",
     inputSchema: {
       type: "object",
@@ -255,6 +272,44 @@ const MCP_TOOLS: McpToolDef[] = [
     }
   },
   {
+    name: "kernbox_build_template",
+    description:
+      "Build a brand-new reusable custom VM template / golden image from a declarative shell setup recipe (runs in a temporary VM and saves the resulting sparse ext4 overlay).",
+    requiredScope: "full",
+    inputSchema: {
+      type: "object",
+      required: ["name", "recipe"],
+      properties: {
+        name: { type: "string", description: "Template name (1-48 chars, e.g. agent-base)" },
+        distro: { type: "string", enum: ["alpine", "debian", "base"], default: "alpine" },
+        recipe: { type: "string", description: "Shell setup script run as root inside the temporary build VM" },
+        description: { type: "string", description: "Optional description of pre-installed tools" },
+        shared: { type: "boolean", description: "Share with all users on this Cloudron instance (default false)" },
+        startupCommand: { type: "string", description: "Default startup command for instances launched from this template" },
+        memoryMiB: { type: "integer", description: "Default RAM in MiB (default 512)" },
+        cpus: { type: "integer", description: "Default vCPUs (1-4)" },
+        wait: { type: "boolean", description: "Wait for build completion before returning (default true)" }
+      }
+    }
+  },
+  {
+    name: "kernbox_rebuild_template",
+    description: "Rebuild an existing owned recipe-based custom template from scratch in a temporary VM.",
+    requiredScope: "full",
+    inputSchema: {
+      type: "object",
+      required: ["templateId"],
+      properties: {
+        templateId: { type: "string", description: "Owned template ID or unique name" },
+        recipe: { type: "string", description: "Optional updated setup recipe script" },
+        description: { type: "string", description: "Optional updated description" },
+        shared: { type: "boolean", description: "Optional updated shared visibility" },
+        startupCommand: { type: "string", description: "Optional updated startup command" },
+        wait: { type: "boolean", description: "Wait for rebuild completion before returning (default true)" }
+      }
+    }
+  },
+  {
     name: "kernbox_delete_template",
     description: "Delete a custom template owned by the authenticated user.",
     requiredScope: "full",
@@ -316,10 +371,10 @@ export function createMcpHandler(deps: {
         },
         serverInfo: {
           name: "kernbox",
-          version: "0.8.0"
+          version: "0.15.0"
         },
         instructions:
-          "Kernbox provides isolated personal Linux 7.x sandboxes (Alpine/Debian/BusyBox). Use kernbox_list_instances or kernbox_create_instance, then kernbox_exec and kernbox_read_file/kernbox_write_file."
+          "Kernbox provides isolated personal Linux 7.x sandboxes (Alpine/Debian/BusyBox). Use kernbox_list_instances or kernbox_create_instance, then kernbox_exec, kernbox_list_ports, kernbox_build_template, and kernbox_read_file/kernbox_write_file."
       });
       return;
     }
@@ -388,6 +443,43 @@ async function executeMcpTool(
     return JSON.stringify({ templates }, null, 2);
   }
 
+  if (toolName === "kernbox_build_template") {
+    const name = typeof args.name === "string" ? args.name : "";
+    const recipe = typeof args.recipe === "string" ? args.recipe : "";
+    const distro = isValidDistroId(args.distro) ? args.distro : "alpine";
+    const ownerName = req.user?.name || req.user?.username || userId;
+    const started = await vmManager.startTemplateBuild(userId, ownerName, {
+      name,
+      recipe,
+      distro,
+      description: typeof args.description === "string" ? args.description : undefined,
+      shared: args.shared === true,
+      startupCommand: typeof args.startupCommand === "string" ? args.startupCommand : undefined,
+      memoryMiB: typeof args.memoryMiB === "number" ? args.memoryMiB : undefined,
+      cpus: typeof args.cpus === "number" ? args.cpus : undefined
+    });
+    const wait = args.wait !== false;
+    const job = wait ? await vmManager.waitForTemplateBuild(userId, started.id) : started;
+    const template = job.templateId ? await vmManager.getTemplate(userId, job.templateId) : null;
+    return JSON.stringify({ job, template }, null, 2);
+  }
+
+  if (toolName === "kernbox_rebuild_template") {
+    const templateId = typeof args.templateId === "string" ? args.templateId.trim() : "";
+    if (!templateId) throw new Error("templateId is required");
+    const ownerName = req.user?.name || req.user?.username || userId;
+    const started = await vmManager.rebuildTemplate(userId, ownerName, templateId, {
+      recipe: typeof args.recipe === "string" ? args.recipe : undefined,
+      description: typeof args.description === "string" ? args.description : undefined,
+      shared: typeof args.shared === "boolean" ? args.shared : undefined,
+      startupCommand: typeof args.startupCommand === "string" ? args.startupCommand : undefined
+    });
+    const wait = args.wait !== false;
+    const job = wait ? await vmManager.waitForTemplateBuild(userId, started.id) : started;
+    const template = job.templateId ? await vmManager.getTemplate(userId, job.templateId) : null;
+    return JSON.stringify({ job, template }, null, 2);
+  }
+
   if (toolName === "kernbox_delete_template") {
     const templateId = typeof args.templateId === "string" ? args.templateId.trim() : "";
     if (!templateId) throw new Error("templateId is required");
@@ -399,6 +491,10 @@ async function executeMcpTool(
     const name = typeof args.name === "string" ? args.name : "";
     const distro = isValidDistroId(args.distro) ? args.distro : "alpine";
     const templateId = typeof args.template === "string" && args.template.trim() ? args.template.trim() : undefined;
+    const sharedMount =
+      args.sharedMount === "off" || args.sharedMount === "ro" || args.sharedMount === "rw"
+        ? args.sharedMount
+        : undefined;
     let instance = await vmManager.createInstance({
       userId,
       name,
@@ -408,6 +504,7 @@ async function executeMcpTool(
       memoryMiB: typeof args.memoryMiB === "number" ? args.memoryMiB : undefined,
       cpus: typeof args.cpus === "number" ? args.cpus : undefined,
       network: typeof args.network === "boolean" ? args.network : undefined,
+      sharedMount,
       keepAlive: typeof args.keepAlive === "boolean" ? args.keepAlive : undefined,
       autoStartOnBoot: args.autoStartOnBoot === true,
       startupCommand: typeof args.startupCommand === "string" ? args.startupCommand : undefined
@@ -427,6 +524,16 @@ async function executeMcpTool(
     throw new Error(`Instance not found: "${instanceRef}". Call kernbox_list_instances to see available instances.`);
   }
   const instanceId = meta.id;
+
+  if (toolName === "kernbox_list_ports") {
+    const ports = await vmManager.listListeningPorts(userId, instanceId, { fresh: true });
+    const origin = (req.headers.host ? `${req.protocol}://${req.headers.host}` : deps.appOrigin).replace(/\/+$/, "");
+    const previews = ports.map((port) => ({
+      port,
+      previewUrl: `${origin}/preview/${encodeURIComponent(instanceId)}/${port}/`
+    }));
+    return JSON.stringify({ instanceId, ports, previews }, null, 2);
+  }
 
   if (toolName === "kernbox_start_instance") {
     const instance = await vmManager.startInstance(userId, instanceId);

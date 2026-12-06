@@ -4,7 +4,7 @@
   "author": "Kernbox Contributors",
   "tagline": "Multi-user personal Linux playgrounds powered by unkernel",
   "description": "file://DESCRIPTION.md",
-  "version": "0.14.0",
+  "version": "0.15.0",
   "healthCheckPath": "/health",
   "httpPort": 3000,
   "manifestVersion": 2,

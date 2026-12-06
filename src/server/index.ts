@@ -5,8 +5,9 @@ import http from "node:http";
 import * as nodeModule from "node:module";
 import os from "node:os";
 import path from "node:path";
+import type { Duplex } from "node:stream";
 import express from "express";
-import { checkSupport } from "unkernel/node";
+import { checkSupport, type GuestSocket } from "unkernel/node";
 import { WebSocket, WebSocketServer } from "ws";
 
 nodeModule.enableCompileCache?.();
@@ -42,6 +43,8 @@ export interface KernboxServerHandle {
 const WS_TERM_PATH_RE = /^\/ws\/instances\/([a-z0-9-]+)\/terminals\/([a-zA-Z0-9_-]+)$/;
 const WS_DISPLAY_PATH_RE = /^\/ws\/instances\/([a-z0-9-]+)\/display$/;
 const WS_WISP_PATH_RE = /^\/ws\/instances\/([a-z0-9-]+)\/wisp$/;
+const WS_PREVIEW_PATH_RE = /^\/preview\/([^/]+)\/(\d+)(\/.*)?$/;
+const WS_SHARE_PATH_RE = /^\/share\/([^/]+)(\/.*)?$/;
 
 export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): Promise<KernboxServerHandle> {
   const support = await checkSupport();
@@ -317,6 +320,19 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
   });
 
+  api.get("/templates/:id/disk.kwsparse", auth.requireScope("read"), async (req: AuthenticatedRequest, res) => {
+    try {
+      const id = paramStr(req.params.id);
+      const { filePath } = await vmManager.exportTemplateKwsparse(req.user!.id, id);
+      res.setHeader("Cache-Control", "private, max-age=300");
+      res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
+      res.type("application/octet-stream");
+      res.sendFile(filePath);
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
   api.delete("/templates/:id", auth.requireScope("full"), async (req: AuthenticatedRequest, res) => {
     try {
       const id = paramStr(req.params.id);
@@ -325,6 +341,13 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     } catch (err) {
       res.status(statusForError(err)).json({ error: errorMessage(err) });
     }
+  });
+
+  // Real-time host notifications sent by in-guest `kernbox notify <msg>`
+  api.get("/notifications", auth.requireScope("read"), (req: AuthenticatedRequest, res) => {
+    const rawSince = typeof req.query.since === "string" ? Number.parseInt(req.query.since, 10) : 0;
+    const since = Number.isFinite(rawSince) && rawSince > 0 ? rawSince : 0;
+    res.json(vmManager.pollNotifications(req.user!.id, since));
   });
 
   // Stream base distro .erofs images (with Range support) to authenticated Browser-Compute VMs
@@ -505,10 +528,17 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       const browserGpu = typeof req.body?.browserGpu === "boolean" ? req.body.browserGpu : undefined;
       const browserAudio = typeof req.body?.browserAudio === "boolean" ? req.body.browserAudio : undefined;
       const browserCamera = typeof req.body?.browserCamera === "boolean" ? req.body.browserCamera : undefined;
+      const browserSerial = typeof req.body?.browserSerial === "boolean" ? req.body.browserSerial : undefined;
+      const browserUsb = typeof req.body?.browserUsb === "boolean" ? req.body.browserUsb : undefined;
+      const browserBluetooth = typeof req.body?.browserBluetooth === "boolean" ? req.body.browserBluetooth : undefined;
       const memoryMiB = typeof req.body?.memoryMiB === "number" ? req.body.memoryMiB : undefined;
       const cpus = typeof req.body?.cpus === "number" ? req.body.cpus : undefined;
       const network = typeof req.body?.network === "boolean" ? req.body.network : undefined;
       const egressPolicy = req.body?.egressPolicy && typeof req.body.egressPolicy === "object" ? req.body.egressPolicy : undefined;
+      const sharedMount =
+        req.body?.sharedMount === "off" || req.body?.sharedMount === "ro" || req.body?.sharedMount === "rw"
+          ? req.body.sharedMount
+          : undefined;
       const keepAlive = typeof req.body?.keepAlive === "boolean" ? req.body.keepAlive : undefined;
       const autoStartOnBoot = req.body?.autoStartOnBoot === true;
       const startupCommand = typeof req.body?.startupCommand === "string" ? req.body.startupCommand : undefined;
@@ -529,10 +559,14 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         browserGpu,
         browserAudio,
         browserCamera,
+        browserSerial,
+        browserUsb,
+        browserBluetooth,
         memoryMiB,
         cpus,
         network,
         egressPolicy,
+        sharedMount,
         keepAlive,
         autoStartOnBoot,
         startupCommand,
@@ -719,6 +753,22 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     res.json({ instance });
   });
 
+  api.get("/instances/:id/ports", auth.requireScope("read"), async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    if (!isValidInstanceId(id)) {
+      res.status(400).json({ error: "Invalid instance ID" });
+      return;
+    }
+    const meta = await storage.readMeta(req.user!.id, id);
+    if (!meta) {
+      res.status(404).json({ error: "Instance not found" });
+      return;
+    }
+    const fresh = req.query.fresh === "1" || req.query.fresh === "true";
+    const ports = await vmManager.listListeningPorts(req.user!.id, id, { fresh });
+    res.json({ ports });
+  });
+
   api.patch("/instances/:id", auth.requireScope("full"), async (req: AuthenticatedRequest, res) => {
     const id = paramStr(req.params.id);
     if (!isValidInstanceId(id)) {
@@ -737,10 +787,17 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         browserGpu: typeof req.body?.browserGpu === "boolean" ? req.body.browserGpu : undefined,
         browserAudio: typeof req.body?.browserAudio === "boolean" ? req.body.browserAudio : undefined,
         browserCamera: typeof req.body?.browserCamera === "boolean" ? req.body.browserCamera : undefined,
+        browserSerial: typeof req.body?.browserSerial === "boolean" ? req.body.browserSerial : undefined,
+        browserUsb: typeof req.body?.browserUsb === "boolean" ? req.body.browserUsb : undefined,
+        browserBluetooth: typeof req.body?.browserBluetooth === "boolean" ? req.body.browserBluetooth : undefined,
         memoryMiB: typeof req.body?.memoryMiB === "number" ? req.body.memoryMiB : undefined,
         cpus: typeof req.body?.cpus === "number" ? req.body.cpus : undefined,
         network: typeof req.body?.network === "boolean" ? req.body.network : undefined,
         egressPolicy: req.body?.egressPolicy && typeof req.body.egressPolicy === "object" ? req.body.egressPolicy : undefined,
+        sharedMount:
+          req.body?.sharedMount === "off" || req.body?.sharedMount === "ro" || req.body?.sharedMount === "rw"
+            ? req.body.sharedMount
+            : undefined,
         keepAlive: typeof req.body?.keepAlive === "boolean" ? req.body.keepAlive : undefined,
         autoStartOnBoot: typeof req.body?.autoStartOnBoot === "boolean" ? req.body.autoStartOnBoot : undefined,
         startupCommand: typeof req.body?.startupCommand === "string" ? req.body.startupCommand : undefined,
@@ -1141,6 +1198,87 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
   });
 
+  const MAX_INLINE_EDIT_BYTES = 512 * 1024; // 512 KiB
+
+  api.get("/instances/:id/files/content", auth.requireScope("read"), async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    if (!isValidInstanceId(id)) {
+      res.status(400).json({ error: "Invalid instance ID" });
+      return;
+    }
+    const meta = await storage.readMeta(req.user!.id, id);
+    if (!meta) {
+      res.status(404).json({ error: "Instance not found" });
+      return;
+    }
+    const relPath = typeof req.query.path === "string" ? req.query.path.trim() : "";
+    if (!relPath) {
+      res.status(400).json({ error: "Missing path query parameter" });
+      return;
+    }
+    try {
+      const absPath = await storage.resolveSafeWorkPath(req.user!.id, id, relPath);
+      const st = await fsp.stat(absPath);
+      if (!st.isFile()) {
+        res.status(400).json({ error: "Path is not a file" });
+        return;
+      }
+      if (st.size > MAX_INLINE_EDIT_BYTES) {
+        res.status(413).json({
+          error: `File exceeds ${MAX_INLINE_EDIT_BYTES / 1024} KiB inline editor limit — download it instead`
+        });
+        return;
+      }
+      const raw = await fsp.readFile(absPath);
+      // Reject binary files containing NUL bytes
+      if (raw.includes(0)) {
+        res.status(415).json({ error: "Binary files cannot be opened in the inline text editor" });
+        return;
+      }
+      res.json({
+        path: relPath,
+        content: raw.toString("utf8"),
+        size: raw.byteLength,
+        modifiedAt: st.mtime.toISOString()
+      });
+    } catch (err) {
+      res.status(400).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.put("/instances/:id/files/content", auth.requireScope("exec"), async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    if (!isValidInstanceId(id)) {
+      res.status(400).json({ error: "Invalid instance ID" });
+      return;
+    }
+    const meta = await storage.readMeta(req.user!.id, id);
+    if (!meta) {
+      res.status(404).json({ error: "Instance not found" });
+      return;
+    }
+    const relPath = typeof req.body?.path === "string" ? req.body.path.trim() : "";
+    const content = typeof req.body?.content === "string" ? req.body.content : null;
+    if (!relPath || relPath.endsWith("/") || content === null) {
+      res.status(400).json({ error: "Valid path and string content are required" });
+      return;
+    }
+    const bytes = Buffer.byteLength(content, "utf8");
+    if (bytes > MAX_INLINE_EDIT_BYTES) {
+      res.status(413).json({ error: `Content exceeds ${MAX_INLINE_EDIT_BYTES / 1024} KiB inline editor limit` });
+      return;
+    }
+    try {
+      const absPath = await storage.resolveSafeWorkPath(req.user!.id, id, relPath, { allowMissing: true });
+      await fsp.mkdir(path.dirname(absPath), { recursive: true });
+      await fsp.writeFile(absPath, content, "utf8");
+      const st = await fsp.stat(absPath);
+      res.json({ ok: true, path: relPath, size: bytes, modifiedAt: st.mtime.toISOString() });
+    } catch (err) {
+      res.status(400).json({ error: errorMessage(err) });
+    }
+  });
+
   api.put(
     "/instances/:id/files/upload",
     auth.requireScope("exec"),
@@ -1494,6 +1632,88 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         socket.setNoDelay(true);
       }
       const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
+
+      // 0a. Public share WebSocket passthrough (/share/:token/* -> guest 127.0.0.1:<port> via vsock)
+      const shareWsMatch = WS_SHARE_PATH_RE.exec(url.pathname);
+      if (shareWsMatch) {
+        const token = decodeURIComponent(shareWsMatch[1]);
+        const share = shares.getActiveByToken(token);
+        if (!share) {
+          socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+        const targetPath = `${shareWsMatch[2] || "/"}${url.search}`;
+        let guestSock;
+        try {
+          guestSock = await vmManager.connectToGuestPort(share.userId, share.instanceId, share.port);
+        } catch {
+          socket.write("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+        bridgeHttpUpgradeToGuest(req, socket, head, guestSock, share.port, targetPath);
+        return;
+      }
+
+      // 0b. Authenticated guest loopback preview WebSocket passthrough (/preview/:id/:port/*)
+      const previewWsMatch = WS_PREVIEW_PATH_RE.exec(url.pathname);
+      if (previewWsMatch) {
+        const origin = req.headers.origin;
+        const fetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
+        if (origin) {
+          if (origin === "null") {
+            // Allow same-origin sandboxed preview pages (CSP: sandbox), block cross-site sandboxed iframes
+            if (fetchSite === "cross-site") {
+              socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+              socket.destroy();
+              return;
+            }
+          } else if (!isAllowedOrigin(origin, req.headers.host, config.appOrigin)) {
+            socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+            socket.destroy();
+            return;
+          }
+        }
+        const user = await auth.authenticateRequest(req);
+        if (!user) {
+          socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+        const rawId = decodeURIComponent(previewWsMatch[1]);
+        const port = Number.parseInt(previewWsMatch[2], 10);
+        if (!rawId || !Number.isInteger(port) || port < 1 || port > 65535) {
+          socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+        let meta;
+        try {
+          meta = await storage.resolveInstanceMeta(user.id, rawId);
+        } catch {
+          socket.write("HTTP/1.1 409 Conflict\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+        if (!meta) {
+          socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+        const targetPath = `${previewWsMatch[3] || "/"}${url.search}`;
+        let guestSock;
+        try {
+          guestSock = await vmManager.connectToGuestPort(user.id, meta.id, port);
+        } catch {
+          socket.write("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+        bridgeHttpUpgradeToGuest(req, socket, head, guestSock, port, targetPath);
+        return;
+      }
+
       const termMatch = WS_TERM_PATH_RE.exec(url.pathname);
       const displayMatch = !termMatch ? WS_DISPLAY_PATH_RE.exec(url.pathname) : null;
       const wispMatch = !termMatch && !displayMatch ? WS_WISP_PATH_RE.exec(url.pathname) : null;
@@ -1862,6 +2082,114 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
   };
 
   return { server, port: actualPort, config, storage, secrets, shares, tokens, auth, vmManager, wisp, close };
+}
+
+/**
+ * Bridges an HTTP Upgrade (WebSocket, HMR, OpenTerminal, ttyd, code-server, Jupyter, etc.)
+ * directly to a guest loopback port over `GuestSocket`, stripping Kernbox credentials (`Cookie`/`Authorization`).
+ */
+function bridgeHttpUpgradeToGuest(
+  req: http.IncomingMessage,
+  clientSocket: Duplex,
+  head: Buffer,
+  guestSocket: GuestSocket,
+  port: number,
+  targetPath: string
+): void {
+  const safeTarget = targetPath.startsWith("/") ? targetPath : `/${targetPath}`;
+  const lines: string[] = [`${req.method || "GET"} ${safeTarget} HTTP/1.1`, `Host: 127.0.0.1:${port}`];
+  for (let i = 0; i < req.rawHeaders.length; i += 2) {
+    const name = req.rawHeaders[i];
+    const value = req.rawHeaders[i + 1];
+    const lower = name.toLowerCase();
+    // Never forward Kernbox session cookies or API tokens into guest VMs
+    if (lower === "host" || lower === "cookie" || lower === "authorization") continue;
+    // Sandboxed CSP preview pages send Origin: null; omit it so strict guest WS servers accept the upgrade
+    if (lower === "origin" && value === "null") continue;
+    lines.push(`${name}: ${value}`);
+  }
+  const upgradeHeader = Buffer.from(lines.join("\r\n") + "\r\n\r\n", "latin1");
+
+  let closed = false;
+  const writer = guestSocket.writable.getWriter();
+  const reader = guestSocket.readable.getReader();
+
+  const teardown = () => {
+    if (closed) return;
+    closed = true;
+    try {
+      reader.cancel().catch(() => {});
+    } catch {
+      // ignore
+    }
+    try {
+      writer.abort().catch(() => {});
+    } catch {
+      // ignore
+    }
+    void guestSocket.close().catch(() => {});
+    if (!clientSocket.destroyed) {
+      clientSocket.destroy();
+    }
+  };
+
+  let writeChain = (async () => {
+    await writer.write(upgradeHeader);
+    if (head.byteLength > 0) {
+      await writer.write(new Uint8Array(head.buffer, head.byteOffset, head.byteLength));
+    }
+  })();
+  writeChain.catch(() => teardown());
+
+  // Client -> Guest (serialized with backpressure)
+  clientSocket.on("data", (chunk: Buffer) => {
+    if (closed) return;
+    const copy = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
+    clientSocket.pause();
+    writeChain = writeChain
+      .then(() => writer.write(copy))
+      .then(() => {
+        if (!closed && !clientSocket.destroyed) clientSocket.resume();
+      })
+      .catch(() => teardown());
+  });
+  clientSocket.on("end", () => {
+    if (closed) return;
+    writeChain = writeChain
+      .then(() => writer.close())
+      .catch(() => teardown());
+  });
+  clientSocket.on("error", () => teardown());
+  clientSocket.on("close", () => teardown());
+
+  // Guest -> Client
+  void (async () => {
+    try {
+      while (!closed) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        if (!value || value.byteLength === 0) continue;
+        const ok = clientSocket.write(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
+        if (!ok && !closed) {
+          await new Promise<void>((resolve) => {
+            clientSocket.once("drain", resolve);
+            clientSocket.once("close", resolve);
+          });
+        }
+      }
+      if (!closed && !clientSocket.destroyed) {
+        clientSocket.end();
+      }
+    } catch {
+      teardown();
+    } finally {
+      try {
+        reader.releaseLock();
+      } catch {
+        // ignore
+      }
+    }
+  })();
 }
 
 function escapeHtmlServer(s: string): string {
