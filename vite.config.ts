@@ -7,7 +7,17 @@ export default defineConfig({
   build: {
     outDir: path.resolve(import.meta.dirname, "dist/web"),
     emptyOutDir: true,
-    sourcemap: false
+    sourcemap: false,
+    rollupOptions: {
+      output: {
+        manualChunks(id) {
+          if (id.includes("node_modules/@xterm/")) {
+            return "xterm";
+          }
+          return undefined;
+        }
+      }
+    }
   },
   server: {
     port: 5173,

@@ -1391,6 +1391,58 @@
       "creationDate": "Wed, 02 Dec 2026 20:06:00 GMT",
       "ts": "Wed, 02 Dec 2026 20:06:00 GMT",
       "publishState": "published"
+    },
+    "0.14.0": {
+      "manifest": {
+        "id": "org.kernbox.cloudronapp",
+        "title": "Kernbox",
+        "author": "Kernbox Contributors",
+        "tagline": "Multi-user personal Linux playgrounds powered by unkernel",
+        "description": "**Kernbox** gives every Cloudron user their own personal Linux playgrounds — booting real Alpine Linux, Debian 13, or BusyBox environments in under a second inside an isolated WebAssembly Linux 7.x kernel powered by [unkernel](https://github.com/pithings/unkernel).\n\n### Highlights\n\n- **Reusable Custom Templates & Blueprint Builder (Golden Images)**: Save any configured VM (`git`, `uv`, Go CLI tools, OpenTerminal, etc.) as a reusable private or Cloudron-shared template, or build golden images declaratively from a `setup.sh` recipe (with live logs, starter presets & 1-click rebuilds) — zero secrets copied, ideal for spinning up isolated multi-agent identities (`VpTechops`, `VpLegal`, `VpSecurity`) in under a second.\n- **Hybrid Compute (☁️ Server + 💻 Browser-VM with WebGL2 GPU, Audio & Camera)**: Run instances on your Cloudron server (always-on, MCP, REST `/exec`, live VM snapshots, public shares, NetBird) **or** offload 100% of CPU & RAM directly to the user's browser via `unkernel/web` (Brotli/Gzip compressed Wasm, lazy WebGL2/Vulkan/VA-API GPU, Web Audio/Mic, V4L2 Webcam, OPFS/IndexedDB persistence, and Cloudron `/work` sync).\n- **Live VM Snapshots & Instant Rollback**: Capture consistent live RAM + sparse `ext4` disk checkpoints via UI, REST API, or MCP (`kernbox_create_snapshot` / `kernbox_restore_snapshot`) and roll back in ~1–2s.\n- **Graphical Linux Desktop View (`🖥️ Desktop` via `/dev/fb0`)**: Native framebuffer display (`800×600`, `1024×640`, `1280×720`) with async dirty-rect streaming, 1:1 mouse/keyboard input, automatic keyboard layout detection (`CH`, `DE`, `US`, `FR`, `UK`), bidirectional clipboard Copy/Paste, and a 1-click Xorg + Openbox + `tint2` dark taskbar installer.\n- **Private Inter-VM Mesh, Outbound Egress Policy, Tailscale / Headscale & NetBird VPN**: Connect your own running VMs over TCP via `<name>.kernbox.local:<port>`, apply live per-instance outbound domain allow/denylists, or join **Tailscale**, **Headscale**, or **NetBird** with AES-256-GCM encrypted credentials/identities.\n- **REST API, `/exec`, OpenAPI 3.1 & Built-in MCP Server (`/mcp`)**: Scoped Personal Access Tokens (`kbx_...`) exposing 18 MCP tools (including custom templates, cloning, and live checkpoints/rollbacks) plus single-node `k3s` Kubernetes SMP kernel support.",
+        "version": "0.14.0",
+        "healthCheckPath": "/health",
+        "httpPort": 3000,
+        "manifestVersion": 2,
+        "memoryLimit": 2147483648,
+        "minBoxVersion": "10.0.0",
+        "addons": {
+          "localstorage": {},
+          "oidc": {
+            "loginRedirectUri": "/auth/callback",
+            "logoutRedirectUri": "/"
+          }
+        },
+        "tags": [
+          "linux",
+          "terminal",
+          "desktop",
+          "sandbox",
+          "playground",
+          "developer",
+          "wasm",
+          "pwa",
+          "mcp"
+        ],
+        "website": "https://github.com/patattzel/kernbox",
+        "documentationUrl": "https://github.com/patattzel/kernbox#readme",
+        "packageUrl": "https://github.com/patattzel/kernbox",
+        "packagerName": "patattzel",
+        "packagerUrl": "https://github.com/patattzel",
+        "contactEmail": "patattzel@users.noreply.github.com",
+        "iconUrl": "https://raw.githubusercontent.com/patattzel/kernbox/main/logo.png",
+        "mediaLinks": [
+          "https://raw.githubusercontent.com/patattzel/kernbox/main/docs/screenshot.png",
+          "https://raw.githubusercontent.com/patattzel/kernbox/main/docs/screenshot-templates.png",
+          "https://raw.githubusercontent.com/patattzel/kernbox/main/docs/screenshot-mobile.png",
+          "https://raw.githubusercontent.com/patattzel/kernbox/main/docs/screenshot-secrets.png"
+        ],
+        "changelog": "Added Reusable Custom Templates / Golden Images, Declarative Blueprint Builder with live logs, in-place recipe editing & 1-click rebuilds, 4 new MCP tools (18 total), upgraded unkernel to 0.3.0-261202-b033dc7 with pre-compiled WASM module caching, detachable terminal survival across live snapshots, gzip-compressed snapshots, 14 MB smaller Brotli-compressed web build, and a full Desktop & Mobile UX/UI polish.",
+        "postInstallMessage": "### Welcome to Kernbox\n\n1. Open the app URL and sign in with your **Cloudron account** (OpenID Connect is pre-configured automatically).\n2. Open **📦 Templates** in the sidebar to build a reusable golden image from a `setup.sh` recipe (e.g. `git`, `uv`, Go CLI tools, OpenTerminal) or save any configured playground via **⋯ → 📦 Save as Template** — then stamp out isolated instances in one click from **+ New**.\n3. Choose **☁️ Server** (always-on, live VM snapshots, MCP, `/exec`, NetBird, `k3s`) or **💻 Browser** (runs 100% on your device CPU & RAM with optional WebGL2 GPU, Audio & Camera and `/work` sync) when creating any playground.\n4. Enable **🖥️ Graphical Desktop (`/dev/fb0`)** in Create or Settings for a native Linux desktop tab with auto keyboard layout, clipboard copy/paste, dark `tint2` taskbar, and a 1-click Xorg + Openbox setup.\n\n### Tuning Quotas & Limits\n\nYou can customize per-user quotas (`MAX_INSTANCES_PER_USER`, `MAX_TEMPLATES_PER_USER`, `MAX_SNAPSHOTS_PER_INSTANCE`), guest RAM/CPU limits, idle auto-stop timeouts, and private network rules by editing `/app/data/env.sh` via the Cloudron File Manager and restarting the app.",
+        "dockerImage": "ghcr.io/patattzel/kernbox:0.14.0"
+      },
+      "creationDate": "Sat, 05 Dec 2026 16:36:00 GMT",
+      "ts": "Sat, 05 Dec 2026 16:36:00 GMT",
+      "publishState": "published"
     }
   }
 }

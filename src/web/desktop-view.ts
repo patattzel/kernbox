@@ -83,7 +83,7 @@ export class DesktopViewController {
 
     const modeBadge =
       inst.computeMode === "browser"
-        ? `<span class="flag-chip purple">💻 Local 60 FPS</span>${inst.browserGpu ? `<span class="flag-chip accent" title="WebGL2 / Vulkan / VA-API GPU enabled">⚡ GPU</span>` : ""}`
+        ? `<span class="flag-chip teal">💻 Local 60 FPS</span>${inst.browserGpu ? `<span class="flag-chip accent" title="WebGL2 / Vulkan / VA-API GPU enabled">⚡ GPU</span>` : ""}`
         : `<span class="flag-chip accent">☁️ Server Stream</span>`;
 
     const audioBtnHtml =

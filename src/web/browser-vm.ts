@@ -72,6 +72,7 @@ function buildMemoryFallback(targetMiB: number): number[] {
  */
 export class BrowserVmManager {
   private readonly records = new Map<string, BrowserVmRecord>();
+  private readonly kernelModuleCache = new Map<string, Promise<WebAssembly.Module>>();
   private readonly onChangeCallback: () => void;
   private readonly onNotifyCallback?: (msg: string, kind?: "info" | "success" | "error") => void;
   private unkernelVersion = "";
@@ -88,6 +89,23 @@ export class BrowserVmManager {
   private assetUrl(filename: string): string {
     const q = this.unkernelVersion ? `?v=${encodeURIComponent(this.unkernelVersion)}` : "";
     return `${window.location.origin}/unkernel/${filename}${q}`;
+  }
+
+  private getCompiledKernel(
+    uk: typeof import("unkernel/web"),
+    kernelUrl: string,
+    smp: boolean
+  ): Promise<WebAssembly.Module> {
+    const cacheKey = `${kernelUrl}|smp=${smp ? "1" : "0"}`;
+    let cached = this.kernelModuleCache.get(cacheKey);
+    if (!cached) {
+      cached = uk.loadKernelModule(kernelUrl, { smp }).catch((err) => {
+        this.kernelModuleCache.delete(cacheKey);
+        throw err;
+      });
+      this.kernelModuleCache.set(cacheKey, cached);
+    }
+    return cached;
   }
 
   getRecord(instanceId: string): BrowserVmRecord | undefined {
@@ -328,10 +346,12 @@ export class BrowserVmManager {
         const enableGpu = Boolean(inst.browserGpu);
         const hasWebGpu = typeof navigator !== "undefined" && "gpu" in navigator;
         const memoryFallbackMiB = buildMemoryFallback(inst.memoryMiB);
+        const requestedCpus = Math.max(1, Math.min(4, inst.cpus || 2));
+        const compiledKernel = await this.getCompiledKernel(uk, kernelUrl, requestedCpus > 1);
 
         const vm = await uk.createKernel({
           worker: true,
-          kernel: kernelUrl,
+          kernel: compiledKernel,
           ...(inst.distro !== "base" ? { distro: distroUrl } : {}),
           disks: [
             {
@@ -344,7 +364,7 @@ export class BrowserVmManager {
           ],
           memoryMiB: inst.memoryMiB,
           ...(memoryFallbackMiB.length > 0 ? { memoryFallbackMiB } : {}),
-          cpus: Math.max(1, Math.min(4, inst.cpus || 2)),
+          cpus: requestedCpus,
           jit: true,
           display: inst.desktop ? parseDesktopSize(inst.desktopSize) : false,
           ...(enableGpu
@@ -377,6 +397,14 @@ export class BrowserVmManager {
               }
             : undefined
         });
+
+        const stAfterBoot = vm.stats();
+        if (stAfterBoot.cpuLimit) {
+          this.onNotifyCallback?.(
+            `${inst.name}: running with ${stAfterBoot.cpus} vCPU (${stAfterBoot.cpuLimit.requested} requested — ${stAfterBoot.cpuLimit.reason})`,
+            "info"
+          );
+        }
 
         // Mount RAM-backed /work hydrated from Cloudron /app/data/.../work
         const workFs = new uk.MemoryFs();

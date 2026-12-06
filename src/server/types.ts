@@ -205,3 +205,49 @@ export interface WorkFileEntry {
   size: number;
   modifiedAt: string;
 }
+
+export interface TemplateMeta {
+  id: string;
+  ownerId: string;
+  ownerName: string;
+  name: string;
+  description: string;
+  shared: boolean;
+  distro: DistroId;
+  computeMode: ComputeMode;
+  desktop: boolean;
+  desktopSize: DesktopSizePreset;
+  browserGpu: boolean;
+  browserAudio: boolean;
+  browserCamera: boolean;
+  memoryMiB: number;
+  cpus: number;
+  network: boolean;
+  egressPolicy: InstanceEgressPolicy;
+  keepAlive: boolean;
+  startupCommand: string;
+  includeWork: boolean;
+  recipe?: string;
+  diskBytes: number;
+  createdAt: string;
+  updatedAt: string;
+  builtAt?: string;
+}
+
+export interface TemplateView extends TemplateMeta {
+  isOwner: boolean;
+}
+
+export interface TemplateBuildJob {
+  id: string;
+  ownerId: string;
+  templateId?: string;
+  name: string;
+  distro: DistroId;
+  status: "running" | "succeeded" | "failed";
+  startedAt: string;
+  finishedAt?: string;
+  exitCode?: number | null;
+  error?: string;
+  log: string;
+}

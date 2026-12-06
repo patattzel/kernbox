@@ -16,12 +16,16 @@
 
 ## Screenshots & Video Showcases
 
-- **Desktop Video Showcase (31s, 1280×800 MP4):** [`docs/showcase.mp4`](docs/showcase.mp4)
-- **Mobile PWA Video Showcase (30s, Termius-Style Portrait MP4):** [`docs/showcase-mobile.mp4`](docs/showcase-mobile.mp4)
+- **Desktop Video Showcase (22s, 1280×800 MP4):** [`docs/showcase.mp4`](docs/showcase.mp4)
+- **Mobile PWA Video Showcase (14s, Termius-Style Portrait MP4):** [`docs/showcase-mobile.mp4`](docs/showcase-mobile.mp4)
 
 ### Multi-Instance Linux Playground, Live Terminal & `/work` Files
 
 ![Kernbox Workspace with 2-vCPU Alpine Linux terminal, sidebar instance switcher, and /work Files drawer](docs/screenshot.png)
+
+### Custom Templates & Declarative Blueprint Builder (Golden Images)
+
+![Kernbox Custom Templates & Blueprint Builder modal with reusable Alpine Agent Toolkit golden image](docs/screenshot-templates.png)
 
 ### Termius-Style Mobile PWA & Encrypted Secret Vault
 
@@ -53,18 +57,20 @@
 
 ## Key Features
 
-- **Hybrid Compute (☁️ Server + 💻 Browser-VM)**: Choose per instance to run on your Cloudron server (always-on, MCP, REST `/exec`, public shares, NetBird) **or** offload 100% of CPU & RAM locally to the user's browser via `unkernel/web` (OPFS/IndexedDB persistence, HTTP Range distro streaming from Cloudron, SSRF-safe Wisp WebSocket bridge, and bidirectional `/work` sync).
+- **Reusable Custom Templates & Blueprint Builder (Golden Images)**: Save any configured instance (`git`, `uv`, Go CLI tools, OpenTerminal, etc.) via **⋯ → 📦 Save as Template** (private or shared across Cloudron users, secrets excluded) or build golden images declaratively from a `setup.sh` recipe with live streaming logs, in-place recipe editing (`✎ Edit`), automatic package-cache cleanup & 1-click rebuilds — then stamp out isolated multi-agent identities (`VpTechops`, `VpLegal`, `VpSecurity`) via the **Base OS / Custom Templates** switcher in **+ New Instance**, REST API, or MCP in under a second.
+- **Hybrid Compute (☁️ Server + 💻 Browser-VM)**: Choose per instance to run on your Cloudron server (always-on, MCP, REST `/exec`, live VM snapshots, public shares, NetBird) **or** offload 100% of CPU & RAM locally to the user's browser via `unkernel/web` (pre-compiled WASM module caching, OPFS/IndexedDB persistence, HTTP Range distro streaming from Cloudron, SSRF-safe Wisp WebSocket bridge, and bidirectional `/work` sync).
+- **Live VM Snapshots with Seamless Terminal Survival**: Capture gzip-compressed live RAM + sparse timestamp-preserved `ext4` disk checkpoints (`POST /api/instances/:id/snapshots`) and roll back in ~1–2s — with `detachable` PTY sessions automatically re-attached (`vm.attach()`) so running shells, editors, and dev servers continue seamlessly after restore.
 - **Native Graphical Linux Desktop (`🖥️ Desktop` via `/dev/fb0`)**: Enable a native framebuffer display (`800×600`, `1024×640`, `1280×720`) and 1:1 mouse/keyboard input per instance — rendering at 60 FPS directly from local `SharedArrayBuffer` in Browser-VMs or streaming compressed deflate-raw deltas over WebSocket (`WS /ws/instances/:id/display`) from Server-VMs, with a built-in 1-click Alpine/Debian Xorg + Openbox installer.
 - **Cloudron SSO & Strict Multi-User Isolation**: Uses Cloudron's native `oidc` addon (OpenID Connect with PKCE + RS256 JWKS verification). Every user has their own isolated directory under `/app/data/users/<user>/instances/`.
 - **REST API, `/exec`, OpenAPI 3.1 & Built-in MCP Server (`/mcp`)**:
   - Scoped Personal Access Tokens (`kbx_...` with `read`, `exec`, or `full` scopes, stored SHA-256 hashed in `/app/data/tokens.json`, unable to read/modify secrets or mint new tokens).
   - Synchronous `POST /api/instances/:id/exec` with `shell`, `cwd`, `autoStart`, configurable `timeoutMs`, and output truncation caps.
-  - Built-in JSON-RPC 2.0 Streamable HTTP MCP server at `POST /mcp` exposing 10 scope-filtered sandbox tools, plus OpenAPI 3.1 spec at `GET /api/openapi.json`.
+  - Built-in JSON-RPC 2.0 Streamable HTTP MCP server at `POST /mcp` exposing 18 scope-filtered sandbox, snapshot, clone & custom template tools, plus OpenAPI 3.1 spec at `GET /api/openapi.json`.
   - Address instances by either their copyable full ID (`devbox-1a2b3c4d`, shown directly in the sidebar & Settings) or their unique box name (`devbox`) across REST API, `/preview`, and MCP.
-- **Always-On, Auto-Boot & Startup Commands**: Per-instance **Keep running** (exempt from idle auto-stop), **Auto-start after Cloudron/app restart**, and an optional **Startup Command** (with 1-click `/work/boot.sh` and **Gitea Runner** presets) executed in `/work` inside a dedicated `⚡ Startup` tab.
+- **Always-On, Auto-Boot & Startup Commands**: Per-instance **Keep running** (exempt from idle auto-stop), **Auto-start after Cloudron/app restart**, and an optional **Startup Command** (with 1-click `/work/boot.sh`, **Gitea Runner**, and **☸️ k3s** presets) executed in `/work` inside a dedicated `⚡ Startup` tab.
 - **Sparse Instance Export & Chunked Import (`.kernbox.tar.gz`)**: Stream any instance (`manifest.json`, sparse-encoded `kwdata.img` OS overlay, and `/work`, intentionally excluding secrets & Tailscale credentials) as a compact `.kernbox.tar.gz` archive and re-import it via 4 MiB chunked uploads (Cloudflare 100 MB proxy-safe) with Zip-Slip and symlink escape protection.
 - **Private Port Preview & Public Share Links (`/share/<token>/`)**: Preview guest loopback HTTP ports privately over vsock or publish revocable, optionally expiring public links with strict `CSP: sandbox` (no `allow-same-origin`), `X-Robots-Tag: noindex`, cookie stripping, and Cloudflare-friendly offline pages.
-- **Multi-Core SMP & Wasm JIT Performance**: Runs each VM in its own `SharedArrayBuffer`-backed worker thread with 1–4 SMP vCPUs, runtime aarch64-to-Wasm JIT compilation, `TCP_NODELAY` zero-latency WebSockets, and Node.js V8 compile cache.
+- **Multi-Core SMP, Pre-Compiled Wasm Cache & Brotli Delivery (`unkernel 0.3.0-261202`)**: Runs each VM in its own `SharedArrayBuffer`-backed worker thread with 1–4 SMP vCPUs, cached pre-compiled UP/SMP `WebAssembly.Module` instances (`loadKernelModule`), runtime aarch64-to-Wasm JIT compilation, `TCP_NODELAY` zero-latency WebSockets, split `@xterm` vendor chunks, and pre-compressed Brotli/Gzip delivery for both `/unkernel/*` and `/assets/*`.
 - **AES-256-GCM Encrypted Secret Vault**: Per-user encrypted secrets (HKDF-SHA256 derived keys + authenticated GCM with user/scope/name AAD). Write-only UI with global secrets, per-instance overrides, and bulk `.env` paste import. Injected RAM-only as `$ENV_VAR` in shells and live read-only files at `/run/kernbox/secrets/<NAME>` — never stored in `kwdata.img`, cloned, or exported.
 - **Server-Side Persistent Storage & Backups**:
   - **OS Overlay (`kwdata.img`)**: Sparse 4 GiB `ext4` disk per instance — installed packages and dotfiles survive restarts and are included in Cloudron backups.

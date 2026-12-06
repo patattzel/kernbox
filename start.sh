@@ -1,7 +1,7 @@
 #!/bin/bash
 set -eu
 
-mkdir -p /app/data/users /app/data/cache/distros
+mkdir -p /app/data/users /app/data/templates /app/data/cache/distros
 
 if [[ ! -f /app/data/env.sh ]]; then
   cat <<'EOF' > /app/data/env.sh
@@ -11,6 +11,7 @@ if [[ ! -f /app/data/env.sh ]]; then
 # Per-user quotas
 export MAX_INSTANCES_PER_USER=12
 export MAX_RUNNING_PER_USER=3
+export MAX_TEMPLATES_PER_USER=16
 
 # Guest VM compute & memory bounds
 export MIN_MEMORY_MIB=128

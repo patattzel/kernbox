@@ -20,6 +20,8 @@ import {
   type InstanceView,
   type PublicShare,
   type SecretSummary,
+  type TemplateBuildJob,
+  type TemplateView,
   type TokenScope,
   type UserLimits,
   type WorkFileEntry
@@ -37,6 +39,57 @@ const DESKTOP_TAB_ID = "__desktop__";
 
 const K3S_STARTUP_PRESET =
   "sh -c 'if ! command -v k3s >/dev/null 2>&1; then curl -sfL https://get.k3s.io | INSTALL_K3S_SKIP_ENABLE=true sh -; fi; exec k3s server --disable=traefik --write-kubeconfig-mode=644'";
+
+interface BlueprintPreset {
+  id: string;
+  label: string;
+  name: string;
+  distro: DistroId;
+  description: string;
+  recipe: string;
+  startupCommand?: string;
+}
+
+const BLUEPRINT_PRESETS: BlueprintPreset[] = [
+  {
+    id: "agent-alpine",
+    label: "🤖 Agent Toolkit (Alpine)",
+    name: "agent-base-alpine",
+    distro: "alpine",
+    description: "git, uv, Go, Python 3, ripgrep, jq, curl, bash & OpenSSH",
+    recipe: [
+      "apk add --no-cache git curl bash jq ripgrep python3 py3-pip go openssh-client ca-certificates",
+      "curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh",
+      "git --version && uv --version && go version"
+    ].join("\n")
+  },
+  {
+    id: "agent-debian",
+    label: "🤖 Agent Toolkit (Debian)",
+    name: "agent-base-debian",
+    distro: "debian",
+    description: "Debian 13 with git, uv, Go, Python 3, ripgrep, jq & build tools",
+    recipe: [
+      "apt-get update -q",
+      "apt-get install -y --no-install-recommends git curl jq ripgrep python3 python3-venv golang-go openssh-client ca-certificates",
+      "curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh",
+      "apt-get clean",
+      "git --version && uv --version && go version"
+    ].join("\n")
+  },
+  {
+    id: "dev-node-py",
+    label: "🌐 Node + Python (Alpine)",
+    name: "dev-node-python",
+    distro: "alpine",
+    description: "git, Node.js, npm, Python 3, uv, ripgrep & jq",
+    recipe: [
+      "apk add --no-cache git curl bash jq ripgrep nodejs npm python3 ca-certificates",
+      "curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh",
+      "node -v && uv --version"
+    ].join("\n")
+  }
+];
 
 const BRAND_SVG = `<svg class="brand-icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <rect width="64" height="64" rx="14" fill="#0f172a"/>
@@ -91,6 +144,10 @@ interface AppState {
   limits: UserLimits | null;
   unkernelVersion: string;
   distros: DistroOption[];
+  templates: TemplateView[];
+  templateBuilds: TemplateBuildJob[];
+  activeBuildJob: TemplateBuildJob | null;
+  createFromTemplateId: string | null;
   instances: InstanceView[];
   selectedId: string | null;
   activeTabId: string | null;
@@ -116,6 +173,8 @@ interface AppState {
     | "reset"
     | "preview"
     | "snapshots"
+    | "templates"
+    | "save-template"
     | "rename"
     | "user-secrets"
     | "instance-secrets"
@@ -141,6 +200,10 @@ const state: AppState = {
   limits: null,
   unkernelVersion: "",
   distros: [],
+  templates: [],
+  templateBuilds: [],
+  activeBuildJob: null,
+  createFromTemplateId: null,
   instances: [],
   selectedId: localStorage.getItem("kernbox:selectedId"),
   activeTabId: null,
@@ -168,6 +231,28 @@ const state: AppState = {
   newlyCreatedToken: null,
   busyAction: null
 };
+
+let templateBuildPollTimer: number | null = null;
+function stopTemplateBuildPoll(): void {
+  if (templateBuildPollTimer !== null) {
+    window.clearInterval(templateBuildPollTimer);
+    templateBuildPollTimer = null;
+  }
+}
+
+async function refreshTemplates(): Promise<void> {
+  try {
+    const res = await api.listTemplates();
+    state.templates = res.templates;
+    state.templateBuilds = res.builds;
+    const running = res.builds.find((b) => b.status === "running");
+    if (running && (!state.activeBuildJob || state.activeBuildJob.id === running.id)) {
+      state.activeBuildJob = running;
+    }
+  } catch {
+    // ignore transient fetch errors
+  }
+}
 
 const rootEl = document.getElementById("app")!;
 let toastStackEl: HTMLDivElement | null = null;
@@ -201,11 +286,29 @@ function toast(message: string, kind: "info" | "success" | "error" = "info"): vo
   }
   const el = document.createElement("div");
   el.className = `toast ${kind}`;
-  el.textContent = message;
-  toastStackEl.appendChild(el);
-  window.setTimeout(() => {
+  el.setAttribute("role", kind === "error" ? "alert" : "status");
+  el.title = "Click to dismiss";
+  const icon = document.createElement("span");
+  icon.className = "toast-icon";
+  icon.textContent = kind === "success" ? "✓" : kind === "error" ? "!" : "ℹ";
+  const text = document.createElement("span");
+  text.textContent = message;
+  el.append(icon, text);
+  const timer = window.setTimeout(() => el.remove(), 4200);
+  el.addEventListener("click", () => {
+    window.clearTimeout(timer);
     el.remove();
-  }, 4200);
+  });
+  toastStackEl.appendChild(el);
+}
+
+function closeActiveModal(refocusTerminal = false): void {
+  if (!state.modal) return;
+  stopTemplateBuildPoll();
+  state.newlyCreatedToken = null;
+  state.modal = null;
+  renderModal();
+  if (refocusTerminal) term?.focus();
 }
 
 function escapeHtml(s: string): string {
@@ -1038,6 +1141,9 @@ async function uploadFileList(instanceId: string, files: FileList): Promise<void
 }
 
 function renderModal(): void {
+  if (state.modal !== "templates") {
+    stopTemplateBuildPoll();
+  }
   let layer = document.getElementById("modal-layer");
   if (!state.modal) {
     layer?.remove();
@@ -1053,139 +1159,224 @@ function renderModal(): void {
 
   if (state.modal === "create") {
     const limits = state.limits!;
-    let chosenDistro: DistroId = "alpine";
-    const defaultName = `playground-${state.instances.length + 1}`;
+    let chosenTemplateId: string | null =
+      state.createFromTemplateId && state.templates.some((t) => t.id === state.createFromTemplateId)
+        ? state.createFromTemplateId
+        : null;
+    state.createFromTemplateId = null;
+    const initialTpl = chosenTemplateId ? state.templates.find((t) => t.id === chosenTemplateId) ?? null : null;
+    let sourceMode: "base" | "template" = initialTpl ? "template" : "base";
+    let chosenDistro: DistroId = initialTpl ? initialTpl.distro : "alpine";
+    let chosenCompute: ComputeMode = initialTpl ? initialTpl.computeMode : "server";
+    const defaultName = initialTpl
+      ? `${initialTpl.name.slice(0, 32)}-${state.instances.length + 1}`
+      : `playground-${state.instances.length + 1}`;
     const memOptions = [128, 256, 512, 1024, 2048].filter((m) => m >= limits.minMemoryMiB && m <= limits.maxMemoryMiB);
     if (!memOptions.includes(limits.defaultMemoryMiB)) memOptions.push(limits.defaultMemoryMiB);
+    if (
+      initialTpl &&
+      !memOptions.includes(initialTpl.memoryMiB) &&
+      initialTpl.memoryMiB >= limits.minMemoryMiB &&
+      initialTpl.memoryMiB <= limits.maxMemoryMiB
+    ) {
+      memOptions.push(initialTpl.memoryMiB);
+    }
     memOptions.sort((a, b) => a - b);
     const cpuOptions = [1, 2, 4].filter((c) => c <= limits.maxCpusPerInstance);
     if (!cpuOptions.includes(limits.defaultCpus)) cpuOptions.push(limits.defaultCpus);
     cpuOptions.sort((a, b) => a - b);
+    const initialMem = initialTpl
+      ? Math.max(limits.minMemoryMiB, Math.min(limits.maxMemoryMiB, initialTpl.memoryMiB))
+      : limits.defaultMemoryMiB;
+    const initialCpus = initialTpl
+      ? Math.max(1, Math.min(limits.maxCpusPerInstance, initialTpl.cpus))
+      : limits.defaultCpus;
+
+    const templatesPanelHtml =
+      state.templates.length > 0
+        ? `<div class="distro-grid">
+             ${state.templates
+               .map(
+                 (t) => `
+               <button type="button" class="distro-card template-pick-card ${t.id === chosenTemplateId ? "selected" : ""}" data-template-id="${escapeHtml(t.id)}">
+                 <div class="distro-card-head">
+                   <span>📦 ${escapeHtml(t.name)}</span>
+                   <span class="badge badge-${t.distro}">${escapeHtml(t.distro)}${t.shared ? " · Shared" : ""}</span>
+                 </div>
+                 <div class="distro-card-desc">${escapeHtml(t.description || `Golden image (${formatBytes(t.diskBytes)})`)}${t.startupCommand ? " · ⚡ startup" : ""}</div>
+               </button>`
+               )
+               .join("")}
+           </div>
+           <label class="checkbox-row" id="new-tpl-work-wrap" style="margin-top:8px;display:${initialTpl?.includeWork ? "flex" : "none"};">
+             <input type="checkbox" id="new-tpl-include-work" checked />
+             <span>Copy template's <code>/work</code> skeleton files</span>
+           </label>
+           <div style="display:flex;justify-content:flex-end;margin-top:6px;">
+             <button type="button" class="btn btn-sm btn-ghost" id="new-open-templates">Manage / Build Templates →</button>
+           </div>`
+        : `<div class="template-empty">
+             <div style="margin-bottom:8px;">No custom templates yet. Build a reusable golden image with <code>git</code>, <code>uv</code>, Go CLI tools, or OpenTerminal — or save any configured instance as a template.</div>
+             <button type="button" class="btn btn-sm btn-primary" id="new-open-templates">📦 Open Blueprint Builder</button>
+           </div>`;
+
+    const advOpen = Boolean(initialTpl && (initialTpl.keepAlive || initialTpl.startupCommand));
 
     layer.innerHTML = `
       <div class="modal-backdrop" id="modal-backdrop">
-        <div class="modal">
-          <h3>Create Linux Playground</h3>
+        <div class="modal modal-flex">
+          <div class="modal-head">
+            <div class="modal-head-title">
+              <h3>Create Linux Playground</h3>
+            </div>
+            <button type="button" class="btn-icon" id="modal-close-x" aria-label="Close">✕</button>
+          </div>
           <form id="create-form">
-            <div class="field">
-              <label for="new-name">Instance Name</label>
-              <input id="new-name" class="input" type="text" required maxlength="48" value="${escapeHtml(defaultName)}" placeholder="e.g. python-lab" />
-            </div>
-            <div class="field">
-              <label>Distribution</label>
-              <div class="distro-grid">
-                ${state.distros
-                  .map(
-                    (d) => `
-                  <button type="button" class="distro-card ${d.id === chosenDistro ? "selected" : ""}" data-distro="${d.id}">
-                    <div class="distro-card-head">
-                      <span>${escapeHtml(d.label)}</span>
-                      <span class="badge ${d.cached ? "badge-base" : "badge-muted"}">${d.cached ? "Ready" : "Downloads on boot"}</span>
-                    </div>
-                    <div class="distro-card-desc">${escapeHtml(d.description)}</div>
-                  </button>`
-                  )
-                  .join("")}
-              </div>
-            </div>
-            <div class="field">
-              <label>Compute Runtime</label>
-              <div class="runtime-grid">
-                <button type="button" class="runtime-card selected" data-compute="server">
-                  <div class="runtime-card-head">
-                    <span>☁️ Server</span>
-                    <span class="badge badge-alpine">Cloudron</span>
-                  </div>
-                  <div class="runtime-card-desc">Always-on, MCP, REST /exec, public shares, NetBird &amp; auto-backups</div>
-                </button>
-                <button type="button" class="runtime-card" data-compute="browser">
-                  <div class="runtime-card-head">
-                    <span>💻 Browser</span>
-                    <span class="badge ${isBrowserComputeSupported().ok ? "badge-debian" : "badge-muted"}">${isBrowserComputeSupported().ok ? "Local CPU" : "Chrome / Firefox"}</span>
-                  </div>
-                  <div class="runtime-card-desc">${isBrowserComputeSupported().ok ? "0% server load, local 60 FPS desktop, OPFS storage &amp; /work sync" : "Needs WebAssembly JSPI (Chrome 137+ / Firefox 139+; not Safari yet)"}</div>
-                </button>
-              </div>
-            </div>
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+            <div class="modal-scroll">
               <div class="field">
-                <label for="new-mem">Guest Memory (RAM)</label>
-                <select id="new-mem" class="input">
-                  ${memOptions
-                    .map(
-                      (m) =>
-                        `<option value="${m}" ${m === limits.defaultMemoryMiB ? "selected" : ""}>${m} MiB</option>`
-                    )
-                    .join("")}
-                </select>
+                <label for="new-name">Instance Name</label>
+                <input id="new-name" class="input" type="text" required maxlength="48" value="${escapeHtml(defaultName)}" placeholder="e.g. VpTechops or python-lab" />
               </div>
+
               <div class="field">
-                <label for="new-cpus">vCPUs (SMP)</label>
-                <select id="new-cpus" class="input">
-                  ${cpuOptions
-                    .map(
-                      (c) =>
-                        `<option value="${c}" ${c === limits.defaultCpus ? "selected" : ""}>${c} ${c === 1 ? "CPU" : "CPUs"}</option>`
-                    )
-                    .join("")}
-                </select>
-              </div>
-            </div>
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin:4px 0 8px;">
-              <label class="checkbox-row" style="margin:0;">
-                <input type="checkbox" id="new-desktop" />
-                <span>🖥️ Enable Graphical Desktop (<code>/dev/fb0</code> + mouse/keyboard)</span>
-              </label>
-              <select id="new-desktop-size" class="input" style="width:auto;padding:4px 8px;font-size:12px;">
-                <option value="800x600">800×600</option>
-                <option value="1024x640" selected>1024×640</option>
-                <option value="1280x720">1280×720</option>
-              </select>
-            </div>
-            <label class="checkbox-row">
-              <input type="checkbox" id="new-net" checked />
-              <span>Enable internet access (via SSRF-safe proxy)</span>
-            </label>
-            <div id="new-browser-only-opts" style="display:none;margin:6px 0 8px;padding:8px 10px;border-radius:8px;background:var(--bg-root);border:1px solid var(--border);">
-              <div style="font-size:11.5px;font-weight:600;color:var(--text-secondary);margin-bottom:4px;">💻 Browser Hardware &amp; Media (loaded lazily on demand)</div>
-              <label class="checkbox-row" style="margin:3px 0;">
-                <input type="checkbox" id="new-browser-gpu" />
-                <span>⚡ WebGL2 GPU / Vulkan (WebGPU) / VA-API video</span>
-              </label>
-              <label class="checkbox-row" style="margin:3px 0;">
-                <input type="checkbox" id="new-browser-audio" checked />
-                <span>🔊 Sound Card (Web Audio playback &amp; microphone)</span>
-              </label>
-              <label class="checkbox-row" style="margin:3px 0;">
-                <input type="checkbox" id="new-browser-camera" />
-                <span>📷 V4L2 Webcam (<code>/dev/video0</code>, prompted on use)</span>
-              </label>
-            </div>
-            <div id="new-server-only-opts">
-              <label class="checkbox-row">
-                <input type="checkbox" id="new-keepalive" />
-                <span>Keep running (never auto-stop while idle)</span>
-              </label>
-              <label class="checkbox-row">
-                <input type="checkbox" id="new-autostart-boot" />
-                <span>Auto-start after app / Cloudron restart</span>
-              </label>
-              <div class="field" style="margin-top:8px;">
-                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px;flex-wrap:wrap;">
-                  <label for="new-startup-cmd" style="margin:0;">Startup Command (optional)</label>
-                  <div style="display:flex;gap:4px;flex-wrap:wrap;">
-                    <button type="button" class="btn btn-sm" id="new-preset-bootsh" title="Run /work/boot.sh">/work/boot.sh</button>
-                    <button type="button" class="btn btn-sm" id="new-preset-runner" title="Start Gitea act_runner">Gitea Runner</button>
-                    <button type="button" class="btn btn-sm" id="new-preset-k3s" title="Single-node k3s Kubernetes cluster (needs 2+ vCPUs &amp; >=1024 MiB RAM)">☸️ k3s</button>
+                <label>Image Source</label>
+                <div class="seg-tabs" role="tablist">
+                  <button type="button" class="seg-tab ${sourceMode === "base" ? "active" : ""}" id="src-tab-base" role="tab" aria-selected="${sourceMode === "base"}">
+                    💿 Base OS
+                  </button>
+                  <button type="button" class="seg-tab ${sourceMode === "template" ? "active" : ""}" id="src-tab-template" role="tab" aria-selected="${sourceMode === "template"}">
+                    📦 Custom Templates${state.templates.length > 0 ? ` (${state.templates.length})` : ""}
+                  </button>
+                </div>
+
+                <div id="src-panel-base" style="display:${sourceMode === "base" ? "block" : "none"};">
+                  <div class="distro-grid">
+                    ${state.distros
+                      .map(
+                        (d) => `
+                      <button type="button" class="distro-card base-distro-card ${!chosenTemplateId && d.id === chosenDistro ? "selected" : ""}" data-distro="${d.id}">
+                        <div class="distro-card-head">
+                          <span>${escapeHtml(d.label)}</span>
+                          <span class="badge ${d.cached ? "badge-base" : "badge-muted"}">${d.cached ? "Ready" : "Downloads on boot"}</span>
+                        </div>
+                        <div class="distro-card-desc">${escapeHtml(d.description)}</div>
+                      </button>`
+                      )
+                      .join("")}
                   </div>
                 </div>
-                <textarea id="new-startup-cmd" class="input" rows="2" placeholder="e.g. sh /work/boot.sh" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false"></textarea>
+
+                <div id="src-panel-template" style="display:${sourceMode === "template" ? "block" : "none"};">
+                  ${templatesPanelHtml}
+                </div>
               </div>
+
+              <div class="field">
+                <label>Compute Runtime</label>
+                <div class="runtime-grid">
+                  <button type="button" class="runtime-card ${chosenCompute === "server" ? "selected" : ""}" data-compute="server">
+                    <div class="runtime-card-head">
+                      <span>☁️ Server</span>
+                      <span class="badge badge-alpine">Cloudron</span>
+                    </div>
+                    <div class="runtime-card-desc">Always-on, MCP, REST /exec, public shares, NetBird &amp; backups</div>
+                  </button>
+                  <button type="button" class="runtime-card ${chosenCompute === "browser" ? "selected" : ""}" data-compute="browser">
+                    <div class="runtime-card-head">
+                      <span>💻 Browser</span>
+                      <span class="badge ${isBrowserComputeSupported().ok ? "badge-teal" : "badge-muted"}">${isBrowserComputeSupported().ok ? "Local CPU" : "Chrome / Firefox"}</span>
+                    </div>
+                    <div class="runtime-card-desc">${isBrowserComputeSupported().ok ? "0% server load, local 60 FPS desktop, OPFS &amp; /work sync" : "Needs WebAssembly JSPI (Chrome 137+ / Firefox 139+)"}</div>
+                  </button>
+                </div>
+              </div>
+
+              <div class="form-grid-2">
+                <div class="field">
+                  <label for="new-mem">Guest Memory (RAM)</label>
+                  <select id="new-mem" class="input">
+                    ${memOptions
+                      .map((m) => `<option value="${m}" ${m === initialMem ? "selected" : ""}>${m} MiB</option>`)
+                      .join("")}
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="new-cpus">vCPUs (SMP)</label>
+                  <select id="new-cpus" class="input">
+                    ${cpuOptions
+                      .map(
+                        (c) =>
+                          `<option value="${c}" ${c === initialCpus ? "selected" : ""}>${c} ${c === 1 ? "CPU" : "CPUs"}</option>`
+                      )
+                      .join("")}
+                  </select>
+                </div>
+              </div>
+
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin:2px 0 6px;flex-wrap:wrap;">
+                <label class="checkbox-row" style="margin:0;">
+                  <input type="checkbox" id="new-desktop" ${initialTpl?.desktop ? "checked" : ""} />
+                  <span>🖥️ Graphical Desktop (<code>/dev/fb0</code>)</span>
+                </label>
+                <select id="new-desktop-size" class="input" style="width:auto;padding:4px 8px;font-size:12px;">
+                  <option value="800x600" ${initialTpl?.desktopSize === "800x600" ? "selected" : ""}>800×600</option>
+                  <option value="1024x640" ${!initialTpl || initialTpl.desktopSize === "1024x640" ? "selected" : ""}>1024×640</option>
+                  <option value="1280x720" ${initialTpl?.desktopSize === "1280x720" ? "selected" : ""}>1280×720</option>
+                </select>
+              </div>
+              <label class="checkbox-row">
+                <input type="checkbox" id="new-net" ${initialTpl ? (initialTpl.network ? "checked" : "") : "checked"} />
+                <span>Enable internet access (SSRF-safe proxy)</span>
+              </label>
+
+              <div id="new-browser-only-opts" style="display:${chosenCompute === "browser" ? "block" : "none"};margin:8px 0;padding:10px 12px;border-radius:9px;background:var(--bg-root);border:1px solid var(--border);">
+                <div style="font-size:11.5px;font-weight:600;color:var(--text-secondary);margin-bottom:4px;">💻 Browser Hardware &amp; Media (loaded on demand)</div>
+                <label class="checkbox-row" style="margin:4px 0;">
+                  <input type="checkbox" id="new-browser-gpu" ${initialTpl?.browserGpu ? "checked" : ""} />
+                  <span>⚡ WebGL2 GPU / Vulkan (WebGPU) / VA-API video</span>
+                </label>
+                <label class="checkbox-row" style="margin:4px 0;">
+                  <input type="checkbox" id="new-browser-audio" ${initialTpl ? (initialTpl.browserAudio ? "checked" : "") : "checked"} />
+                  <span>🔊 Sound Card (Web Audio playback &amp; microphone)</span>
+                </label>
+                <label class="checkbox-row" style="margin:4px 0;">
+                  <input type="checkbox" id="new-browser-camera" ${initialTpl?.browserCamera ? "checked" : ""} />
+                  <span>📷 V4L2 Webcam (<code>/dev/video0</code>, prompted on use)</span>
+                </label>
+              </div>
+
+              <div id="new-server-only-opts" style="display:${chosenCompute === "browser" ? "none" : "block"};">
+                <details class="collapsible-section" id="new-adv-details" ${advOpen ? "open" : ""}>
+                  <summary>⚙ Advanced: Keep-Alive, Auto-Boot &amp; Startup Command</summary>
+                  <div class="collapsible-body">
+                    <label class="checkbox-row">
+                      <input type="checkbox" id="new-keepalive" ${initialTpl?.keepAlive ? "checked" : ""} />
+                      <span>Keep running (never auto-stop while idle)</span>
+                    </label>
+                    <label class="checkbox-row">
+                      <input type="checkbox" id="new-autostart-boot" />
+                      <span>Auto-start after app / Cloudron restart</span>
+                    </label>
+                    <div class="field" style="margin-top:8px;margin-bottom:0;">
+                      <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px;flex-wrap:wrap;">
+                        <label for="new-startup-cmd" style="margin:0;">Startup Command (optional)</label>
+                        <div style="display:flex;gap:4px;flex-wrap:wrap;">
+                          <button type="button" class="btn btn-sm" id="new-preset-bootsh" title="Run /work/boot.sh">/work/boot.sh</button>
+                          <button type="button" class="btn btn-sm" id="new-preset-runner" title="Start Gitea act_runner">Gitea Runner</button>
+                          <button type="button" class="btn btn-sm" id="new-preset-k3s" title="Single-node k3s Kubernetes cluster (needs 2+ vCPUs &amp; >=1024 MiB RAM)">☸️ k3s</button>
+                        </div>
+                      </div>
+                      <textarea id="new-startup-cmd" class="input" rows="2" placeholder="e.g. sh /work/boot.sh" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false">${escapeHtml(initialTpl?.startupCommand || "")}</textarea>
+                    </div>
+                  </div>
+                </details>
+              </div>
+
+              <label class="checkbox-row" style="margin-top:12px;">
+                <input type="checkbox" id="new-autostart" checked />
+                <span>Start instance immediately</span>
+              </label>
             </div>
-            <label class="checkbox-row">
-              <input type="checkbox" id="new-autostart" checked />
-              <span>Start instance immediately</span>
-            </label>
             <div class="modal-actions">
               <button type="button" class="btn" id="modal-cancel">Cancel</button>
               <button type="submit" class="btn btn-primary" id="create-submit">Create Instance</button>
@@ -1195,16 +1386,75 @@ function renderModal(): void {
       </div>
     `;
 
-    let chosenCompute: ComputeMode = "server";
+    const syncRuntimeVisibility = () => {
+      layer!.querySelectorAll<HTMLButtonElement>(".runtime-card").forEach((c) => {
+        c.classList.toggle("selected", c.dataset.compute === chosenCompute);
+      });
+      const srvOnly = document.getElementById("new-server-only-opts");
+      if (srvOnly) srvOnly.style.display = chosenCompute === "browser" ? "none" : "block";
+      const brwOnly = document.getElementById("new-browser-only-opts");
+      if (brwOnly) brwOnly.style.display = chosenCompute === "browser" ? "block" : "none";
+    };
+
+    const applyTemplateSelection = (tpl: TemplateView, cardEl?: HTMLElement | null) => {
+      chosenTemplateId = tpl.id;
+      chosenDistro = tpl.distro;
+      chosenCompute = tpl.computeMode;
+      layer!.querySelectorAll(".template-pick-card").forEach((c) => c.classList.remove("selected"));
+      cardEl?.classList.add("selected");
+      syncRuntimeVisibility();
+      const memSel = document.getElementById("new-mem") as HTMLSelectElement | null;
+      if (memSel) {
+        const targetMem = memOptions.find((m) => m >= tpl.memoryMiB) ?? memOptions[memOptions.length - 1];
+        if (targetMem) memSel.value = String(targetMem);
+      }
+      const cpuSel = document.getElementById("new-cpus") as HTMLSelectElement | null;
+      if (cpuSel) {
+        const targetCpu = cpuOptions.find((c) => c >= tpl.cpus) ?? cpuOptions[cpuOptions.length - 1];
+        if (targetCpu) cpuSel.value = String(targetCpu);
+      }
+      (document.getElementById("new-desktop") as HTMLInputElement).checked = tpl.desktop;
+      (document.getElementById("new-desktop-size") as HTMLSelectElement).value = tpl.desktopSize;
+      (document.getElementById("new-net") as HTMLInputElement).checked = tpl.network;
+      (document.getElementById("new-keepalive") as HTMLInputElement).checked = tpl.keepAlive;
+      (document.getElementById("new-startup-cmd") as HTMLTextAreaElement).value = tpl.startupCommand || "";
+      const workWrap = document.getElementById("new-tpl-work-wrap");
+      if (workWrap) workWrap.style.display = tpl.includeWork ? "flex" : "none";
+      const advDet = document.getElementById("new-adv-details") as HTMLDetailsElement | null;
+      if (advDet && (tpl.keepAlive || tpl.startupCommand)) advDet.open = true;
+    };
+
+    const setSourceMode = (mode: "base" | "template") => {
+      sourceMode = mode;
+      const tabBase = document.getElementById("src-tab-base");
+      const tabTpl = document.getElementById("src-tab-template");
+      const panelBase = document.getElementById("src-panel-base");
+      const panelTpl = document.getElementById("src-panel-template");
+      tabBase?.classList.toggle("active", mode === "base");
+      tabBase?.setAttribute("aria-selected", String(mode === "base"));
+      tabTpl?.classList.toggle("active", mode === "template");
+      tabTpl?.setAttribute("aria-selected", String(mode === "template"));
+      if (panelBase) panelBase.style.display = mode === "base" ? "block" : "none";
+      if (panelTpl) panelTpl.style.display = mode === "template" ? "block" : "none";
+      if (mode === "base") {
+        chosenTemplateId = null;
+        layer!.querySelectorAll<HTMLButtonElement>(".base-distro-card").forEach((c) => {
+          c.classList.toggle("selected", c.dataset.distro === chosenDistro);
+        });
+      } else if (state.templates.length > 0 && !chosenTemplateId) {
+        const firstCard = layer!.querySelector<HTMLButtonElement>(".template-pick-card");
+        const firstTpl = state.templates[0];
+        if (firstTpl) applyTemplateSelection(firstTpl, firstCard);
+      }
+    };
+
+    layer.querySelector("#src-tab-base")?.addEventListener("click", () => setSourceMode("base"));
+    layer.querySelector("#src-tab-template")?.addEventListener("click", () => setSourceMode("template"));
+
     layer.querySelectorAll<HTMLButtonElement>(".runtime-card").forEach((card) => {
       card.addEventListener("click", () => {
         chosenCompute = (card.dataset.compute as ComputeMode) || "server";
-        layer!.querySelectorAll(".runtime-card").forEach((c) => c.classList.remove("selected"));
-        card.classList.add("selected");
-        const srvOnly = document.getElementById("new-server-only-opts");
-        if (srvOnly) srvOnly.style.display = chosenCompute === "browser" ? "none" : "block";
-        const brwOnly = document.getElementById("new-browser-only-opts");
-        if (brwOnly) brwOnly.style.display = chosenCompute === "browser" ? "block" : "none";
+        syncRuntimeVisibility();
       });
     });
 
@@ -1219,10 +1469,20 @@ function renderModal(): void {
       }
     };
 
-    layer.querySelectorAll<HTMLButtonElement>(".distro-card").forEach((card) => {
+    layer.querySelectorAll<HTMLButtonElement>(".template-pick-card").forEach((card) => {
       card.addEventListener("click", () => {
+        const tid = card.dataset.templateId || null;
+        const tpl = state.templates.find((t) => t.id === tid);
+        if (!tpl) return;
+        applyTemplateSelection(tpl, card);
+      });
+    });
+
+    layer.querySelectorAll<HTMLButtonElement>(".base-distro-card").forEach((card) => {
+      card.addEventListener("click", () => {
+        chosenTemplateId = null;
         chosenDistro = card.dataset.distro as DistroId;
-        layer!.querySelectorAll(".distro-card").forEach((c) => c.classList.remove("selected"));
+        layer!.querySelectorAll(".base-distro-card").forEach((c) => c.classList.remove("selected"));
         card.classList.add("selected");
         const gpuCb = document.getElementById("new-browser-gpu") as HTMLInputElement | null;
         if (gpuCb && chosenDistro === "debian") gpuCb.checked = true;
@@ -1230,10 +1490,14 @@ function renderModal(): void {
       });
     });
 
-    layer.querySelector("#modal-cancel")?.addEventListener("click", () => {
-      state.modal = null;
+    layer.querySelector("#new-open-templates")?.addEventListener("click", async () => {
+      await refreshTemplates();
+      state.modal = "templates";
       renderModal();
     });
+
+    layer.querySelector("#modal-cancel")?.addEventListener("click", () => closeActiveModal());
+    layer.querySelector("#modal-close-x")?.addEventListener("click", () => closeActiveModal());
 
     layer.querySelector("#new-desktop")?.addEventListener("change", () => {
       ensureDesktopMem();
@@ -1264,6 +1528,10 @@ function renderModal(): void {
 
     layer.querySelector("#create-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
+      if (sourceMode === "template" && !chosenTemplateId) {
+        toast("Select a custom template or switch to Base OS.", "error");
+        return;
+      }
       const submitBtn = document.getElementById("create-submit") as HTMLButtonElement;
       const name = (document.getElementById("new-name") as HTMLInputElement).value.trim();
       const memoryMiB = Number((document.getElementById("new-mem") as HTMLSelectElement).value);
@@ -1278,6 +1546,8 @@ function renderModal(): void {
       const autoStartOnBoot = chosenCompute === "server" && (document.getElementById("new-autostart-boot") as HTMLInputElement).checked;
       const startupCommand = chosenCompute === "server" ? (document.getElementById("new-startup-cmd") as HTMLTextAreaElement).value.trim() : "";
       const autoStart = (document.getElementById("new-autostart") as HTMLInputElement).checked;
+      const includeTemplateWork =
+        (document.getElementById("new-tpl-include-work") as HTMLInputElement | null)?.checked ?? true;
 
       submitBtn.disabled = true;
       submitBtn.textContent = autoStart ? "Creating & booting..." : "Creating...";
@@ -1285,6 +1555,7 @@ function renderModal(): void {
         const { instance } = await api.createInstance({
           name,
           distro: chosenDistro,
+          ...(sourceMode === "template" && chosenTemplateId ? { templateId: chosenTemplateId, includeTemplateWork } : {}),
           computeMode: chosenCompute,
           desktop,
           desktopSize,
@@ -1309,7 +1580,7 @@ function renderModal(): void {
         if (chosenCompute === "browser" && autoStart) {
           await handleStart(instance.id);
         } else {
-          toast(`Created "${instance.name}"`, "success");
+          toast(`Created "${instance.name}"${sourceMode === "template" && chosenTemplateId ? " from template" : ""}`, "success");
         }
       } catch (err) {
         toast(err instanceof Error ? err.message : String(err), "error");
@@ -1563,242 +1834,250 @@ function renderModal(): void {
 
     layer.innerHTML = `
       <div class="modal-backdrop" id="modal-backdrop">
-        <div class="modal">
-          <h3>Instance Settings</h3>
-          <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:12px;">
-            <div class="field" style="margin:0;">
-              <label>Instance ID (API &amp; MCP)</label>
-              <div style="display:flex;gap:4px;align-items:center;">
-                <input id="settings-instance-id" class="input" type="text" readonly value="${escapeHtml(inst.id)}" style="font-family:var(--font-mono);font-size:11.5px;color:var(--text-secondary);" />
-                <button type="button" class="btn btn-sm" id="copy-settings-id">Copy</button>
-              </div>
+        <div class="modal modal-flex">
+          <div class="modal-head">
+            <div class="modal-head-title">
+              <h3>Instance Settings</h3>
+              <span class="badge badge-${inst.distro}">${escapeHtml(inst.distro)}</span>
             </div>
-            <div class="field" style="margin:0;">
-              <label>Private Mesh DNS (VM-to-VM)</label>
-              <div style="display:flex;gap:4px;align-items:center;">
-                <input id="settings-mesh-host" class="input" type="text" readonly value="${escapeHtml(inst.meshHostname)}" style="font-family:var(--font-mono);font-size:11.5px;color:var(--accent);" />
-                <button type="button" class="btn btn-sm" id="copy-mesh-host">Copy</button>
-              </div>
-            </div>
+            <button type="button" class="btn-icon" id="modal-close-x" aria-label="Close">✕</button>
           </div>
           <form id="rename-form">
-            <div class="field">
-              <label for="edit-name">Instance Name</label>
-              <input id="edit-name" class="input" type="text" required maxlength="48" value="${escapeHtml(inst.name)}" />
-            </div>
-            <div class="field">
-              <label>Compute Runtime (applies on next start)</label>
-              <div class="runtime-grid">
-                <button type="button" class="runtime-card ${inst.computeMode !== "browser" ? "selected" : ""}" data-edit-compute="server">
-                  <div class="runtime-card-head">
-                    <span>☁️ Server</span>
-                    <span class="badge badge-alpine">Cloudron</span>
+            <div class="modal-scroll">
+              <div class="form-grid-2" style="margin-bottom:12px;">
+                <div class="field" style="margin:0;">
+                  <label>Instance ID (API &amp; MCP)</label>
+                  <div style="display:flex;gap:4px;align-items:center;">
+                    <input id="settings-instance-id" class="input" type="text" readonly value="${escapeHtml(inst.id)}" style="font-family:var(--font-mono);font-size:11.5px;color:var(--text-secondary);" />
+                    <button type="button" class="btn btn-sm" id="copy-settings-id">Copy</button>
                   </div>
-                  <div class="runtime-card-desc">Always-on, MCP, /exec, Shares, NetBird</div>
-                </button>
-                <button type="button" class="runtime-card ${inst.computeMode === "browser" ? "selected" : ""}" data-edit-compute="browser">
-                  <div class="runtime-card-head">
-                    <span>💻 Browser</span>
-                    <span class="badge ${isBrowserComputeSupported().ok ? "badge-debian" : "badge-muted"}">${isBrowserComputeSupported().ok ? "Local CPU" : "Chrome / Firefox"}</span>
+                </div>
+                <div class="field" style="margin:0;">
+                  <label>Private Mesh DNS (VM-to-VM)</label>
+                  <div style="display:flex;gap:4px;align-items:center;">
+                    <input id="settings-mesh-host" class="input" type="text" readonly value="${escapeHtml(inst.meshHostname)}" style="font-family:var(--font-mono);font-size:11.5px;color:var(--accent);" />
+                    <button type="button" class="btn btn-sm" id="copy-mesh-host">Copy</button>
                   </div>
-                  <div class="runtime-card-desc">${isBrowserComputeSupported().ok ? "0% server load, local 60 FPS desktop" : "Needs JSPI (Chrome / Firefox; not Safari yet)"}</div>
-                </button>
-              </div>
-            </div>
-            <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
-              <div class="field">
-                <label for="edit-mem">Guest Memory (RAM)</label>
-                <select id="edit-mem" class="input">
-                  ${memOptions.map((m) => `<option value="${m}" ${m === inst.memoryMiB ? "selected" : ""}>${m} MiB</option>`).join("")}
-                </select>
-              </div>
-              <div class="field">
-                <label for="edit-cpus">vCPUs (SMP)</label>
-                <select id="edit-cpus" class="input">
-                  ${cpuOptions.map((c) => `<option value="${c}" ${c === inst.cpus ? "selected" : ""}>${c} ${c === 1 ? "CPU" : "CPUs"}</option>`).join("")}
-                </select>
-              </div>
-            </div>
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin:4px 0 8px;">
-              <label class="checkbox-row" style="margin:0;">
-                <input type="checkbox" id="edit-desktop" ${inst.desktop ? "checked" : ""} />
-                <span>🖥️ Enable Graphical Desktop (<code>/dev/fb0</code> + mouse/keyboard)</span>
-              </label>
-              <select id="edit-desktop-size" class="input" style="width:auto;padding:4px 8px;font-size:12px;">
-                <option value="800x600" ${inst.desktopSize === "800x600" ? "selected" : ""}>800×600</option>
-                <option value="1024x640" ${inst.desktopSize === "1024x640" || !inst.desktopSize ? "selected" : ""}>1024×640</option>
-                <option value="1280x720" ${inst.desktopSize === "1280x720" ? "selected" : ""}>1280×720</option>
-              </select>
-            </div>
-            <label class="checkbox-row">
-              <input type="checkbox" id="edit-net" ${inst.network ? "checked" : ""} />
-              <span>Enable internet access (RAM/CPU/net/desktop changes apply on next start)</span>
-            </label>
-            <div id="edit-browser-only-opts" style="display:${inst.computeMode === "browser" ? "block" : "none"};margin:6px 0 8px;padding:8px 10px;border-radius:8px;background:var(--bg-root);border:1px solid var(--border);">
-              <div style="font-size:11.5px;font-weight:600;color:var(--text-secondary);margin-bottom:4px;">💻 Browser Hardware &amp; Media (applies on next start)</div>
-              <label class="checkbox-row" style="margin:3px 0;">
-                <input type="checkbox" id="edit-browser-gpu" ${inst.browserGpu ? "checked" : ""} />
-                <span>⚡ WebGL2 GPU / Vulkan (WebGPU) / VA-API video</span>
-              </label>
-              <label class="checkbox-row" style="margin:3px 0;">
-                <input type="checkbox" id="edit-browser-audio" ${inst.browserAudio ? "checked" : ""} />
-                <span>🔊 Sound Card (Web Audio playback &amp; microphone)</span>
-              </label>
-              <label class="checkbox-row" style="margin:3px 0;">
-                <input type="checkbox" id="edit-browser-camera" ${inst.browserCamera ? "checked" : ""} />
-                <span>📷 V4L2 Webcam (<code>/dev/video0</code>, prompted on use)</span>
-              </label>
-            </div>
-            <label class="checkbox-row">
-              <input type="checkbox" id="edit-keepalive" ${inst.keepAlive ? "checked" : ""} />
-              <span>Keep running — never auto-stop while idle${limits.idleTimeoutMinutes > 0 ? ` (default: ${limits.idleTimeoutMinutes}m)` : ""}</span>
-            </label>
-            <label class="checkbox-row">
-              <input type="checkbox" id="edit-autostart-boot" ${inst.autoStartOnBoot ? "checked" : ""} />
-              <span>Auto-start automatically after app / Cloudron restart</span>
-            </label>
-            <div class="field" style="margin-top:10px;">
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px;flex-wrap:wrap;">
-                <label for="edit-startup-cmd" style="margin:0;">Startup Command (runs on VM boot)</label>
-                <div style="display:flex;gap:4px;flex-wrap:wrap;">
-                  <button type="button" class="btn btn-sm" id="edit-preset-bootsh" title="Run /work/boot.sh">/work/boot.sh</button>
-                  <button type="button" class="btn btn-sm" id="edit-preset-runner" title="Start Gitea act_runner">Gitea Runner</button>
-                  <button type="button" class="btn btn-sm" id="edit-preset-k3s" title="Single-node k3s Kubernetes cluster (needs 2+ vCPUs &amp; >=1024 MiB RAM)">☸️ k3s</button>
                 </div>
               </div>
-              <textarea id="edit-startup-cmd" class="input" rows="2" placeholder="e.g. sh /work/boot.sh or cd /work/runner && ./act_runner daemon" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false">${escapeHtml(inst.startupCommand || "")}</textarea>
-              <div style="font-size:11.5px;color:var(--text-muted);margin-top:4px;">
-                Runs in <code>/work</code> inside a dedicated <strong>⚡ Startup</strong> tab on every start &amp; auto-boot.
+              <div class="field">
+                <label for="edit-name">Instance Name</label>
+                <input id="edit-name" class="input" type="text" required maxlength="48" value="${escapeHtml(inst.name)}" />
               </div>
-            </div>
-            <details style="margin-top:12px;border-top:1px solid var(--border);padding-top:10px;" ${inst.egressPolicy && inst.egressPolicy.mode !== "allow-all" ? "open" : ""}>
-              <summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--text-secondary);">🛡️ Outbound Domain Egress Policy${inst.egressPolicy && inst.egressPolicy.mode !== "allow-all" ? ` (${escapeHtml(inst.egressPolicy.mode)} · ${inst.egressPolicy.domains.length})` : ""}</summary>
-              <div style="margin-top:8px;">
-                <div class="field" style="margin-bottom:8px;">
-                  <label for="edit-egress-mode">Filter Mode (takes effect live — no reboot needed)</label>
-                  <select id="edit-egress-mode" class="input">
-                    <option value="allow-all" ${!inst.egressPolicy || inst.egressPolicy.mode === "allow-all" ? "selected" : ""}>Allow all public internet (SSRF-safe default)</option>
-                    <option value="allowlist" ${inst.egressPolicy?.mode === "allowlist" ? "selected" : ""}>Allowlist only (block everything except listed domains)</option>
-                    <option value="denylist" ${inst.egressPolicy?.mode === "denylist" ? "selected" : ""}>Denylist (block listed domains, allow rest)</option>
+              <div class="field">
+                <label>Compute Runtime (applies on next start)</label>
+                <div class="runtime-grid">
+                  <button type="button" class="runtime-card ${inst.computeMode !== "browser" ? "selected" : ""}" data-edit-compute="server">
+                    <div class="runtime-card-head">
+                      <span>☁️ Server</span>
+                      <span class="badge badge-alpine">Cloudron</span>
+                    </div>
+                    <div class="runtime-card-desc">Always-on, MCP, /exec, Shares, NetBird</div>
+                  </button>
+                  <button type="button" class="runtime-card ${inst.computeMode === "browser" ? "selected" : ""}" data-edit-compute="browser">
+                    <div class="runtime-card-head">
+                      <span>💻 Browser</span>
+                      <span class="badge ${isBrowserComputeSupported().ok ? "badge-teal" : "badge-muted"}">${isBrowserComputeSupported().ok ? "Local CPU" : "Chrome / Firefox"}</span>
+                    </div>
+                    <div class="runtime-card-desc">${isBrowserComputeSupported().ok ? "0% server load, local 60 FPS desktop" : "Needs JSPI (Chrome / Firefox; not Safari yet)"}</div>
+                  </button>
+                </div>
+              </div>
+              <div class="form-grid-2">
+                <div class="field">
+                  <label for="edit-mem">Guest Memory (RAM)</label>
+                  <select id="edit-mem" class="input">
+                    ${memOptions.map((m) => `<option value="${m}" ${m === inst.memoryMiB ? "selected" : ""}>${m} MiB</option>`).join("")}
                   </select>
                 </div>
-                <div class="field" style="margin-bottom:4px;">
-                  <label for="edit-egress-domains">Domains (one per line or comma-separated; supports <code>*.example.com</code>)</label>
-                  <textarea id="edit-egress-domains" class="input" rows="3" placeholder="github.com&#10;*.npmjs.org&#10;dl-cdn.alpinelinux.org" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false">${escapeHtml((inst.egressPolicy?.domains || []).join("\n"))}</textarea>
-                </div>
-                <div style="font-size:11.5px;color:var(--text-muted);">
-                  Private inter-VM mesh (<code>*.kernbox.local</code>) remains reachable; private/metadata IPs are always blocked.
+                <div class="field">
+                  <label for="edit-cpus">vCPUs (SMP)</label>
+                  <select id="edit-cpus" class="input">
+                    ${cpuOptions.map((c) => `<option value="${c}" ${c === inst.cpus ? "selected" : ""}>${c} ${c === 1 ? "CPU" : "CPUs"}</option>`).join("")}
+                  </select>
                 </div>
               </div>
-            </details>
-            <details style="margin-top:10px;border-top:1px solid var(--border);padding-top:10px;" ${inst.tailscale?.enabled ? "open" : ""}>
-              <summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--text-secondary);">🌐 Tailscale / Headscale Mesh VPN${inst.tailscale?.enabled ? " (Enabled)" : ""}</summary>
-              <div style="margin-top:8px;">
-                ${
-                  inst.tailscaleStatus
-                    ? `<div style="padding:8px 10px;border-radius:8px;background:var(--bg-root);border:1px solid var(--border);font-size:12px;margin-bottom:10px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-                         <span>Status: <strong>${escapeHtml(inst.tailscaleStatus.state)}</strong>${inst.tailscaleStatus.addresses.length ? ` · <code>${escapeHtml(inst.tailscaleStatus.addresses[0])}</code> (${inst.tailscaleStatus.peerCount} peers)` : ""}${inst.tailscaleStatus.error ? ` · <span style="color:var(--red);">${escapeHtml(inst.tailscaleStatus.error)}</span>` : ""}</span>
-                         ${inst.tailscaleStatus.authURL ? `<a class="btn btn-primary btn-sm" href="${escapeHtml(inst.tailscaleStatus.authURL)}" target="_blank" rel="noopener" style="text-decoration:none;">Sign in to Tailscale ↗</a>` : ""}
-                       </div>`
-                    : ""
-                }
-                <label class="checkbox-row">
-                  <input type="checkbox" id="edit-ts-enabled" ${inst.tailscale?.enabled ? "checked" : ""} />
-                  <span>Connect this VM to Tailscale / Headscale (applies on next start)</span>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin:4px 0 8px;flex-wrap:wrap;">
+                <label class="checkbox-row" style="margin:0;">
+                  <input type="checkbox" id="edit-desktop" ${inst.desktop ? "checked" : ""} />
+                  <span>🖥️ Graphical Desktop (<code>/dev/fb0</code>)</span>
                 </label>
-                <div class="field" style="margin-bottom:8px;">
-                  <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
-                    <label for="edit-ts-authkey" style="margin:0;">Pre-Auth Key (optional — leave blank for browser login)</label>
-                    ${inst.hasTailscaleAuthKey ? `<button type="button" class="btn btn-sm" id="btn-ts-clear-key">Clear Key</button>` : ""}
-                  </div>
-                  <input id="edit-ts-authkey" class="input" type="password" autocomplete="off" placeholder="${inst.hasTailscaleAuthKey ? "•••• saved encrypted (enter new key to replace)" : "tskey-auth-..."}" />
-                </div>
-                <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
-                  <div class="field" style="margin-bottom:8px;">
-                    <label for="edit-ts-hostname">Tailnet Hostname</label>
-                    <input id="edit-ts-hostname" class="input" type="text" maxlength="63" value="${escapeHtml(inst.tailscale?.hostname || "")}" placeholder="${escapeHtml(inst.name)}" />
-                  </div>
-                  <div class="field" style="margin-bottom:8px;">
-                    <label for="edit-ts-exit">Exit Node (optional)</label>
-                    <input id="edit-ts-exit" class="input" type="text" list="ts-exit-nodes" maxlength="128" value="${escapeHtml(inst.tailscale?.exitNode || "")}" placeholder="Peer name or 100.x IP" />
-                    <datalist id="ts-exit-nodes">
-                      ${(inst.tailscaleStatus?.exitNodes || []).map((n) => `<option value="${escapeHtml(n.hostname || n.name)}">${escapeHtml(n.address)}</option>`).join("")}
-                    </datalist>
-                  </div>
-                </div>
-                <div class="field" style="margin-bottom:8px;">
-                  <label for="edit-ts-control">Custom Control URL (Headscale, optional)</label>
-                  <input id="edit-ts-control" class="input" type="url" maxlength="256" value="${escapeHtml(inst.tailscale?.controlURL || "")}" placeholder="https://controlplane.tailscale.com" />
-                </div>
-                <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:center;justify-content:space-between;">
-                  <div style="display:flex;gap:14px;flex-wrap:wrap;">
-                    <label class="checkbox-row" style="margin:4px 0;">
-                      <input type="checkbox" id="edit-ts-routes" ${inst.tailscale?.acceptRoutes ? "checked" : ""} />
-                      <span>Accept routes</span>
-                    </label>
-                    <label class="checkbox-row" style="margin:4px 0;">
-                      <input type="checkbox" id="edit-ts-ephemeral" ${inst.tailscale?.ephemeral ? "checked" : ""} />
-                      <span>Ephemeral</span>
-                    </label>
-                  </div>
-                  ${inst.hasTailscaleState ? `<button type="button" class="btn btn-sm" id="btn-ts-reset-state">Reset Node Identity</button>` : ""}
-                </div>
+                <select id="edit-desktop-size" class="input" style="width:auto;padding:4px 8px;font-size:12px;">
+                  <option value="800x600" ${inst.desktopSize === "800x600" ? "selected" : ""}>800×600</option>
+                  <option value="1024x640" ${inst.desktopSize === "1024x640" || !inst.desktopSize ? "selected" : ""}>1024×640</option>
+                  <option value="1280x720" ${inst.desktopSize === "1280x720" ? "selected" : ""}>1280×720</option>
+                </select>
               </div>
-            </details>
-            <details style="margin-top:10px;border-top:1px solid var(--border);padding-top:10px;" ${inst.netbird?.enabled ? "open" : ""}>
-              <summary style="cursor:pointer;font-size:12.5px;font-weight:600;color:var(--text-secondary);">🐦 NetBird Mesh VPN${inst.netbird?.enabled ? " (Enabled)" : ""}</summary>
-              <div style="margin-top:8px;">
-                ${
-                  inst.netbirdStatus
-                    ? `<div style="padding:8px 10px;border-radius:8px;background:var(--bg-root);border:1px solid var(--border);font-size:12px;margin-bottom:10px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
-                         <span>Status: <strong>${escapeHtml(inst.netbirdStatus.state)}</strong>${inst.netbirdStatus.ip ? ` · <code>${escapeHtml(inst.netbirdStatus.ip)}</code> (${inst.netbirdStatus.peerCount}/${inst.netbirdStatus.totalPeers} peers)` : ""}${inst.netbirdStatus.error ? ` · <span style="color:var(--red);">${escapeHtml(inst.netbirdStatus.error)}</span>` : ""}</span>
-                         ${inst.netbirdStatus.authURL ? `<a class="btn btn-primary btn-sm" href="${escapeHtml(inst.netbirdStatus.authURL)}" target="_blank" rel="noopener" style="text-decoration:none;">Sign in to NetBird ↗</a>` : ""}
-                       </div>`
-                    : ""
-                }
-                <label class="checkbox-row">
-                  <input type="checkbox" id="edit-nb-enabled" ${inst.netbird?.enabled ? "checked" : ""} />
-                  <span>Connect this VM to NetBird (applies on next start; caches official ARM64 client once)</span>
+              <label class="checkbox-row">
+                <input type="checkbox" id="edit-net" ${inst.network ? "checked" : ""} />
+                <span>Enable internet access (RAM/CPU/net/desktop changes apply on next start)</span>
+              </label>
+              <div id="edit-browser-only-opts" style="display:${inst.computeMode === "browser" ? "block" : "none"};margin:6px 0 8px;padding:10px 12px;border-radius:9px;background:var(--bg-root);border:1px solid var(--border);">
+                <div style="font-size:11.5px;font-weight:600;color:var(--text-secondary);margin-bottom:4px;">💻 Browser Hardware &amp; Media (applies on next start)</div>
+                <label class="checkbox-row" style="margin:3px 0;">
+                  <input type="checkbox" id="edit-browser-gpu" ${inst.browserGpu ? "checked" : ""} />
+                  <span>⚡ WebGL2 GPU / Vulkan (WebGPU) / VA-API video</span>
                 </label>
-                <div class="field" style="margin-bottom:8px;">
-                  <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
-                    <label for="edit-nb-setupkey" style="margin:0;">Setup Key (optional — leave blank for SSO browser login)</label>
-                    ${inst.hasNetBirdSetupKey ? `<button type="button" class="btn btn-sm" id="btn-nb-clear-key">Clear Key</button>` : ""}
+                <label class="checkbox-row" style="margin:3px 0;">
+                  <input type="checkbox" id="edit-browser-audio" ${inst.browserAudio ? "checked" : ""} />
+                  <span>🔊 Sound Card (Web Audio playback &amp; microphone)</span>
+                </label>
+                <label class="checkbox-row" style="margin:3px 0;">
+                  <input type="checkbox" id="edit-browser-camera" ${inst.browserCamera ? "checked" : ""} />
+                  <span>📷 V4L2 Webcam (<code>/dev/video0</code>, prompted on use)</span>
+                </label>
+              </div>
+              <label class="checkbox-row">
+                <input type="checkbox" id="edit-keepalive" ${inst.keepAlive ? "checked" : ""} />
+                <span>Keep running — never auto-stop while idle${limits.idleTimeoutMinutes > 0 ? ` (default: ${limits.idleTimeoutMinutes}m)` : ""}</span>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="edit-autostart-boot" ${inst.autoStartOnBoot ? "checked" : ""} />
+                <span>Auto-start automatically after app / Cloudron restart</span>
+              </label>
+              <div class="field" style="margin-top:10px;">
+                <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px;flex-wrap:wrap;">
+                  <label for="edit-startup-cmd" style="margin:0;">Startup Command (runs on VM boot)</label>
+                  <div style="display:flex;gap:4px;flex-wrap:wrap;">
+                    <button type="button" class="btn btn-sm" id="edit-preset-bootsh" title="Run /work/boot.sh">/work/boot.sh</button>
+                    <button type="button" class="btn btn-sm" id="edit-preset-runner" title="Start Gitea act_runner">Gitea Runner</button>
+                    <button type="button" class="btn btn-sm" id="edit-preset-k3s" title="Single-node k3s Kubernetes cluster (needs 2+ vCPUs &amp; >=1024 MiB RAM)">☸️ k3s</button>
                   </div>
-                  <input id="edit-nb-setupkey" class="input" type="password" autocomplete="off" placeholder="${inst.hasNetBirdSetupKey ? "•••• saved encrypted (enter new key to replace)" : "XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX"}" />
                 </div>
-                <div style="display:grid;grid-template-columns:1fr 1fr;gap:8px;">
-                  <div class="field" style="margin-bottom:8px;">
-                    <label for="edit-nb-hostname">Peer Hostname</label>
-                    <input id="edit-nb-hostname" class="input" type="text" maxlength="63" value="${escapeHtml(inst.netbird?.hostname || "")}" placeholder="${escapeHtml(inst.name)}" />
-                  </div>
-                  <div class="field" style="margin-bottom:8px;">
-                    <label for="edit-nb-mgmt">Management URL (self-hosted, optional)</label>
-                    <input id="edit-nb-mgmt" class="input" type="url" maxlength="256" value="${escapeHtml(inst.netbird?.managementURL || "")}" placeholder="https://api.netbird.io:443" />
-                  </div>
-                </div>
-                <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:center;justify-content:space-between;">
-                  <div style="display:flex;gap:14px;flex-wrap:wrap;">
-                    <label class="checkbox-row" style="margin:4px 0;">
-                      <input type="checkbox" id="edit-nb-relay" ${inst.netbird?.forceRelay !== false ? "checked" : ""} />
-                      <span>Force Relay</span>
-                    </label>
-                    <label class="checkbox-row" style="margin:4px 0;">
-                      <input type="checkbox" id="edit-nb-nodns" ${inst.netbird?.disableDns ? "checked" : ""} />
-                      <span>Disable DNS</span>
-                    </label>
-                    <label class="checkbox-row" style="margin:4px 0;">
-                      <input type="checkbox" id="edit-nb-block-in" ${inst.netbird?.blockInbound ? "checked" : ""} />
-                      <span>Block inbound</span>
-                    </label>
-                  </div>
-                  ${inst.hasNetBirdState ? `<button type="button" class="btn btn-sm" id="btn-nb-reset-state">Reset Node Identity</button>` : ""}
+                <textarea id="edit-startup-cmd" class="input" rows="2" placeholder="e.g. sh /work/boot.sh or cd /work/runner && ./act_runner daemon" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false">${escapeHtml(inst.startupCommand || "")}</textarea>
+                <div style="font-size:11.5px;color:var(--text-muted);margin-top:4px;">
+                  Runs in <code>/work</code> inside a dedicated <strong>⚡ Startup</strong> tab on every start &amp; auto-boot.
                 </div>
               </div>
-            </details>
+              <details class="collapsible-section" ${inst.egressPolicy && inst.egressPolicy.mode !== "allow-all" ? "open" : ""}>
+                <summary>🛡️ Outbound Domain Egress Policy${inst.egressPolicy && inst.egressPolicy.mode !== "allow-all" ? ` (${escapeHtml(inst.egressPolicy.mode)} · ${inst.egressPolicy.domains.length})` : ""}</summary>
+                <div class="collapsible-body">
+                  <div class="field" style="margin-top:6px;margin-bottom:8px;">
+                    <label for="edit-egress-mode">Filter Mode (takes effect live — no reboot needed)</label>
+                    <select id="edit-egress-mode" class="input">
+                      <option value="allow-all" ${!inst.egressPolicy || inst.egressPolicy.mode === "allow-all" ? "selected" : ""}>Allow all public internet (SSRF-safe default)</option>
+                      <option value="allowlist" ${inst.egressPolicy?.mode === "allowlist" ? "selected" : ""}>Allowlist only (block everything except listed domains)</option>
+                      <option value="denylist" ${inst.egressPolicy?.mode === "denylist" ? "selected" : ""}>Denylist (block listed domains, allow rest)</option>
+                    </select>
+                  </div>
+                  <div class="field" style="margin-bottom:4px;">
+                    <label for="edit-egress-domains">Domains (one per line or comma-separated; supports <code>*.example.com</code>)</label>
+                    <textarea id="edit-egress-domains" class="input" rows="3" placeholder="github.com&#10;*.npmjs.org&#10;dl-cdn.alpinelinux.org" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false">${escapeHtml((inst.egressPolicy?.domains || []).join("\n"))}</textarea>
+                  </div>
+                  <div style="font-size:11.5px;color:var(--text-muted);">
+                    Private inter-VM mesh (<code>*.kernbox.local</code>) remains reachable; private/metadata IPs are always blocked.
+                  </div>
+                </div>
+              </details>
+              <details class="collapsible-section" ${inst.tailscale?.enabled ? "open" : ""}>
+                <summary>🌐 Tailscale / Headscale Mesh VPN${inst.tailscale?.enabled ? " (Enabled)" : ""}</summary>
+                <div class="collapsible-body">
+                  ${
+                    inst.tailscaleStatus
+                      ? `<div style="padding:8px 10px;border-radius:8px;background:var(--bg-root);border:1px solid var(--border);font-size:12px;margin:8px 0 10px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                           <span>Status: <strong>${escapeHtml(inst.tailscaleStatus.state)}</strong>${inst.tailscaleStatus.addresses.length ? ` · <code>${escapeHtml(inst.tailscaleStatus.addresses[0])}</code> (${inst.tailscaleStatus.peerCount} peers)` : ""}${inst.tailscaleStatus.error ? ` · <span style="color:var(--red);">${escapeHtml(inst.tailscaleStatus.error)}</span>` : ""}</span>
+                           ${inst.tailscaleStatus.authURL ? `<a class="btn btn-primary btn-sm" href="${escapeHtml(inst.tailscaleStatus.authURL)}" target="_blank" rel="noopener" style="text-decoration:none;">Sign in to Tailscale ↗</a>` : ""}
+                         </div>`
+                      : ""
+                  }
+                  <label class="checkbox-row">
+                    <input type="checkbox" id="edit-ts-enabled" ${inst.tailscale?.enabled ? "checked" : ""} />
+                    <span>Connect this VM to Tailscale / Headscale (applies on next start)</span>
+                  </label>
+                  <div class="field" style="margin-bottom:8px;">
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                      <label for="edit-ts-authkey" style="margin:0;">Pre-Auth Key (optional — leave blank for browser login)</label>
+                      ${inst.hasTailscaleAuthKey ? `<button type="button" class="btn btn-sm" id="btn-ts-clear-key">Clear Key</button>` : ""}
+                    </div>
+                    <input id="edit-ts-authkey" class="input" type="password" autocomplete="off" placeholder="${inst.hasTailscaleAuthKey ? "•••• saved encrypted (enter new key to replace)" : "tskey-auth-..."}" />
+                  </div>
+                  <div class="form-grid-2">
+                    <div class="field" style="margin-bottom:8px;">
+                      <label for="edit-ts-hostname">Tailnet Hostname</label>
+                      <input id="edit-ts-hostname" class="input" type="text" maxlength="63" value="${escapeHtml(inst.tailscale?.hostname || "")}" placeholder="${escapeHtml(inst.name)}" />
+                    </div>
+                    <div class="field" style="margin-bottom:8px;">
+                      <label for="edit-ts-exit">Exit Node (optional)</label>
+                      <input id="edit-ts-exit" class="input" type="text" list="ts-exit-nodes" maxlength="128" value="${escapeHtml(inst.tailscale?.exitNode || "")}" placeholder="Peer name or 100.x IP" />
+                      <datalist id="ts-exit-nodes">
+                        ${(inst.tailscaleStatus?.exitNodes || []).map((n) => `<option value="${escapeHtml(n.hostname || n.name)}">${escapeHtml(n.address)}</option>`).join("")}
+                      </datalist>
+                    </div>
+                  </div>
+                  <div class="field" style="margin-bottom:8px;">
+                    <label for="edit-ts-control">Custom Control URL (Headscale, optional)</label>
+                    <input id="edit-ts-control" class="input" type="url" maxlength="256" value="${escapeHtml(inst.tailscale?.controlURL || "")}" placeholder="https://controlplane.tailscale.com" />
+                  </div>
+                  <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:center;justify-content:space-between;">
+                    <div style="display:flex;gap:14px;flex-wrap:wrap;">
+                      <label class="checkbox-row" style="margin:4px 0;">
+                        <input type="checkbox" id="edit-ts-routes" ${inst.tailscale?.acceptRoutes ? "checked" : ""} />
+                        <span>Accept routes</span>
+                      </label>
+                      <label class="checkbox-row" style="margin:4px 0;">
+                        <input type="checkbox" id="edit-ts-ephemeral" ${inst.tailscale?.ephemeral ? "checked" : ""} />
+                        <span>Ephemeral</span>
+                      </label>
+                    </div>
+                    ${inst.hasTailscaleState ? `<button type="button" class="btn btn-sm" id="btn-ts-reset-state">Reset Node Identity</button>` : ""}
+                  </div>
+                </div>
+              </details>
+              <details class="collapsible-section" ${inst.netbird?.enabled ? "open" : ""}>
+                <summary>🐦 NetBird Mesh VPN${inst.netbird?.enabled ? " (Enabled)" : ""}</summary>
+                <div class="collapsible-body">
+                  ${
+                    inst.netbirdStatus
+                      ? `<div style="padding:8px 10px;border-radius:8px;background:var(--bg-root);border:1px solid var(--border);font-size:12px;margin:8px 0 10px;display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;">
+                           <span>Status: <strong>${escapeHtml(inst.netbirdStatus.state)}</strong>${inst.netbirdStatus.ip ? ` · <code>${escapeHtml(inst.netbirdStatus.ip)}</code> (${inst.netbirdStatus.peerCount}/${inst.netbirdStatus.totalPeers} peers)` : ""}${inst.netbirdStatus.error ? ` · <span style="color:var(--red);">${escapeHtml(inst.netbirdStatus.error)}</span>` : ""}</span>
+                           ${inst.netbirdStatus.authURL ? `<a class="btn btn-primary btn-sm" href="${escapeHtml(inst.netbirdStatus.authURL)}" target="_blank" rel="noopener" style="text-decoration:none;">Sign in to NetBird ↗</a>` : ""}
+                         </div>`
+                      : ""
+                  }
+                  <label class="checkbox-row">
+                    <input type="checkbox" id="edit-nb-enabled" ${inst.netbird?.enabled ? "checked" : ""} />
+                    <span>Connect this VM to NetBird (applies on next start; caches official ARM64 client once)</span>
+                  </label>
+                  <div class="field" style="margin-bottom:8px;">
+                    <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;">
+                      <label for="edit-nb-setupkey" style="margin:0;">Setup Key (optional — leave blank for SSO browser login)</label>
+                      ${inst.hasNetBirdSetupKey ? `<button type="button" class="btn btn-sm" id="btn-nb-clear-key">Clear Key</button>` : ""}
+                    </div>
+                    <input id="edit-nb-setupkey" class="input" type="password" autocomplete="off" placeholder="${inst.hasNetBirdSetupKey ? "•••• saved encrypted (enter new key to replace)" : "XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX"}" />
+                  </div>
+                  <div class="form-grid-2">
+                    <div class="field" style="margin-bottom:8px;">
+                      <label for="edit-nb-hostname">Peer Hostname</label>
+                      <input id="edit-nb-hostname" class="input" type="text" maxlength="63" value="${escapeHtml(inst.netbird?.hostname || "")}" placeholder="${escapeHtml(inst.name)}" />
+                    </div>
+                    <div class="field" style="margin-bottom:8px;">
+                      <label for="edit-nb-mgmt">Management URL (self-hosted, optional)</label>
+                      <input id="edit-nb-mgmt" class="input" type="url" maxlength="256" value="${escapeHtml(inst.netbird?.managementURL || "")}" placeholder="https://api.netbird.io:443" />
+                    </div>
+                  </div>
+                  <div style="display:flex;gap:14px;flex-wrap:wrap;align-items:center;justify-content:space-between;">
+                    <div style="display:flex;gap:14px;flex-wrap:wrap;">
+                      <label class="checkbox-row" style="margin:4px 0;">
+                        <input type="checkbox" id="edit-nb-relay" ${inst.netbird?.forceRelay !== false ? "checked" : ""} />
+                        <span>Force Relay</span>
+                      </label>
+                      <label class="checkbox-row" style="margin:4px 0;">
+                        <input type="checkbox" id="edit-nb-nodns" ${inst.netbird?.disableDns ? "checked" : ""} />
+                        <span>Disable DNS</span>
+                      </label>
+                      <label class="checkbox-row" style="margin:4px 0;">
+                        <input type="checkbox" id="edit-nb-block-in" ${inst.netbird?.blockInbound ? "checked" : ""} />
+                        <span>Block inbound</span>
+                      </label>
+                    </div>
+                    ${inst.hasNetBirdState ? `<button type="button" class="btn btn-sm" id="btn-nb-reset-state">Reset Node Identity</button>` : ""}
+                  </div>
+                </div>
+              </details>
+            </div>
             <div class="modal-actions">
               <button type="button" class="btn" id="modal-cancel">Cancel</button>
-              <button type="submit" class="btn btn-primary">Save</button>
+              <button type="submit" class="btn btn-primary">Save Settings</button>
             </div>
           </form>
         </div>
@@ -1816,10 +2095,8 @@ function renderModal(): void {
         if (brwOnly) brwOnly.style.display = editComputeMode === "browser" ? "block" : "none";
       });
     });
-    layer.querySelector("#modal-cancel")?.addEventListener("click", () => {
-      state.modal = null;
-      renderModal();
-    });
+    layer.querySelector("#modal-close-x")?.addEventListener("click", () => closeActiveModal());
+    layer.querySelector("#modal-cancel")?.addEventListener("click", () => closeActiveModal());
     layer.querySelector("#copy-settings-id")?.addEventListener("click", async () => {
       try {
         await navigator.clipboard.writeText(inst.id);
@@ -2094,6 +2371,442 @@ function renderModal(): void {
           await refreshInstances(false);
           renderModal();
           toast("Snapshot deleted", "info");
+        } catch (err) {
+          toast(err instanceof Error ? err.message : String(err), "error");
+          btn.disabled = false;
+        }
+      });
+    });
+  } else if (state.modal === "save-template" && inst) {
+    const defaultTplName = `${inst.name}-template`.slice(0, 48);
+    layer.innerHTML = `
+      <div class="modal-backdrop" id="modal-backdrop">
+        <div class="modal modal-flex">
+          <div class="modal-head">
+            <div class="modal-head-title">
+              <h3>📦 Save as Custom Template</h3>
+              <span class="badge badge-${inst.distro}">${escapeHtml(inst.distro)}</span>
+            </div>
+            <button type="button" class="btn-icon" id="modal-close-x" aria-label="Close">✕</button>
+          </div>
+          <form id="save-template-form">
+            <div class="modal-scroll">
+              <p class="modal-subtitle">
+                Captures <strong>${escapeHtml(inst.name)}</strong>'s installed packages and OS overlay (<code>kwdata.img</code>) plus safe defaults (RAM, vCPUs, startup command, egress policy).
+                <strong>Secrets and VPN keys are never copied.</strong>
+              </p>
+              <div class="field">
+                <label for="stpl-name">Template Name</label>
+                <input id="stpl-name" class="input" type="text" required maxlength="48" value="${escapeHtml(defaultTplName)}" placeholder="e.g. agent-base" />
+              </div>
+              <div class="field">
+                <label for="stpl-desc">Description (optional)</label>
+                <input id="stpl-desc" class="input" type="text" maxlength="240" placeholder="e.g. Alpine + git, uv, Go CLI tools, OpenTerminal" />
+              </div>
+              <label class="checkbox-row">
+                <input type="checkbox" id="stpl-shared" />
+                <span>🌐 Share with all users on this Cloudron instance</span>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="stpl-work" />
+                <span>Include current <code>/work</code> files as starter skeleton (leave unchecked for clean per-agent workspaces)</span>
+              </label>
+            </div>
+            <div class="modal-actions">
+              <button type="button" class="btn" id="modal-cancel">Cancel</button>
+              <button type="submit" class="btn btn-primary" id="stpl-submit">📦 Save Template</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    `;
+
+    layer.querySelector("#modal-close-x")?.addEventListener("click", () => closeActiveModal());
+    layer.querySelector("#modal-cancel")?.addEventListener("click", () => closeActiveModal());
+
+    layer.querySelector("#save-template-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const btn = document.getElementById("stpl-submit") as HTMLButtonElement;
+      const name = (document.getElementById("stpl-name") as HTMLInputElement).value.trim();
+      const description = (document.getElementById("stpl-desc") as HTMLInputElement).value.trim();
+      const shared = (document.getElementById("stpl-shared") as HTMLInputElement).checked;
+      const includeWork = (document.getElementById("stpl-work") as HTMLInputElement).checked;
+      btn.disabled = true;
+      btn.textContent = "Saving sparse overlay...";
+      try {
+        const { template } = await api.saveTemplateFromInstance({
+          instanceId: inst.id,
+          name,
+          description,
+          shared,
+          includeWork
+        });
+        await refreshTemplates();
+        renderApp(false);
+        state.modal = "templates";
+        renderModal();
+        toast(`Saved template "${template.name}" (${formatBytes(template.diskBytes)})`, "success");
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), "error");
+        btn.disabled = false;
+        btn.textContent = "📦 Save Template";
+      }
+    });
+  } else if (state.modal === "templates") {
+    const limits = state.limits;
+    const maxTpls = limits?.maxTemplatesPerUser ?? 16;
+    const ownedCount = state.templates.filter((t) => t.isOwner).length;
+    const activeJob = state.activeBuildJob;
+
+    const listHtml =
+      state.templates.length === 0
+        ? `<div class="template-empty">No custom templates yet. Save any configured instance via <strong>⋯ → 📦 Save as Template</strong> or build one below from a setup recipe.</div>`
+        : state.templates
+            .map((t) => {
+              const badges = [
+                `<span class="badge badge-${t.distro}">${escapeHtml(t.distro)}</span>`,
+                `<span class="badge badge-muted">${formatBytes(t.diskBytes)}</span>`,
+                t.shared ? `<span class="badge badge-base">🌐 Shared</span>` : "",
+                !t.isOwner ? `<span class="badge badge-muted">by ${escapeHtml(t.ownerName)}</span>` : "",
+                t.recipe ? `<span class="badge badge-alpine" title="Built from declarative recipe">📜 Recipe</span>` : "",
+                t.includeWork ? `<span class="badge badge-muted">/work</span>` : ""
+              ]
+                .filter(Boolean)
+                .join(" ");
+              return `
+                <div class="template-row">
+                  <div class="template-row-main">
+                    <div class="template-row-head">
+                      <strong>📦 ${escapeHtml(t.name)}</strong>
+                      <div class="template-row-badges">${badges}</div>
+                    </div>
+                    ${t.description ? `<div class="template-row-desc">${escapeHtml(t.description)}</div>` : ""}
+                    <div class="template-row-meta">
+                      <code>${escapeHtml(t.id)}</code> · ${t.memoryMiB} MiB · ${t.cpus} vCPU${t.startupCommand ? ` · ⚡ <code>${escapeHtml(t.startupCommand.slice(0, 48))}</code>` : ""}
+                    </div>
+                  </div>
+                  <div class="template-row-actions">
+                    <button type="button" class="btn btn-sm btn-primary" data-tpl-use="${escapeHtml(t.id)}" title="Create a new instance from this template">🚀 Use</button>
+                    ${t.isOwner && t.recipe ? `<button type="button" class="btn btn-sm" data-tpl-edit="${escapeHtml(t.id)}" title="Load recipe into editor to tweak and rebuild" ${activeJob?.status === "running" ? "disabled" : ""}>✎ Edit</button>` : ""}
+                    ${t.isOwner && t.recipe ? `<button type="button" class="btn btn-sm" data-tpl-rebuild="${escapeHtml(t.id)}" title="Rebuild template from its saved recipe" ${activeJob?.status === "running" ? "disabled" : ""}>🔨 Rebuild</button>` : ""}
+                    ${t.isOwner ? `<button type="button" class="btn btn-sm" data-tpl-share="${escapeHtml(t.id)}" data-tpl-shared="${t.shared ? "1" : "0"}" title="Toggle sharing with all Cloudron users">${t.shared ? "🔒 Private" : "🌐 Share"}</button>` : ""}
+                    ${t.isOwner ? `<button type="button" class="btn btn-sm btn-danger" data-tpl-delete="${escapeHtml(t.id)}" title="Delete template">✕</button>` : ""}
+                  </div>
+                </div>`;
+            })
+            .join("");
+
+    const buildBannerHtml = activeJob
+      ? `<div class="build-job-box" id="tpl-build-box">
+           <div class="build-job-head">
+             <span class="build-job-status" id="tpl-build-status">
+               ${
+                 activeJob.status === "running"
+                   ? `<span class="spinner spinner-sm" aria-hidden="true"></span><span>Building <strong>${escapeHtml(activeJob.name)}</strong> (${escapeHtml(activeJob.distro)})…</span>`
+                   : activeJob.status === "succeeded"
+                     ? `<span>✅ Build succeeded: <strong>${escapeHtml(activeJob.name)}</strong></span>`
+                     : `<span>❌ Build failed: <strong>${escapeHtml(activeJob.name)}</strong>${activeJob.error ? ` — ${escapeHtml(activeJob.error)}` : ""}</span>`
+               }
+             </span>
+             ${activeJob.status !== "running" ? `<button type="button" class="btn btn-sm btn-ghost" id="tpl-build-dismiss">Dismiss</button>` : ""}
+           </div>
+           <pre class="build-log" id="tpl-build-log">${escapeHtml(activeJob.log)}</pre>
+         </div>`
+      : "";
+
+    layer.innerHTML = `
+      <div class="modal-backdrop" id="modal-backdrop">
+        <div class="modal modal-wide modal-flex">
+          <div class="modal-head">
+            <div class="modal-head-title">
+              <h3>📦 Custom Templates &amp; Blueprint Builder</h3>
+              <span class="badge badge-muted">${ownedCount} / ${maxTpls} owned</span>
+            </div>
+            <button type="button" class="btn-icon" id="modal-close-x" aria-label="Close">✕</button>
+          </div>
+          <div class="modal-scroll">
+            <p class="modal-subtitle">
+              Reusable golden images for multi-agent identities or repeatable dev stacks. Secrets &amp; VPN credentials are never stored in templates — every instance created from a template stays 100% isolated.
+            </p>
+
+            <div class="template-list">${listHtml}</div>
+
+            ${buildBannerHtml}
+
+            <details class="blueprint-builder" id="bp-details" ${state.templates.length === 0 || activeJob ? "open" : ""}>
+              <summary id="bp-summary">🔨 Build New Template from Setup Recipe (Mini-Dockerfile)</summary>
+              <div class="blueprint-body">
+                <div id="bp-edit-banner" style="display:none;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;margin-bottom:10px;border-radius:8px;background:var(--accent-bg);border:1px solid rgba(56,189,248,0.3);font-size:12px;color:var(--accent);">
+                  <span id="bp-edit-label">Editing recipe</span>
+                  <button type="button" class="btn btn-sm btn-ghost" id="bp-edit-cancel">Cancel edit</button>
+                </div>
+                <div id="bp-presets-row" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:10px;">
+                  <span style="font-size:11.5px;color:var(--text-secondary);">Starter presets:</span>
+                  ${BLUEPRINT_PRESETS.map(
+                    (p) =>
+                      `<button type="button" class="btn btn-sm preset-pill" data-bp-preset="${escapeHtml(p.id)}">${escapeHtml(p.label)}</button>`
+                  ).join("")}
+                </div>
+                <form id="blueprint-build-form">
+                  <div class="form-grid-2-narrow">
+                    <div class="field" style="margin-bottom:8px;">
+                      <label for="bp-name">Template Name</label>
+                      <input id="bp-name" class="input" type="text" required maxlength="48" placeholder="e.g. agent-base" />
+                    </div>
+                    <div class="field" style="margin-bottom:8px;">
+                      <label for="bp-distro">Base Distro</label>
+                      <select id="bp-distro" class="input">
+                        <option value="alpine" selected>Alpine Linux</option>
+                        <option value="debian">Debian 13</option>
+                        <option value="base">BusyBox Base</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="field" style="margin-bottom:8px;">
+                    <label for="bp-desc">Description (optional)</label>
+                    <input id="bp-desc" class="input" type="text" maxlength="240" placeholder="e.g. git, uv, Go CLI tools + OpenTerminal" />
+                  </div>
+                  <div class="field" style="margin-bottom:8px;">
+                    <label for="bp-recipe">Setup Recipe (<code>/bin/sh -e</code> as root inside temporary build VM)</label>
+                    <textarea id="bp-recipe" class="input" rows="4" required placeholder="apk add --no-cache git curl go python3&#10;curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" style="font-family:var(--font-mono);font-size:12px;"></textarea>
+                  </div>
+                  <div class="field" style="margin-bottom:8px;">
+                    <label for="bp-startup">Default Startup Command for instances created from this template (optional)</label>
+                    <input id="bp-startup" class="input" type="text" maxlength="1024" placeholder="e.g. openterminal --port 8080" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" style="font-family:var(--font-mono);font-size:12px;" />
+                  </div>
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-top:4px;">
+                    <div style="display:flex;gap:14px;flex-wrap:wrap;">
+                      <label class="checkbox-row" style="margin:0;">
+                        <input type="checkbox" id="bp-keepalive" />
+                        <span>Default Keep Alive</span>
+                      </label>
+                      <label class="checkbox-row" style="margin:0;">
+                        <input type="checkbox" id="bp-shared" />
+                        <span>🌐 Share with all Cloudron users</span>
+                      </label>
+                    </div>
+                    <button type="submit" class="btn btn-primary btn-sm" id="bp-submit" ${activeJob?.status === "running" ? "disabled" : ""}>🔨 Build Template</button>
+                  </div>
+                </form>
+              </div>
+            </details>
+          </div>
+          <div class="modal-actions">
+            ${inst ? `<button type="button" class="btn" id="tpl-save-current">📦 Save "${escapeHtml(inst.name)}" as Template</button>` : ""}
+            <button type="button" class="btn" id="modal-cancel">Close</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    // Scroll live build log to bottom
+    const logEl = document.getElementById("tpl-build-log");
+    if (logEl) logEl.scrollTop = logEl.scrollHeight;
+
+    let editingTemplateId: string | null = null;
+    const bpNameEl = document.getElementById("bp-name") as HTMLInputElement;
+    const bpDistroEl = document.getElementById("bp-distro") as HTMLSelectElement;
+    const bpDescEl = document.getElementById("bp-desc") as HTMLInputElement;
+    const bpRecipeEl = document.getElementById("bp-recipe") as HTMLTextAreaElement;
+    const bpStartupEl = document.getElementById("bp-startup") as HTMLInputElement;
+    const bpKeepAliveEl = document.getElementById("bp-keepalive") as HTMLInputElement;
+    const bpSharedEl = document.getElementById("bp-shared") as HTMLInputElement;
+    const bpSubmitEl = document.getElementById("bp-submit") as HTMLButtonElement;
+    const bpEditBanner = document.getElementById("bp-edit-banner") as HTMLElement;
+    const bpEditLabel = document.getElementById("bp-edit-label") as HTMLElement;
+    const bpDetailsEl = document.getElementById("bp-details") as HTMLDetailsElement;
+
+    const exitEditMode = () => {
+      editingTemplateId = null;
+      bpEditBanner.style.display = "none";
+      bpNameEl.disabled = false;
+      bpDistroEl.disabled = false;
+      bpSubmitEl.textContent = "🔨 Build Template";
+    };
+
+    layer.querySelector("#bp-edit-cancel")?.addEventListener("click", () => {
+      exitEditMode();
+    });
+
+    // Poll active build job live every 1s
+    stopTemplateBuildPoll();
+    if (activeJob && activeJob.status === "running") {
+      const pollJobId = activeJob.id;
+      templateBuildPollTimer = window.setInterval(async () => {
+        if (state.modal !== "templates") {
+          stopTemplateBuildPoll();
+          return;
+        }
+        try {
+          const { job } = await api.getTemplateBuild(pollJobId);
+          state.activeBuildJob = job;
+          const curLog = document.getElementById("tpl-build-log");
+          if (curLog) {
+            curLog.textContent = job.log;
+            curLog.scrollTop = curLog.scrollHeight;
+          }
+          if (job.status !== "running") {
+            stopTemplateBuildPoll();
+            await refreshTemplates();
+            renderApp(false);
+            renderModal();
+            if (job.status === "succeeded") {
+              toast(`Template "${job.name}" built & ready!`, "success");
+            } else {
+              toast(`Template build failed: ${job.error || "see log"}`, "error");
+            }
+          }
+        } catch {
+          // retry next tick
+        }
+      }, 1000);
+    }
+
+    layer.querySelector("#modal-close-x")?.addEventListener("click", () => closeActiveModal());
+    layer.querySelector("#modal-cancel")?.addEventListener("click", () => closeActiveModal());
+
+    layer.querySelector("#tpl-build-dismiss")?.addEventListener("click", () => {
+      state.activeBuildJob = null;
+      renderApp(false);
+      renderModal();
+    });
+
+    layer.querySelector("#tpl-save-current")?.addEventListener("click", () => {
+      stopTemplateBuildPoll();
+      state.modal = "save-template";
+      renderModal();
+    });
+
+    layer.querySelectorAll<HTMLButtonElement>("[data-bp-preset]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const preset = BLUEPRINT_PRESETS.find((p) => p.id === btn.dataset.bpPreset);
+        if (!preset) return;
+        exitEditMode();
+        layer!.querySelectorAll(".preset-pill").forEach((b) => b.classList.remove("is-active"));
+        btn.classList.add("is-active");
+        bpNameEl.value = preset.name;
+        bpDistroEl.value = preset.distro;
+        bpDescEl.value = preset.description;
+        bpRecipeEl.value = preset.recipe;
+        bpStartupEl.value = preset.startupCommand || "";
+      });
+    });
+
+    layer.querySelectorAll<HTMLButtonElement>("[data-tpl-edit]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tpl = state.templates.find((t) => t.id === btn.dataset.tplEdit);
+        if (!tpl) return;
+        editingTemplateId = tpl.id;
+        layer!.querySelectorAll(".preset-pill").forEach((b) => b.classList.remove("is-active"));
+        bpNameEl.value = tpl.name;
+        bpNameEl.disabled = true;
+        bpDistroEl.value = tpl.distro;
+        bpDistroEl.disabled = true;
+        bpDescEl.value = tpl.description || "";
+        bpRecipeEl.value = tpl.recipe || "";
+        bpStartupEl.value = tpl.startupCommand || "";
+        bpKeepAliveEl.checked = tpl.keepAlive;
+        bpSharedEl.checked = tpl.shared;
+        bpEditLabel.textContent = `✎ Editing recipe for "${tpl.name}" — submitting will rebuild in place`;
+        bpEditBanner.style.display = "flex";
+        bpSubmitEl.textContent = `🔨 Rebuild "${tpl.name}"`;
+        bpDetailsEl.open = true;
+        bpRecipeEl.focus();
+      });
+    });
+
+    layer.querySelector("#blueprint-build-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const name = bpNameEl.value.trim();
+      const distro = bpDistroEl.value as DistroId;
+      const description = bpDescEl.value.trim();
+      const recipe = bpRecipeEl.value.trim();
+      const startupCommand = bpStartupEl.value.trim();
+      const keepAlive = bpKeepAliveEl.checked;
+      const shared = bpSharedEl.checked;
+      bpSubmitEl.disabled = true;
+      bpSubmitEl.textContent = editingTemplateId ? "Rebuilding VM..." : "Starting build VM...";
+      try {
+        if (editingTemplateId) {
+          await api.updateTemplate(editingTemplateId, { description, startupCommand, keepAlive, shared });
+          const { job } = await api.rebuildTemplate(editingTemplateId, { recipe });
+          state.activeBuildJob = job;
+        } else {
+          const { job } = await api.buildTemplate({
+            name,
+            description,
+            distro,
+            recipe,
+            startupCommand,
+            keepAlive,
+            shared
+          });
+          state.activeBuildJob = job;
+        }
+        renderApp(false);
+        renderModal();
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), "error");
+        bpSubmitEl.disabled = false;
+        bpSubmitEl.textContent = editingTemplateId ? `🔨 Rebuild "${name}"` : "🔨 Build Template";
+      }
+    });
+
+    layer.querySelectorAll<HTMLButtonElement>("[data-tpl-use]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        stopTemplateBuildPoll();
+        state.createFromTemplateId = btn.dataset.tplUse || null;
+        state.modal = "create";
+        renderModal();
+      });
+    });
+
+    layer.querySelectorAll<HTMLButtonElement>("[data-tpl-rebuild]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.dataset.tplRebuild!;
+        btn.disabled = true;
+        try {
+          const { job } = await api.rebuildTemplate(id);
+          state.activeBuildJob = job;
+          renderApp(false);
+          renderModal();
+        } catch (err) {
+          toast(err instanceof Error ? err.message : String(err), "error");
+          btn.disabled = false;
+        }
+      });
+    });
+
+    layer.querySelectorAll<HTMLButtonElement>("[data-tpl-share]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.dataset.tplShare!;
+        const nextShared = btn.dataset.tplShared !== "1";
+        btn.disabled = true;
+        try {
+          await api.updateTemplate(id, { shared: nextShared });
+          await refreshTemplates();
+          renderModal();
+          toast(nextShared ? "Template is now shared with all Cloudron users" : "Template is now private", "success");
+        } catch (err) {
+          toast(err instanceof Error ? err.message : String(err), "error");
+          btn.disabled = false;
+        }
+      });
+    });
+
+    layer.querySelectorAll<HTMLButtonElement>("[data-tpl-delete]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.dataset.tplDelete!;
+        if (!window.confirm("Delete this custom template permanently? Existing instances created from it are unaffected.")) {
+          return;
+        }
+        btn.disabled = true;
+        try {
+          await api.deleteTemplate(id);
+          await refreshTemplates();
+          renderApp(false);
+          renderModal();
+          toast("Template deleted", "info");
         } catch (err) {
           toast(err instanceof Error ? err.message : String(err), "error");
           btn.disabled = false;
@@ -2561,6 +3274,8 @@ function renderModal(): void {
             <button class="action-sheet-btn" id="ma-preview"><span>Preview &amp; Public Share${inst.publicShareCount > 0 ? ` (${inst.publicShareCount})` : ""}</span><span>🌐</span></button>
             <button class="action-sheet-btn" id="ma-secrets"><span>Secrets Vault${inst.secretCount > 0 ? ` (${inst.secretCount})` : ""}</span><span>🔑</span></button>
             <button class="action-sheet-btn" id="ma-snippets"><span>Quick Snippets</span><span>⚡</span></button>
+            <button class="action-sheet-btn" id="ma-save-template"><span>Save as Custom Template</span><span>📦</span></button>
+            <button class="action-sheet-btn" id="ma-templates"><span>Custom Templates &amp; Blueprints</span><span>🔨</span></button>
             <button class="action-sheet-btn" id="ma-clone"><span>Clone Instance</span><span>⧉</span></button>
             <button class="action-sheet-btn" id="ma-export"><span>Export Archive (.tar.gz)</span><span>⬇</span></button>
             <button class="action-sheet-btn" id="ma-api-tokens"><span>API Tokens &amp; MCP</span><span>🔌</span></button>
@@ -2624,6 +3339,15 @@ function renderModal(): void {
     });
     layer.querySelector("#ma-snippets")?.addEventListener("click", () => {
       state.modal = "snippets";
+      renderModal();
+    });
+    layer.querySelector("#ma-save-template")?.addEventListener("click", () => {
+      state.modal = "save-template";
+      renderModal();
+    });
+    layer.querySelector("#ma-templates")?.addEventListener("click", async () => {
+      await refreshTemplates();
+      state.modal = "templates";
       renderModal();
     });
     layer.querySelector("#ma-clone")?.addEventListener("click", () => {
@@ -2746,8 +3470,7 @@ function renderModal(): void {
 
   layer.querySelector("#modal-backdrop")?.addEventListener("click", (e) => {
     if (e.target === e.currentTarget) {
-      state.modal = null;
-      renderModal();
+      closeActiveModal();
     }
   });
 }
@@ -3002,10 +3725,10 @@ function renderApp(connectIfRunning: boolean): void {
     ? `${state.instances.length}/${state.limits.maxInstancesPerUser} · ${runningCount} on`
     : `${state.instances.length}`;
 
-  // Show quick search filter when user has 4+ instances
+  // Show quick search filter when user has 3+ instances
   const filterWrap = document.getElementById("sidebar-filter-wrap");
   if (filterWrap) {
-    filterWrap.style.display = state.instances.length >= 4 ? "block" : "none";
+    filterWrap.style.display = state.instances.length >= 3 ? "block" : "none";
   }
   const needle = state.sidebarFilter.trim().toLowerCase();
   const visibleInstances = needle
@@ -3052,7 +3775,7 @@ function renderApp(connectIfRunning: boolean): void {
               ${inst.stats ? `<span>·</span><span>${formatUptime(inst.stats.uptimeMs)}</span>` : ""}
               ${inst.desktop ? `<span title="Graphical Desktop enabled (/dev/fb0)">🖥️</span>` : ""}
               ${inst.keepAlive ? `<span title="Keep running (idle auto-stop disabled)" style="color:var(--accent);">∞</span>` : ""}
-              ${inst.autoStartOnBoot ? `<span title="Auto-starts on app restart" style="color:var(--success);">↻</span>` : ""}
+              ${inst.autoStartOnBoot ? `<span title="Auto-starts on app restart" style="color:var(--green);">↻</span>` : ""}
               ${inst.publicShareCount > 0 ? `<span title="${inst.publicShareCount} public share link(s)">🌐</span>` : ""}
             </div>
           </div>
@@ -3081,6 +3804,12 @@ function renderApp(connectIfRunning: boolean): void {
         const id = btn.dataset.copyId || "";
         try {
           await navigator.clipboard.writeText(id);
+          btn.textContent = "✓";
+          btn.classList.add("copied");
+          window.setTimeout(() => {
+            btn.textContent = "Copy";
+            btn.classList.remove("copied");
+          }, 1200);
           toast(`Copied ID: ${id}`, "success");
         } catch {
           window.prompt("Copy instance ID:", id);
@@ -3089,13 +3818,24 @@ function renderApp(connectIfRunning: boolean): void {
     });
   }
 
-  // Sidebar footer (2-row layout so full username is never squashed)
+  // Sidebar footer (balanced full-width Templates + 2-column Secrets / API + full user row)
   const user = state.auth.user!;
   const footerEl = document.getElementById("sidebar-footer")!;
+  const isBuildingTemplate =
+    state.activeBuildJob?.status === "running" || state.templateBuilds.some((b) => b.status === "running");
+  const tplCountBadge = isBuildingTemplate
+    ? `<span class="sidebar-tool-count building">Building…</span>`
+    : state.templates.length > 0
+      ? `<span class="sidebar-tool-count">${state.templates.length}</span>`
+      : `<span class="sidebar-tool-count">New</span>`;
   footerEl.innerHTML = `
     <div class="sidebar-footer-tools">
+      <button class="sidebar-tool-btn sidebar-tool-full" id="btn-templates" title="Custom Templates &amp; Blueprint Builder">
+        <span>📦 Templates &amp; Blueprints</span>
+        ${tplCountBadge}
+      </button>
       <button class="sidebar-tool-btn" id="btn-user-secrets" title="Encrypted Secret Vault">🔑 Secrets</button>
-      <button class="sidebar-tool-btn" id="btn-api-tokens" title="REST API Tokens & MCP">🔌 API / MCP</button>
+      <button class="sidebar-tool-btn" id="btn-api-tokens" title="REST API Tokens &amp; MCP">🔌 API &amp; MCP</button>
     </div>
     <div class="sidebar-footer-user">
       <div class="avatar">${escapeHtml(initials(user.name))}</div>
@@ -3106,6 +3846,12 @@ function renderApp(connectIfRunning: boolean): void {
       <button class="btn-ghost btn-sm" id="btn-logout" title="Sign out">Out</button>
     </div>
   `;
+  document.getElementById("btn-templates")!.addEventListener("click", async () => {
+    setSidebarOpen(false);
+    await refreshTemplates();
+    state.modal = "templates";
+    renderModal();
+  });
   document.getElementById("btn-api-tokens")!.addEventListener("click", async () => {
     setSidebarOpen(false);
     try {
@@ -3157,16 +3903,32 @@ function renderApp(connectIfRunning: boolean): void {
     filesDrawerEl.style.display = "none";
     overlayEl.innerHTML = `
       <div class="stopped-overlay">
-        <h2>Spin up a personal Linux playground</h2>
-        <p style="color:var(--text-secondary);max-width:460px;margin:0;">
-          Each instance runs an isolated Linux 7.x kernel with its own persistent OS overlay and <code>/work</code>
-          folder stored safely on your Cloudron server.
-        </p>
-        <button class="btn btn-primary" id="hero-create-btn" style="margin-top:8px;">+ New Linux Instance</button>
+        <div class="stage-card">
+          ${BRAND_SVG}
+          <h2>Spin up a personal Linux playground</h2>
+          <p>
+            Boot isolated Alpine, Debian 13, or BusyBox Linux instances in under a second — with persistent
+            <code>/work</code> storage, reusable custom templates, and optional Browser-Compute.
+          </p>
+          <div class="stage-card-actions">
+            <button class="btn btn-primary" id="hero-create-btn">+ New Linux Instance</button>
+            <button class="btn" id="hero-templates-btn">📦 Templates${state.templates.length > 0 ? ` (${state.templates.length})` : ""}</button>
+            <button class="btn btn-ghost" id="hero-import-btn">⬆ Import</button>
+          </div>
+        </div>
       </div>
     `;
     document.getElementById("hero-create-btn")?.addEventListener("click", () => {
       state.modal = "create";
+      renderModal();
+    });
+    document.getElementById("hero-templates-btn")?.addEventListener("click", async () => {
+      await refreshTemplates();
+      state.modal = "templates";
+      renderModal();
+    });
+    document.getElementById("hero-import-btn")?.addEventListener("click", () => {
+      state.modal = "import";
       renderModal();
     });
     return;
@@ -3190,14 +3952,14 @@ function renderApp(connectIfRunning: boolean): void {
       <div class="topbar-flags">
         ${
           inst.computeMode === "browser"
-            ? `<span class="flag-chip purple" title="Running locally on your browser CPU & RAM (0% Cloudron server load)">💻 Local</span>`
+            ? `<span class="flag-chip teal" title="Running locally on your browser CPU & RAM (0% Cloudron server load)">💻 Local</span>`
             : ""
         }
         ${inst.desktop ? `<span class="flag-chip ${inst.displayActive ? "green" : ""}" title="Graphical Desktop (/dev/fb0 · ${inst.desktopSize})">🖥️</span>` : ""}
         ${inst.keepAlive ? `<span class="flag-chip accent" title="Keep running (idle auto-stop disabled)">∞</span>` : ""}
         ${inst.autoStartOnBoot ? `<span class="flag-chip green" title="Auto-starts on Cloudron/app restart">↻</span>` : ""}
         ${inst.startupCommand ? `<span class="flag-chip" title="Startup command: ${escapeHtml(inst.startupCommand)}">⚡</span>` : ""}
-        ${inst.egressPolicy && inst.egressPolicy.mode !== "allow-all" ? `<span class="flag-chip purple" title="Outbound egress ${escapeHtml(inst.egressPolicy.mode)} (${inst.egressPolicy.domains.length} rule(s))">🛡️ ${escapeHtml(inst.egressPolicy.mode === "allowlist" ? "Allow" : "Deny")}</span>` : ""}
+        ${inst.egressPolicy && inst.egressPolicy.mode !== "allow-all" ? `<span class="flag-chip amber" title="Outbound egress ${escapeHtml(inst.egressPolicy.mode)} (${inst.egressPolicy.domains.length} rule(s))">🛡️ ${escapeHtml(inst.egressPolicy.mode === "allowlist" ? "Allow" : "Deny")}</span>` : ""}
         ${inst.snapshotCount > 0 ? `<button type="button" class="flag-chip accent" id="chip-snapshots" style="border:none;cursor:pointer;" title="${inst.snapshotCount} saved VM snapshot(s) — click to manage">📸 ${inst.snapshotCount}</button>` : ""}
         ${inst.diskError ? `<span class="flag-chip" style="background:rgba(248,113,113,0.18);color:var(--red);" title="Disk write error: ${escapeHtml(inst.diskError)}">⚠️ Disk</span>` : ""}
         ${inst.publicShareCount > 0 ? `<span class="flag-chip accent" title="${inst.publicShareCount} active public share link(s)">🌐 ${inst.publicShareCount}</span>` : ""}
@@ -3249,6 +4011,7 @@ function renderApp(connectIfRunning: boolean): void {
                  <button class="dropdown-item" id="dm-settings" ${isBusy ? "disabled" : ""}><span>⚙ Settings</span><span class="dropdown-hint">RAM / Boot</span></button>
                  <button class="dropdown-item" id="dm-secrets"><span>🔑 Instance Secrets</span>${inst.secretCount > 0 ? `<span class="dropdown-hint">${inst.secretCount}</span>` : ""}</button>
                  <div class="dropdown-sep"></div>
+                 <button class="dropdown-item" id="dm-save-template" ${isBusy ? "disabled" : ""}><span>📦 Save as Template</span><span class="dropdown-hint">Golden</span></button>
                  <button class="dropdown-item" id="dm-clone" ${isBusy ? "disabled" : ""}><span>⧉ Clone Instance</span></button>
                  <button class="dropdown-item" id="dm-export"><span>⬇ Export Archive</span><span class="dropdown-hint">.tar.gz</span></button>
                  <div class="dropdown-sep"></div>
@@ -3312,6 +4075,12 @@ function renderApp(connectIfRunning: boolean): void {
   };
   document.getElementById("dm-snapshots")?.addEventListener("click", () => void openSnapshotsModal());
   document.getElementById("chip-snapshots")?.addEventListener("click", () => void openSnapshotsModal());
+  document.getElementById("dm-save-template")?.addEventListener("click", () => {
+    state.moreMenuOpen = false;
+    state.modal = "save-template";
+    renderApp(false);
+    renderModal();
+  });
   document.getElementById("dm-clone")?.addEventListener("click", () => {
     state.moreMenuOpen = false;
     void handleClone(inst.id);
@@ -3411,8 +4180,8 @@ function renderApp(connectIfRunning: boolean): void {
           !isDesktopActive
             ? `<button class="btn-ghost btn-sm" id="btn-keybar-toggle" title="Toggle extra keys bar">⌨</button>
                <button class="btn-ghost btn-sm" id="btn-search-toggle" title="Find in terminal">Find</button>
-               <button class="btn-ghost btn-sm" id="btn-font-dec" title="Smaller font">A-</button>
-               <button class="btn-ghost btn-sm" id="btn-font-inc" title="Larger font">A+</button>
+               <button class="btn-ghost btn-sm" id="btn-font-dec" title="Smaller font (${state.fontSize}px)">A-</button>
+               <button class="btn-ghost btn-sm" id="btn-font-inc" title="Larger font (${state.fontSize}px)">A+</button>
                <button class="btn-ghost btn-sm" id="btn-reconnect" title="Reconnect terminal">↻</button>`
             : ""
         }
@@ -3493,6 +4262,7 @@ function renderApp(connectIfRunning: boolean): void {
     document.getElementById("term-keybar")?.classList.remove("visible");
     const browserSupport = isBrowserComputeSupported();
     const browserBlockedHere = inst.computeMode === "browser" && !browserSupport.ok;
+    const isTransitioning = inst.status === "starting" || inst.status === "stopping";
     const statusLabel =
       inst.status === "starting"
         ? inst.computeMode === "browser"
@@ -3502,38 +4272,59 @@ function renderApp(connectIfRunning: boolean): void {
           ? inst.computeMode === "browser"
             ? "Syncing /work to Cloudron & stopping…"
             : "Syncing disks & shutting down…"
-          : inst.status === "error"
-            ? `Failed to start: ${inst.errorMessage || "Unknown error"}`
-            : browserBlockedHere
-              ? browserSupport.reason || "Browser-Compute is not supported in this browser."
-              : inst.computeMode === "browser"
-                ? "Browser-VM is stopped (runs locally on your CPU & RAM)"
-                : "Instance is stopped";
+          : browserBlockedHere
+            ? browserSupport.reason || "Browser-Compute is not supported in this browser."
+            : inst.computeMode === "browser"
+              ? "Browser-VM is stopped — runs locally on your CPU & RAM with 0% server load."
+              : "Instance is stopped. Start it to attach a shell or graphical desktop.";
 
     overlayEl.innerHTML = `
       <div class="stopped-overlay">
-        <div style="display:flex;gap:6px;align-items:center;">
-          <div class="badge badge-${inst.distro}" style="font-size:12px;padding:3px 10px;">${inst.distro}</div>
-          ${inst.computeMode === "browser" ? `<span class="compute-pill browser">💻 Browser-Compute</span>` : `<span class="compute-pill server">☁️ Server</span>`}
-          ${inst.desktop ? `<span class="flag-chip">🖥️ ${inst.desktopSize}</span>` : ""}
-        </div>
-        <h2 style="margin:4px 0 0;">${escapeHtml(inst.name)}</h2>
-        <p style="color:var(--text-secondary);margin:0;max-width:480px;">${escapeHtml(statusLabel)}</p>
-        <div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:center;margin-top:8px;">
+        <div class="stage-card">
+          <div class="stage-card-specs">
+            <span class="badge badge-${inst.distro}" style="font-size:11.5px;padding:2px 9px;">${inst.distro}</span>
+            ${inst.computeMode === "browser" ? `<span class="compute-pill browser">💻 Browser-Compute</span>` : `<span class="compute-pill server">☁️ Server</span>`}
+            <span class="flag-chip">${inst.cpus} vCPU · ${inst.memoryMiB} MiB</span>
+            ${inst.desktop ? `<span class="flag-chip">🖥️ ${inst.desktopSize}</span>` : ""}
+          </div>
+          <h2>${escapeHtml(inst.name)}</h2>
           ${
-            (inst.status === "stopped" || inst.status === "error") && !browserBlockedHere
-              ? `<button class="btn btn-primary" id="overlay-start-btn">${inst.computeMode === "browser" ? "Start in Browser" : "Start Instance"}</button>`
-              : ""
+            inst.status === "error"
+              ? `<div class="stage-error-box">${escapeHtml(inst.errorMessage || "Failed to start instance.")}</div>`
+              : `<p style="display:inline-flex;align-items:center;gap:8px;justify-content:center;">${isTransitioning ? `<span class="spinner" aria-hidden="true"></span>` : ""}<span>${escapeHtml(statusLabel)}</span></p>`
           }
-          ${
-            browserBlockedHere
-              ? `<button class="btn btn-primary" id="overlay-switch-server-btn">Switch to ☁️ Server &amp; Start</button>`
-              : ""
-          }
+          <div class="stage-card-actions">
+            ${
+              (inst.status === "stopped" || inst.status === "error") && !browserBlockedHere
+                ? `<button class="btn btn-primary" id="overlay-start-btn">${inst.computeMode === "browser" ? "▶ Start in Browser" : "▶ Start Instance"}</button>`
+                : ""
+            }
+            ${
+              browserBlockedHere
+                ? `<button class="btn btn-primary" id="overlay-switch-server-btn">Switch to ☁️ Server &amp; Start</button>`
+                : ""
+            }
+            ${
+              !isTransitioning
+                ? `<button class="btn" id="overlay-settings-btn">⚙ Settings</button>
+                   <button class="btn btn-ghost" id="overlay-files-btn">📁 /work</button>`
+                : ""
+            }
+          </div>
         </div>
       </div>
     `;
     document.getElementById("overlay-start-btn")?.addEventListener("click", () => void handleStart(inst.id));
+    document.getElementById("overlay-settings-btn")?.addEventListener("click", () => {
+      state.modal = "rename";
+      renderModal();
+    });
+    document.getElementById("overlay-files-btn")?.addEventListener("click", () => {
+      state.filesOpen = true;
+      localStorage.setItem("kernbox:filesOpen", "1");
+      renderApp(false);
+      void refreshFiles();
+    });
     document.getElementById("overlay-switch-server-btn")?.addEventListener("click", async () => {
       try {
         await api.updateInstance(inst.id, { computeMode: "server" });
@@ -3553,6 +4344,10 @@ function adjustFont(delta: number): void {
     term.options.fontSize = state.fontSize;
     fitAddon?.fit();
   }
+  const dec = document.getElementById("btn-font-dec");
+  const inc = document.getElementById("btn-font-inc");
+  if (dec) dec.title = `Smaller font (${state.fontSize}px)`;
+  if (inc) inc.title = `Larger font (${state.fontSize}px)`;
 }
 
 async function bootstrapAuthenticated(): Promise<void> {
@@ -3567,7 +4362,7 @@ async function bootstrapAuthenticated(): Promise<void> {
     state.unkernelVersion = me.unkernelVersion;
     browserVms.setUnkernelVersion(me.unkernelVersion);
   }
-  await refreshInstances(true);
+  await Promise.all([refreshInstances(true), refreshTemplates()]);
   if (state.filesOpen) void refreshFiles();
 
   if (pollTimer) window.clearInterval(pollTimer);
@@ -3662,9 +4457,15 @@ async function init(): Promise<void> {
     }
   });
   document.addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && state.moreMenuOpen) {
+    if (e.key !== "Escape") return;
+    if (state.modal) {
+      e.preventDefault();
+      closeActiveModal(true);
+    } else if (state.moreMenuOpen) {
       state.moreMenuOpen = false;
       renderApp(false);
+    } else if (state.sidebarOpen) {
+      setSidebarOpen(false);
     }
   });
   try {

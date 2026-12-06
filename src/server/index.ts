@@ -159,13 +159,172 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         defaultCpus: config.defaultCpus,
         maxCpusPerInstance: config.maxCpusPerInstance,
         idleTimeoutMinutes: Math.round(config.idleTimeoutMs / 60_000),
-        maxSnapshotsPerInstance: config.maxSnapshotsPerInstance
+        maxSnapshotsPerInstance: config.maxSnapshotsPerInstance,
+        maxTemplatesPerUser: config.maxTemplatesPerUser
       }
     });
   });
 
   api.get("/distros", (_req, res) => {
     res.json({ distros: distros.listDistros() });
+  });
+
+  // ---- Reusable Custom Templates & Declarative Blueprint Builder ----
+
+  api.get("/templates", auth.requireScope("read"), async (req: AuthenticatedRequest, res) => {
+    try {
+      const templates = await vmManager.listTemplates(req.user!.id);
+      const builds = vmManager.listTemplateBuilds(req.user!.id);
+      res.json({ templates, builds });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.post("/templates/from-instance", auth.requireScope("full"), async (req: AuthenticatedRequest, res) => {
+    try {
+      const instanceRef = typeof req.body?.instanceId === "string" ? req.body.instanceId.trim() : "";
+      if (!instanceRef) {
+        res.status(400).json({ error: "instanceId is required" });
+        return;
+      }
+      const resolved = await storage.resolveInstanceMeta(req.user!.id, instanceRef);
+      if (!resolved) {
+        res.status(404).json({ error: "Source instance not found" });
+        return;
+      }
+      const resolvedId = resolved.id;
+      const name = typeof req.body?.name === "string" ? req.body.name : "";
+      const description = typeof req.body?.description === "string" ? req.body.description : undefined;
+      const shared = req.body?.shared === true;
+      const includeWork = req.body?.includeWork === true;
+      const recipe = typeof req.body?.recipe === "string" ? req.body.recipe : undefined;
+      const template = await vmManager.saveInstanceAsTemplate(
+        req.user!.id,
+        req.user!.name || req.user!.username || req.user!.id,
+        resolvedId,
+        { name, description, shared, includeWork, recipe }
+      );
+      res.status(201).json({ template });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.post("/templates/build", auth.requireScope("full"), async (req: AuthenticatedRequest, res) => {
+    try {
+      const name = typeof req.body?.name === "string" ? req.body.name : "";
+      const description = typeof req.body?.description === "string" ? req.body.description : undefined;
+      const shared = req.body?.shared === true;
+      const distro = isValidDistroId(req.body?.distro) ? req.body.distro : "alpine";
+      const recipe = typeof req.body?.recipe === "string" ? req.body.recipe : "";
+      const startupCommand = typeof req.body?.startupCommand === "string" ? req.body.startupCommand : undefined;
+      const memoryMiB = typeof req.body?.memoryMiB === "number" ? req.body.memoryMiB : undefined;
+      const cpus = typeof req.body?.cpus === "number" ? req.body.cpus : undefined;
+      const desktop = req.body?.desktop === true;
+      const desktopSize =
+        req.body?.desktopSize === "800x600" || req.body?.desktopSize === "1024x640" || req.body?.desktopSize === "1280x720"
+          ? req.body.desktopSize
+          : undefined;
+      const keepAlive = req.body?.keepAlive === true;
+      const egressPolicy =
+        req.body?.egressPolicy && typeof req.body.egressPolicy === "object" ? req.body.egressPolicy : undefined;
+
+      const job = await vmManager.startTemplateBuild(
+        req.user!.id,
+        req.user!.name || req.user!.username || req.user!.id,
+        {
+          name,
+          description,
+          shared,
+          distro,
+          recipe,
+          startupCommand,
+          memoryMiB,
+          cpus,
+          desktop,
+          desktopSize,
+          keepAlive,
+          egressPolicy
+        }
+      );
+      res.status(202).json({ job });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.get("/templates/builds/:jobId", auth.requireScope("read"), (req: AuthenticatedRequest, res) => {
+    const jobId = paramStr(req.params.jobId);
+    const job = vmManager.getTemplateBuild(req.user!.id, jobId);
+    if (!job) {
+      res.status(404).json({ error: "Build job not found" });
+      return;
+    }
+    res.json({ job });
+  });
+
+  api.post("/templates/:id/rebuild", auth.requireScope("full"), async (req: AuthenticatedRequest, res) => {
+    try {
+      const id = paramStr(req.params.id);
+      const job = await vmManager.rebuildTemplate(
+        req.user!.id,
+        req.user!.name || req.user!.username || req.user!.id,
+        id,
+        {
+          name: typeof req.body?.name === "string" ? req.body.name : undefined,
+          description: typeof req.body?.description === "string" ? req.body.description : undefined,
+          shared: typeof req.body?.shared === "boolean" ? req.body.shared : undefined,
+          recipe: typeof req.body?.recipe === "string" ? req.body.recipe : undefined,
+          startupCommand: typeof req.body?.startupCommand === "string" ? req.body.startupCommand : undefined,
+          memoryMiB: typeof req.body?.memoryMiB === "number" ? req.body.memoryMiB : undefined,
+          cpus: typeof req.body?.cpus === "number" ? req.body.cpus : undefined,
+          desktop: typeof req.body?.desktop === "boolean" ? req.body.desktop : undefined,
+          desktopSize:
+            req.body?.desktopSize === "800x600" || req.body?.desktopSize === "1024x640" || req.body?.desktopSize === "1280x720"
+              ? req.body.desktopSize
+              : undefined,
+          keepAlive: typeof req.body?.keepAlive === "boolean" ? req.body.keepAlive : undefined,
+          egressPolicy:
+            req.body?.egressPolicy && typeof req.body.egressPolicy === "object" ? req.body.egressPolicy : undefined
+        }
+      );
+      res.status(202).json({ job });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.patch("/templates/:id", auth.requireScope("full"), async (req: AuthenticatedRequest, res) => {
+    try {
+      const id = paramStr(req.params.id);
+      const template = await vmManager.updateTemplate(req.user!.id, id, {
+        name: typeof req.body?.name === "string" ? req.body.name : undefined,
+        description: typeof req.body?.description === "string" ? req.body.description : undefined,
+        shared: typeof req.body?.shared === "boolean" ? req.body.shared : undefined,
+        startupCommand: typeof req.body?.startupCommand === "string" ? req.body.startupCommand : undefined,
+        recipe:
+          req.body?.recipe === null ? null : typeof req.body?.recipe === "string" ? req.body.recipe : undefined,
+        memoryMiB: typeof req.body?.memoryMiB === "number" ? req.body.memoryMiB : undefined,
+        cpus: typeof req.body?.cpus === "number" ? req.body.cpus : undefined,
+        keepAlive: typeof req.body?.keepAlive === "boolean" ? req.body.keepAlive : undefined,
+        egressPolicy:
+          req.body?.egressPolicy && typeof req.body.egressPolicy === "object" ? req.body.egressPolicy : undefined
+      });
+      res.json({ template });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.delete("/templates/:id", auth.requireScope("full"), async (req: AuthenticatedRequest, res) => {
+    try {
+      const id = paramStr(req.params.id);
+      await vmManager.deleteTemplate(req.user!.id, id);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
   });
 
   // Stream base distro .erofs images (with Range support) to authenticated Browser-Compute VMs
@@ -325,9 +484,20 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
   api.post("/instances", auth.requireScope("full"), async (req: AuthenticatedRequest, res) => {
     try {
       const name = typeof req.body?.name === "string" ? req.body.name : "";
+      const templateId =
+        typeof req.body?.templateId === "string" && req.body.templateId.trim()
+          ? req.body.templateId.trim()
+          : undefined;
+      const includeTemplateWork =
+        typeof req.body?.includeTemplateWork === "boolean" ? req.body.includeTemplateWork : undefined;
       const distro = isValidDistroId(req.body?.distro) ? req.body.distro : "alpine";
-      const computeMode = req.body?.computeMode === "browser" ? "browser" : "server";
-      const desktop = req.body?.desktop === true;
+      const computeMode =
+        req.body?.computeMode === "browser"
+          ? "browser"
+          : req.body?.computeMode === "server"
+            ? "server"
+            : undefined;
+      const desktop = typeof req.body?.desktop === "boolean" ? req.body.desktop : undefined;
       const desktopSize =
         req.body?.desktopSize === "800x600" || req.body?.desktopSize === "1024x640" || req.body?.desktopSize === "1280x720"
           ? req.body.desktopSize
@@ -337,21 +507,22 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       const browserCamera = typeof req.body?.browserCamera === "boolean" ? req.body.browserCamera : undefined;
       const memoryMiB = typeof req.body?.memoryMiB === "number" ? req.body.memoryMiB : undefined;
       const cpus = typeof req.body?.cpus === "number" ? req.body.cpus : undefined;
-      const network = typeof req.body?.network === "boolean" ? req.body.network : true;
+      const network = typeof req.body?.network === "boolean" ? req.body.network : undefined;
       const egressPolicy = req.body?.egressPolicy && typeof req.body.egressPolicy === "object" ? req.body.egressPolicy : undefined;
-      const keepAlive = req.body?.keepAlive === true;
+      const keepAlive = typeof req.body?.keepAlive === "boolean" ? req.body.keepAlive : undefined;
       const autoStartOnBoot = req.body?.autoStartOnBoot === true;
-      const startupCommand = typeof req.body?.startupCommand === "string" ? req.body.startupCommand : "";
+      const startupCommand = typeof req.body?.startupCommand === "string" ? req.body.startupCommand : undefined;
       const tailscale = req.body?.tailscale && typeof req.body.tailscale === "object" ? req.body.tailscale : undefined;
       const tailscaleAuthKey = typeof req.body?.tailscaleAuthKey === "string" ? req.body.tailscaleAuthKey : undefined;
       const netbird = req.body?.netbird && typeof req.body.netbird === "object" ? req.body.netbird : undefined;
       const netbirdSetupKey = typeof req.body?.netbirdSetupKey === "string" ? req.body.netbirdSetupKey : undefined;
-      const autoStart = req.body?.autoStart === true && computeMode === "server";
 
       let instance = await vmManager.createInstance({
         userId: req.user!.id,
         name,
         distro,
+        templateId,
+        includeTemplateWork,
         computeMode,
         desktop,
         desktopSize,
@@ -370,7 +541,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         netbird,
         netbirdSetupKey
       });
-      if (autoStart) {
+      if (req.body?.autoStart === true && instance.computeMode === "server") {
         instance = await vmManager.startInstance(req.user!.id, instance.id);
       }
       res.status(201).json({ instance });
@@ -779,7 +950,8 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
     try {
       const name = typeof req.body?.name === "string" ? req.body.name : undefined;
-      const instance = await vmManager.cloneInstance(req.user!.id, id, name);
+      const includeWork = typeof req.body?.includeWork === "boolean" ? req.body.includeWork : undefined;
+      const instance = await vmManager.cloneInstance(req.user!.id, id, name, { includeWork });
       res.status(201).json({ instance });
     } catch (err) {
       res.status(statusForError(err)).json({ error: errorMessage(err) });
@@ -1262,8 +1434,36 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
   });
 
-  // Static web frontend + SPA fallback
+  // Static web frontend + SPA fallback (serve pre-compressed .br/.gz for hashed /assets/*)
   if (fs.existsSync(config.webDistDir)) {
+    const webAssetsDir = path.join(config.webDistDir, "assets");
+    app.get("/assets/:file", (req, res, next) => {
+      const file = req.params.file;
+      if (!/^[A-Za-z0-9._-]+\.(js|css)$/.test(file)) {
+        next();
+        return;
+      }
+      const basePath = path.join(webAssetsDir, file);
+      const ae = String(req.headers["accept-encoding"] ?? "");
+      const mime = file.endsWith(".css") ? "text/css; charset=utf-8" : "text/javascript; charset=utf-8";
+      if (/\bbr\b/i.test(ae) && fs.existsSync(`${basePath}.br`)) {
+        res.setHeader("Content-Encoding", "br");
+        res.setHeader("Content-Type", mime);
+        res.setHeader("Vary", "Accept-Encoding");
+        res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+        res.sendFile(`${basePath}.br`);
+        return;
+      }
+      if (/\bgzip\b/i.test(ae) && fs.existsSync(`${basePath}.gz`)) {
+        res.setHeader("Content-Encoding", "gzip");
+        res.setHeader("Content-Type", mime);
+        res.setHeader("Vary", "Accept-Encoding");
+        res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+        res.sendFile(`${basePath}.gz`);
+        return;
+      }
+      next();
+    });
     app.use(express.static(config.webDistDir, { index: "index.html" }));
     app.get("/{*splat}", (req, res, next) => {
       if (
