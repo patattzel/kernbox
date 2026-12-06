@@ -2,7 +2,7 @@
 
 All notable changes to Kernbox will be documented in this file.
 
-## [0.14.0] - 2026-12-05
+## [0.14.0] - 2026-12-06
 
 ### Added
 - **Reusable Custom Templates / Golden Images (`📦 Templates`)**:
@@ -10,10 +10,17 @@ All notable changes to Kernbox will be documented in this file.
   - Supports private per-user templates and optional **🌐 Shared** templates visible across all Cloudron users (read-only for non-owners), persisted under `/app/data/templates/` with configurable `MAX_TEMPLATES_PER_USER` quota (default `16`).
   - Pick any saved Custom Template directly inside the **+ New Instance** modal or via `POST /api/instances` (`templateId`, `includeTemplateWork`) to stamp out isolated agent identities (e.g. `VpTechops`, `VpLegal`, `VpSecurity`) with pre-installed `git`, `uv`, Go CLI tools, or OpenTerminal in under a second.
 - **Declarative Blueprint Builder (Mini-Dockerfile) & 1-Click Rebuild**:
-  - Build custom templates from a declarative `/bin/sh -e` setup recipe (`POST /api/templates/build`) inside an ephemeral build VM with live streaming build logs (`GET /api/templates/builds/:jobId`), starter presets (**🤖 Agent Toolkit Alpine**, **🤖 Agent Toolkit Debian**, **🌐 Node + Python**), and 1-click **🔨 Rebuild** (`POST /api/templates/:id/rebuild`) whenever your toolset changes.
+  - Build custom templates from a declarative `/bin/sh -e` setup recipe (`POST /api/templates/build`) inside an ephemeral build VM with live streaming build logs (`GET /api/templates/builds/:jobId`), starter presets (**🤖 Agent Toolkit Alpine**, **🤖 Agent Toolkit Debian**, **🌐 Node + Python**), in-place recipe editing (**✎ Edit**), automatic `apk`/`apt` cache cleanup, and 1-click **🔨 Rebuild** (`POST /api/templates/:id/rebuild`).
 - **REST API, OpenAPI 3.1 & MCP Extensions (18 MCP Tools)**:
   - Added 4 new MCP tools (`kernbox_list_templates`, `kernbox_save_template`, `kernbox_delete_template`, `kernbox_clone_instance`), added `template` + `includeTemplateWork` parameters to `kernbox_create_instance`, and added optional `includeWork: false` to `POST /api/instances/:id/clone`.
-  - Bumped Service Worker cache to `kernbox-shell-v25`.
+
+### Upgraded & Optimized
+- **Upgraded `unkernel` to `0.3.0-261202-b033dc7`** (from `0.3.0-261130-3ef745b`).
+- **Pre-Compiled `WebAssembly.Module` Caching**: Caches compiled UP & SMP `unkernel.wasm` modules via `loadKernelModule()` across both Server-VMs (including Blueprint Builds) and Browser-VMs — faster boots and lower CPU spikes, plus transparent `cpuLimit` feedback in Browser-Compute.
+- **Detachable Terminal Survival Across Live Snapshots**: Spawns shell & startup tabs with `detachable: true` and automatically re-attaches surviving PTYs (`vm.attach(..., { replay: true })`) on snapshot restore so running shells, editors, and dev servers continue seamlessly.
+- **Gzip-Compressed Live VM Snapshots**: Compresses `vm.snap` transparently on disk (backwards-compatible with existing uncompressed snapshots), cutting snapshot storage & Cloudron backup size by ~65–80%.
+- **14.2 MB Smaller Web Build + Pre-Compressed `/assets/*`**: Pruned duplicate `unkernel` WASM/virgl assets from `dist/web/assets/`, split `@xterm/*` into its own vendor chunk (main JS down to 46 KB Brotli), and served hashed JS/CSS bundles with pre-compressed Brotli/Gzip & immutable caching.
+- **UX/UI Overhaul (Desktop & Mobile)**: Sticky modal headers/footers with `Escape`-to-close, segmented **💿 Base OS / 📦 Custom Templates** switcher in **+ New Instance**, balanced sidebar footer (`📦 Templates & Blueprints` full-width + `🔑 Secrets` / `🔌 API & MCP`), centered `.stage-card` Welcome & Stopped/Booting overlays with spinner, Debian rose / Browser teal semantic badges, responsive single-column mobile grids, refreshed `docs/` screenshots & MP4 showcase videos, and Service Worker cache bumped to `kernbox-shell-v27`.
 
 ## [0.13.2] - 2026-12-02
 

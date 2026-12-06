@@ -4,9 +4,11 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import type { Writable } from "node:stream";
 import {
+  bundledKernelUrl,
   createKernel,
   decodeSnapshot,
   encodeSnapshot,
+  loadKernelModule,
   MemoryFs,
   nodeFs,
   type GuestSocket,
@@ -16,6 +18,24 @@ import {
   type TailscaleSpec,
   type WorkerKernel
 } from "unkernel/node";
+
+// Cache compiled unkernel WebAssembly.Module instances (UP and SMP) so every
+// subsequent VM boot / blueprint build skips reading, SMP-patching & WASM compilation.
+const compiledKernelCache = new Map<boolean, Promise<WebAssembly.Module>>();
+function getCompiledKernelModule(smp: boolean): Promise<WebAssembly.Module> {
+  let cached = compiledKernelCache.get(smp);
+  if (!cached) {
+    cached = fsp
+      .readFile(bundledKernelUrl)
+      .then((bytes) => loadKernelModule(bytes, { smp }))
+      .catch((err) => {
+        compiledKernelCache.delete(smp);
+        throw err;
+      });
+    compiledKernelCache.set(smp, cached);
+  }
+  return cached;
+}
 import type { WebSocket } from "ws";
 import { exportInstanceArchive, extractInstanceArchive } from "./archive.js";
 import { registerKernboxCompatCommand } from "./arm64-compat.js";
@@ -1023,9 +1043,12 @@ export class VmManager {
         }
 
         const decodedRestore = restoreOpt ? decodeSnapshot(restoreOpt.snapBytes) : undefined;
+        const restoreTtys = decodedRestore?.ttys ? [...decodedRestore.ttys] : [];
+        const compiledKernel = await getCompiledKernelModule(cpus > 1);
 
         const vm = await createKernel({
           worker: true,
+          kernel: compiledKernel,
           ...(decodedRestore ? { restore: decodedRestore, transferRestore: true, mounts } : {}),
           distro: distroPath,
           disks: [{ kind: "file", path: paths.dataImgPath }],
@@ -1073,6 +1096,28 @@ export class VmManager {
         rt.vm = vm;
         rt.status = "running";
         rt.lastActivityMs = Date.now();
+
+        // Re-attach surviving detachable terminal sessions from a restored live snapshot
+        // so running shells, editors, or dev servers continue seamlessly with replay output.
+        if (restoreTtys.length > 0) {
+          for (const ttySnap of restoreTtys) {
+            try {
+              const pty = await vm.attach(ttySnap, {
+                cols: ttySnap.cols || 100,
+                rows: ttySnap.rows || 30,
+                replay: true
+              });
+              const id = `tab-${crypto.randomBytes(4).toString("hex")}`;
+              const title = `Shell ${rt.nextTabNum++}`;
+              const session = new TerminalSession(id, title, pty, () => {
+                rt.terminals.delete(id);
+              });
+              rt.terminals.set(id, session);
+            } catch (err) {
+              console.warn(`[vm:${meta.id}] Could not re-attach restored TTY ${ttySnap.id}:`, err);
+            }
+          }
+        }
 
         meta.lastStartedAt = new Date().toISOString();
         meta.updatedAt = meta.lastStartedAt;
@@ -1468,8 +1513,10 @@ export class VmManager {
         const distroPath = await this.distros.resolveDistroPath(params.distro);
 
         appendLog(`>>> Booting temporary build VM...\n`);
+        const compiledKernel = await getCompiledKernelModule(cpus > 1);
         vm = await createKernel({
           worker: true,
+          kernel: compiledKernel,
           distro: distroPath,
           disks: [{ kind: "file", path: tmpDisk }],
           net: {
@@ -1573,8 +1620,17 @@ export class VmManager {
           throw new Error(`Recipe exited with code ${exitCode ?? "unknown"}`);
         }
 
-        appendLog(`\n>>> Recipe succeeded! Cleaning temp files & syncing disk...\n`);
-        await vm.exec("/bin/sh", ["-c", "rm -f /tmp/kernbox-recipe.sh && sync"], { user: "root" }).catch(() => {});
+        appendLog(`\n>>> Recipe succeeded! Cleaning package caches & syncing disk...\n`);
+        await vm
+          .exec(
+            "/bin/sh",
+            [
+              "-c",
+              "rm -rf /tmp/kernbox-recipe.sh /var/cache/apk/* /var/cache/apt/archives/*.deb /var/lib/apt/lists/* 2>/dev/null || true; sync"
+            ],
+            { user: "root" }
+          )
+          .catch(() => {});
         await vm.sync({ timeout: 10_000 }).catch(() => {});
 
         try {
@@ -2093,7 +2149,9 @@ export class VmManager {
       cols: 100,
       rows: 30,
       term: "xterm-256color",
-      env: secretEnv
+      env: secretEnv,
+      detachable: true,
+      detachTimeout: 120_000
     });
     const session = new TerminalSession("startup", "⚡ Startup", pty, () => {}, { retainAfterExit: true });
     rt.terminals.set("startup", session);
@@ -2120,8 +2178,22 @@ export class VmManager {
 
     const pty =
       meta?.distro === "base"
-        ? await rt.vm.spawn("/bin/sh", [], { cols, rows, term: "xterm-256color", env: secretEnv })
-        : await rt.vm.spawn(undefined, undefined, { cols, rows, term: "xterm-256color", env: secretEnv });
+        ? await rt.vm.spawn("/bin/sh", [], {
+            cols,
+            rows,
+            term: "xterm-256color",
+            env: secretEnv,
+            detachable: true,
+            detachTimeout: 120_000
+          })
+        : await rt.vm.spawn(undefined, undefined, {
+            cols,
+            rows,
+            term: "xterm-256color",
+            env: secretEnv,
+            detachable: true,
+            detachTimeout: 120_000
+          });
 
     const id = `tab-${crypto.randomBytes(4).toString("hex")}`;
     const title = `Shell ${rt.nextTabNum++}`;

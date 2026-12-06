@@ -4,9 +4,12 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
+import zlib from "node:zlib";
 import type { DesktopSizePreset, DistroId, InstanceSnapshotSummary } from "./types.js";
 
 const execFileAsync = promisify(execFile);
+const gzipAsync = promisify(zlib.gzip);
+const gunzipAsync = promisify(zlib.gunzip);
 
 const SNAPSHOT_ID_RE = /^[a-z0-9][a-z0-9-]{2,63}$/;
 
@@ -185,7 +188,8 @@ export class SnapshotStore {
     await fsp.mkdir(sp.dir, { recursive: true, mode: 0o700 });
 
     try {
-      await fsp.writeFile(sp.vmSnapPath, params.encodedVmSnap, { mode: 0o600 });
+      const compressedSnap = await gzipAsync(params.encodedVmSnap, { level: 3 });
+      await fsp.writeFile(sp.vmSnapPath, compressedSnap, { mode: 0o600 });
       await copySparseFilePreserve(params.sourceDataImgPath, sp.diskImgPath);
       await fsp.chmod(sp.diskImgPath, 0o600).catch(() => {});
 
@@ -195,7 +199,7 @@ export class SnapshotStore {
         await fsp.chmod(sp.diskKwsnapPath, 0o600).catch(() => {});
       }
 
-      const ramSnapBytes = params.encodedVmSnap.byteLength;
+      const ramSnapBytes = compressedSnap.byteLength;
       const diskSnapBytes = await allocatedBytes(sp.diskImgPath);
       const stored: StoredSnapshotMeta = {
         ...params.meta,
@@ -252,7 +256,8 @@ export class SnapshotStore {
 
   async readVmSnapBytes(instanceDir: string, snapshotId: string): Promise<Uint8Array> {
     const sp = this.snapshotPaths(instanceDir, snapshotId);
-    const buf = await fsp.readFile(sp.vmSnapPath);
+    const raw = await fsp.readFile(sp.vmSnapPath);
+    const buf = raw.byteLength >= 2 && raw[0] === 0x1f && raw[1] === 0x8b ? await gunzipAsync(raw) : raw;
     return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
   }
 

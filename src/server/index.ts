@@ -1434,8 +1434,36 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
   });
 
-  // Static web frontend + SPA fallback
+  // Static web frontend + SPA fallback (serve pre-compressed .br/.gz for hashed /assets/*)
   if (fs.existsSync(config.webDistDir)) {
+    const webAssetsDir = path.join(config.webDistDir, "assets");
+    app.get("/assets/:file", (req, res, next) => {
+      const file = req.params.file;
+      if (!/^[A-Za-z0-9._-]+\.(js|css)$/.test(file)) {
+        next();
+        return;
+      }
+      const basePath = path.join(webAssetsDir, file);
+      const ae = String(req.headers["accept-encoding"] ?? "");
+      const mime = file.endsWith(".css") ? "text/css; charset=utf-8" : "text/javascript; charset=utf-8";
+      if (/\bbr\b/i.test(ae) && fs.existsSync(`${basePath}.br`)) {
+        res.setHeader("Content-Encoding", "br");
+        res.setHeader("Content-Type", mime);
+        res.setHeader("Vary", "Accept-Encoding");
+        res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+        res.sendFile(`${basePath}.br`);
+        return;
+      }
+      if (/\bgzip\b/i.test(ae) && fs.existsSync(`${basePath}.gz`)) {
+        res.setHeader("Content-Encoding", "gzip");
+        res.setHeader("Content-Type", mime);
+        res.setHeader("Vary", "Accept-Encoding");
+        res.setHeader("Cache-Control", "public, max-age=31536000, immutable");
+        res.sendFile(`${basePath}.gz`);
+        return;
+      }
+      next();
+    });
     app.use(express.static(config.webDistDir, { index: "index.html" }));
     app.get("/{*splat}", (req, res, next) => {
       if (
