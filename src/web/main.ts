@@ -59,8 +59,10 @@ const BLUEPRINT_PRESETS: BlueprintPreset[] = [
     distro: "alpine",
     description: "git, uv, Go, Python 3, ripgrep, jq, curl, bash & OpenSSH",
     recipe: [
+      'grep -q "/community" /etc/apk/repositories || sed -n "s#/main#/community#p" /etc/apk/repositories >> /etc/apk/repositories',
       "apk add --no-cache git curl bash jq ripgrep python3 py3-pip go openssh-client ca-certificates",
       "curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh",
+      "kernbox-compat /usr/local/bin/uv >/dev/null 2>&1 || true",
       "git --version && uv --version && go version"
     ].join("\n")
   },
@@ -74,6 +76,7 @@ const BLUEPRINT_PRESETS: BlueprintPreset[] = [
       "apt-get update -q",
       "apt-get install -y --no-install-recommends git curl jq ripgrep python3 python3-venv golang-go openssh-client ca-certificates",
       "curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh",
+      "kernbox-compat /usr/local/bin/uv >/dev/null 2>&1 || true",
       "apt-get clean",
       "git --version && uv --version && go version"
     ].join("\n")
@@ -85,8 +88,10 @@ const BLUEPRINT_PRESETS: BlueprintPreset[] = [
     distro: "alpine",
     description: "git, Node.js, npm, Python 3, uv, ripgrep & jq",
     recipe: [
+      'grep -q "/community" /etc/apk/repositories || sed -n "s#/main#/community#p" /etc/apk/repositories >> /etc/apk/repositories',
       "apk add --no-cache git curl bash jq ripgrep nodejs npm python3 ca-certificates",
       "curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh",
+      "kernbox-compat /usr/local/bin/uv >/dev/null 2>&1 || true",
       "node -v && uv --version"
     ].join("\n")
   }
@@ -1459,6 +1464,10 @@ function renderModal(): void {
                         <option value="rw" ${initialTpl?.sharedMount === "rw" ? "selected" : ""}>Read-Write (/shared mounted rw)</option>
                       </select>
                     </div>
+                    <label class="checkbox-row" style="margin-bottom:6px;">
+                      <input type="checkbox" id="new-allow-guest-share" ${initialTpl?.allowGuestShare ? "checked" : ""} />
+                      <span>Allow guest CLI (<code>kernbox share</code>) to publish public <code>/share/</code> links</span>
+                    </label>
                     <label class="checkbox-row">
                       <input type="checkbox" id="new-keepalive" ${initialTpl?.keepAlive ? "checked" : ""} />
                       <span>Keep running (never auto-stop while idle)</span>
@@ -1530,10 +1539,12 @@ function renderModal(): void {
       (document.getElementById("new-startup-cmd") as HTMLTextAreaElement).value = tpl.startupCommand || "";
       const sharedSel = document.getElementById("new-shared-mount") as HTMLSelectElement | null;
       if (sharedSel) sharedSel.value = tpl.sharedMount || "off";
+      const guestShareCb = document.getElementById("new-allow-guest-share") as HTMLInputElement | null;
+      if (guestShareCb) guestShareCb.checked = Boolean(tpl.allowGuestShare);
       const workWrap = document.getElementById("new-tpl-work-wrap");
       if (workWrap) workWrap.style.display = tpl.includeWork ? "flex" : "none";
       const advDet = document.getElementById("new-adv-details") as HTMLDetailsElement | null;
-      if (advDet && (tpl.keepAlive || tpl.startupCommand || (tpl.sharedMount && tpl.sharedMount !== "off"))) advDet.open = true;
+      if (advDet && (tpl.keepAlive || tpl.startupCommand || tpl.allowGuestShare || (tpl.sharedMount && tpl.sharedMount !== "off"))) advDet.open = true;
     };
 
     const setSourceMode = (mode: "base" | "template") => {
@@ -1661,6 +1672,9 @@ function renderModal(): void {
         chosenCompute === "server"
           ? (((document.getElementById("new-shared-mount") as HTMLSelectElement)?.value || "off") as SharedMountMode)
           : "off";
+      const allowGuestShare =
+        chosenCompute === "server" &&
+        Boolean((document.getElementById("new-allow-guest-share") as HTMLInputElement | null)?.checked);
       const keepAlive = chosenCompute === "server" && (document.getElementById("new-keepalive") as HTMLInputElement).checked;
       const autoStartOnBoot = chosenCompute === "server" && (document.getElementById("new-autostart-boot") as HTMLInputElement).checked;
       const startupCommand = chosenCompute === "server" ? (document.getElementById("new-startup-cmd") as HTMLTextAreaElement).value.trim() : "";
@@ -1688,6 +1702,7 @@ function renderModal(): void {
           cpus,
           network,
           sharedMount,
+          allowGuestShare,
           keepAlive,
           autoStartOnBoot,
           startupCommand,
@@ -2132,6 +2147,10 @@ function renderModal(): void {
                 </select>
               </div>
               <label class="checkbox-row">
+                <input type="checkbox" id="edit-allow-guest-share" ${inst.allowGuestShare ? "checked" : ""} />
+                <span>Allow guest CLI (<code>kernbox share</code>) to publish public <code>/share/</code> links (takes effect immediately)</span>
+              </label>
+              <label class="checkbox-row">
                 <input type="checkbox" id="edit-keepalive" ${inst.keepAlive ? "checked" : ""} />
                 <span>Keep running — never auto-stop while idle${limits.idleTimeoutMinutes > 0 ? ` (default: ${limits.idleTimeoutMinutes}m)` : ""}</span>
               </label>
@@ -2390,6 +2409,7 @@ function renderModal(): void {
       const browserBluetooth = (document.getElementById("edit-browser-bt") as HTMLInputElement).checked;
       const network = (document.getElementById("edit-net") as HTMLInputElement).checked;
       const sharedMount = ((document.getElementById("edit-shared-mount") as HTMLSelectElement)?.value || "off") as SharedMountMode;
+      const allowGuestShare = Boolean((document.getElementById("edit-allow-guest-share") as HTMLInputElement | null)?.checked);
       const egressMode = (document.getElementById("edit-egress-mode") as HTMLSelectElement).value as EgressPolicyMode;
       const rawEgressDomains = (document.getElementById("edit-egress-domains") as HTMLTextAreaElement).value;
       const egressDomains = rawEgressDomains
@@ -2435,6 +2455,7 @@ function renderModal(): void {
           cpus,
           network,
           sharedMount,
+          allowGuestShare,
           egressPolicy: { mode: egressMode, domains: egressDomains },
           keepAlive,
           autoStartOnBoot,

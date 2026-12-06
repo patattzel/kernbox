@@ -44,7 +44,78 @@ const WS_TERM_PATH_RE = /^\/ws\/instances\/([a-z0-9-]+)\/terminals\/([a-zA-Z0-9_
 const WS_DISPLAY_PATH_RE = /^\/ws\/instances\/([a-z0-9-]+)\/display$/;
 const WS_WISP_PATH_RE = /^\/ws\/instances\/([a-z0-9-]+)\/wisp$/;
 const WS_PREVIEW_PATH_RE = /^\/preview\/([^/]+)\/(\d+)(\/.*)?$/;
+const WS_PREVIEW_CAP_PATH_RE = /^\/preview-cap\/([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)(\/.*)?$/;
 const WS_SHARE_PATH_RE = /^\/share\/([^/]+)(\/.*)?$/;
+const MAX_WS_PROXIES_PER_INSTANCE = 32;
+const PREVIEW_CAP_TTL_SECONDS = 12 * 3600;
+
+interface PreviewCapability {
+  u: string; // userId
+  i: string; // instanceId
+  p: number; // port
+  exp: number; // unix epoch seconds
+}
+
+function signPreviewCapability(secret: Uint8Array, payload: Omit<PreviewCapability, "exp">, ttlSeconds = PREVIEW_CAP_TTL_SECONDS): string {
+  const full: PreviewCapability = {
+    ...payload,
+    exp: Math.floor(Date.now() / 1000) + ttlSeconds
+  };
+  const body = Buffer.from(JSON.stringify(full), "utf8").toString("base64url");
+  const sig = crypto
+    .createHmac("sha256", Buffer.from(secret))
+    .update("kernbox-preview-cap-v1:")
+    .update(body)
+    .digest()
+    .subarray(0, 16)
+    .toString("base64url");
+  return `${body}.${sig}`;
+}
+
+function verifyPreviewCapability(secret: Uint8Array, token: string): PreviewCapability | null {
+  const dot = token.indexOf(".");
+  if (dot <= 0 || dot >= token.length - 1 || token.indexOf(".", dot + 1) !== -1) return null;
+  const body = token.slice(0, dot);
+  const sig = token.slice(dot + 1);
+  const expected = crypto
+    .createHmac("sha256", Buffer.from(secret))
+    .update("kernbox-preview-cap-v1:")
+    .update(body)
+    .digest()
+    .subarray(0, 16);
+  let provided: Buffer;
+  try {
+    provided = Buffer.from(sig, "base64url");
+  } catch {
+    return null;
+  }
+  if (provided.byteLength !== expected.byteLength || !crypto.timingSafeEqual(provided, expected)) {
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(body, "base64url").toString("utf8")) as Partial<PreviewCapability>;
+    if (
+      typeof parsed.u !== "string" ||
+      !parsed.u ||
+      typeof parsed.i !== "string" ||
+      !isValidInstanceId(parsed.i) ||
+      typeof parsed.p !== "number" ||
+      !Number.isInteger(parsed.p) ||
+      parsed.p < 1 ||
+      parsed.p > 65535 ||
+      typeof parsed.exp !== "number" ||
+      !Number.isFinite(parsed.exp)
+    ) {
+      return null;
+    }
+    if (parsed.exp <= Math.floor(Date.now() / 1000)) {
+      return null;
+    }
+    return parsed as PreviewCapability;
+  } catch {
+    return null;
+  }
+}
 
 export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): Promise<KernboxServerHandle> {
   const support = await checkSupport();
@@ -67,6 +138,22 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
 
   const vmManager = new VmManager(config, storage, distros, wisp, secrets, shares);
 
+  // Track active raw HTTP-Upgrade/WebSocket guest tunnels for connection limits, share revocation, and clean shutdown
+  const activeProxySocketsByInstance = new Map<string, Set<() => void>>();
+  const activeProxySocketsByShare = new Map<string, Set<() => void>>();
+  const disconnectShareProxies = (shareToken: string) => {
+    const set = activeProxySocketsByShare.get(shareToken);
+    if (!set) return;
+    for (const closeFn of [...set]) {
+      try {
+        closeFn();
+      } catch {
+        // ignore
+      }
+    }
+    activeProxySocketsByShare.delete(shareToken);
+  };
+
   const app = express();
   app.disable("x-powered-by");
   app.set("trust proxy", true);
@@ -76,17 +163,20 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     res.setHeader("X-Frame-Options", "SAMEORIGIN");
     res.setHeader("Referrer-Policy", "same-origin");
     // Enable SharedArrayBuffer in modern browsers for local Browser-Compute VMs (exempt sandboxed previews/shares)
-    if (!req.path.startsWith("/preview/") && !req.path.startsWith("/share/")) {
+    const isSandboxedProxy =
+      req.path.startsWith("/preview/") || req.path.startsWith("/preview-cap/") || req.path.startsWith("/share/");
+    if (!isSandboxedProxy) {
       res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
       res.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
       res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
     }
     // Enforce Origin check on cookie-authenticated state-changing requests
-    // (exempt unauthenticated /share/ proxies and explicit Bearer-token requests)
+    // (exempt capability-authenticated /share/ & /preview-cap/ proxies and explicit Bearer-token requests)
     const hasBearer = typeof req.headers.authorization === "string" && req.headers.authorization.startsWith("Bearer ");
     if (
       !hasBearer &&
       !req.path.startsWith("/share/") &&
+      !req.path.startsWith("/preview-cap/") &&
       req.method !== "GET" &&
       req.method !== "HEAD" &&
       req.method !== "OPTIONS"
@@ -539,6 +629,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         req.body?.sharedMount === "off" || req.body?.sharedMount === "ro" || req.body?.sharedMount === "rw"
           ? req.body.sharedMount
           : undefined;
+      const allowGuestShare = typeof req.body?.allowGuestShare === "boolean" ? req.body.allowGuestShare : undefined;
       const keepAlive = typeof req.body?.keepAlive === "boolean" ? req.body.keepAlive : undefined;
       const autoStartOnBoot = req.body?.autoStartOnBoot === true;
       const startupCommand = typeof req.body?.startupCommand === "string" ? req.body.startupCommand : undefined;
@@ -567,6 +658,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         network,
         egressPolicy,
         sharedMount,
+        allowGuestShare,
         keepAlive,
         autoStartOnBoot,
         startupCommand,
@@ -798,6 +890,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
           req.body?.sharedMount === "off" || req.body?.sharedMount === "ro" || req.body?.sharedMount === "rw"
             ? req.body.sharedMount
             : undefined,
+        allowGuestShare: typeof req.body?.allowGuestShare === "boolean" ? req.body.allowGuestShare : undefined,
         keepAlive: typeof req.body?.keepAlive === "boolean" ? req.body.keepAlive : undefined,
         autoStartOnBoot: typeof req.body?.autoStartOnBoot === "boolean" ? req.body.autoStartOnBoot : undefined,
         startupCommand: typeof req.body?.startupCommand === "string" ? req.body.startupCommand : undefined,
@@ -1113,6 +1206,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       res.status(404).json({ error: "Share link not found" });
       return;
     }
+    disconnectShareProxies(token);
     res.json({ ok: true });
   });
 
@@ -1270,9 +1364,39 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
     try {
       const absPath = await storage.resolveSafeWorkPath(req.user!.id, id, relPath, { allowMissing: true });
-      await fsp.mkdir(path.dirname(absPath), { recursive: true });
-      await fsp.writeFile(absPath, content, "utf8");
-      const st = await fsp.stat(absPath);
+      const parentDir = path.dirname(absPath);
+      await fsp.mkdir(parentDir, { recursive: true });
+      let fileMode = 0o644;
+      const existingStat = await fsp.lstat(absPath).catch(() => null);
+      if (existingStat) {
+        if (existingStat.isSymbolicLink()) {
+          throw new Error("Refusing to overwrite symbolic link");
+        }
+        if (!existingStat.isFile()) {
+          throw new Error("Target path is not a regular file");
+        }
+        fileMode = existingStat.mode & 0o777;
+      }
+      const tmpPath = path.join(parentDir, `.kernbox-edit-${crypto.randomBytes(6).toString("hex")}.tmp`);
+      const flags = fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW ?? 0);
+      const fh = await fsp.open(tmpPath, flags, fileMode);
+      try {
+        await fh.writeFile(content, "utf8");
+        await fh.chmod(fileMode);
+      } catch (writeErr) {
+        await fh.close().catch(() => {});
+        await fsp.rm(tmpPath, { force: true }).catch(() => {});
+        throw writeErr;
+      }
+      await fh.close();
+      try {
+        // POSIX rename atomically replaces the directory entry without ever following a symlink at absPath
+        await fsp.rename(tmpPath, absPath);
+      } catch (renameErr) {
+        await fsp.rm(tmpPath, { force: true }).catch(() => {});
+        throw renameErr;
+      }
+      const st = await fsp.lstat(absPath);
       res.json({ ok: true, path: relPath, size: bytes, modifiedAt: st.mtime.toISOString() });
     } catch (err) {
       res.status(400).json({ error: errorMessage(err) });
@@ -1363,32 +1487,43 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
 
   app.use("/api", api);
 
-  // Authenticated guest loopback HTTP preview over vsock (vm.fetch)
-  app.use("/preview/:id/:port", auth.requireAuth, async (req: AuthenticatedRequest, res) => {
-    const rawId = paramStr(req.params.id);
-    const port = Number.parseInt(paramStr(req.params.port), 10);
-    if (!rawId || !Number.isInteger(port) || port < 1 || port > 65535) {
-      res.status(400).send("Invalid instance ID or port");
-      return;
+  const proxyGuestPreviewHttp = async (
+    req: express.Request,
+    res: express.Response,
+    userId: string,
+    meta: { id: string; name: string },
+    port: number,
+    locationPrefix: string,
+    allowSandboxCors = false
+  ) => {
+    if (allowSandboxCors) {
+      // Capability-authenticated preview pages run in an opaque `Origin: null` CSP sandbox.
+      // Credential-less CORS (never Access-Control-Allow-Credentials) lets guest SPAs use fetch() & ES modules.
+      res.setHeader("Access-Control-Allow-Origin", "*");
+      res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS");
+      const reqHeaders = typeof req.headers["access-control-request-headers"] === "string"
+        ? req.headers["access-control-request-headers"]
+        : "Content-Type, Accept, X-Requested-With";
+      res.setHeader("Access-Control-Allow-Headers", reqHeaders);
+      if (req.method.toUpperCase() === "OPTIONS" && req.headers["access-control-request-method"]) {
+        res.status(204).end();
+        return;
+      }
     }
-    let meta;
-    try {
-      meta = await storage.resolveInstanceMeta(req.user!.id, rawId);
-    } catch (err) {
-      res.status(statusForError(err)).send(errorMessage(err));
-      return;
-    }
-    if (!meta) {
-      res.status(404).send("Instance not found");
-      return;
-    }
-    const id = meta.id;
     try {
       const subPath = req.url || "/";
       const forwardHeaders = new Headers();
       for (const [k, v] of Object.entries(req.headers)) {
         const lower = k.toLowerCase();
-        if (lower === "host" || lower === "cookie" || lower === "authorization" || lower === "connection") continue;
+        if (
+          lower === "host" ||
+          lower === "cookie" ||
+          lower === "authorization" ||
+          lower === "proxy-authorization" ||
+          lower === "connection"
+        ) {
+          continue;
+        }
         if (typeof v === "string") forwardHeaders.set(k, v);
       }
       const method = req.method.toUpperCase();
@@ -1400,7 +1535,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         }
         if (chunks.length > 0) body = Buffer.concat(chunks);
       }
-      const guestRes = await vmManager.fetchFromGuest(req.user!.id, id, port, subPath, {
+      const guestRes = await vmManager.fetchFromGuest(userId, meta.id, port, subPath, {
         method,
         headers: forwardHeaders,
         body: body as BodyInit | undefined
@@ -1408,18 +1543,21 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       res.status(guestRes.status);
       // Isolate guest-served pages in an opaque origin so they cannot call Kernbox's own /api or /ws endpoints
       res.setHeader("Content-Security-Policy", "sandbox allow-scripts allow-forms allow-popups allow-downloads");
+      res.setHeader("X-Robots-Tag", "noindex, nofollow");
+      res.setHeader("Referrer-Policy", "no-referrer");
       guestRes.headers.forEach((v, k) => {
         const lower = k.toLowerCase();
         if (
           lower === "transfer-encoding" ||
           lower === "connection" ||
           lower === "set-cookie" ||
-          lower === "content-security-policy"
+          lower === "content-security-policy" ||
+          (allowSandboxCors && lower.startsWith("access-control-allow-"))
         ) {
           return;
         }
         if (lower === "location" && v.startsWith("/")) {
-          res.setHeader(k, `/preview/${encodeURIComponent(id)}/${port}${v}`);
+          res.setHeader(k, `${locationPrefix}${v}`);
           return;
         }
         res.setHeader(k, v);
@@ -1462,6 +1600,92 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
 </body>
 </html>`);
     }
+  };
+
+  // Authenticated guest loopback HTTP preview over vsock (vm.fetch)
+  app.use("/preview/:id/:port", auth.requireAuth, async (req: AuthenticatedRequest, res) => {
+    const rawId = paramStr(req.params.id);
+    const port = Number.parseInt(paramStr(req.params.port), 10);
+    if (!rawId || !Number.isInteger(port) || port < 1 || port > 65535) {
+      res.status(400).send("Invalid instance ID or port");
+      return;
+    }
+    let meta;
+    try {
+      meta = await storage.resolveInstanceMeta(req.user!.id, rawId);
+    } catch (err) {
+      res.status(statusForError(err)).send(errorMessage(err));
+      return;
+    }
+    if (!meta) {
+      res.status(404).send("Instance not found");
+      return;
+    }
+    // Browser HTML navigations redirect to a port-scoped HMAC capability URL (/preview-cap/<cap>/*).
+    // This keeps strict CSP: sandbox (opaque null origin — zero access to /api/* or cookies)
+    // while allowing guest apps to open WebSockets & fetch() even though SameSite=Lax cookies are omitted.
+    const accept = typeof req.headers.accept === "string" ? req.headers.accept : "";
+    const fetchMode = String(req.headers["sec-fetch-mode"] || "").toLowerCase();
+    const hasAuthHeader = typeof req.headers.authorization === "string" && req.headers.authorization.length > 0;
+    if (req.method === "GET" && !hasAuthHeader && req.query.raw !== "1" && (fetchMode === "navigate" || accept.includes("text/html"))) {
+      const capToken = signPreviewCapability(config.sessionSecret, {
+        u: req.user!.id,
+        i: meta.id,
+        p: port
+      });
+      const subPath = req.url && req.url.startsWith("/") ? req.url : `/${req.url || ""}`;
+      res.setHeader("Cache-Control", "no-store");
+      res.redirect(302, `/preview-cap/${capToken}${subPath}`);
+      return;
+    }
+    await proxyGuestPreviewHttp(req, res, req.user!.id, meta, port, `/preview/${encodeURIComponent(meta.id)}/${port}`, false);
+  });
+
+  // Port-scoped HMAC capability private preview proxy (/preview-cap/:capToken/*)
+  // Valid ONLY for the single (userId, instanceId, port) embedded in the signed token — never accepted on /api/* or /ws/*.
+  app.use("/preview-cap/:capToken", async (req, res) => {
+    const capToken = paramStr(req.params.capToken);
+    const cap = verifyPreviewCapability(config.sessionSecret, capToken);
+    if (!cap) {
+      res.setHeader("X-Robots-Tag", "noindex, nofollow");
+      res.status(403).type("html").send(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Preview Session Expired — Kernbox</title>
+  <style>
+    body { margin:0; min-height:100dvh; display:flex; align-items:center; justify-content:center; padding:24px; background:#0a0e14; color:#e6edf6; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
+    .card { max-width:420px; width:100%; background:#111722; border:1px solid #222e42; border-radius:14px; padding:24px; }
+    h1 { margin:0 0 8px; font-size:18px; }
+    p { margin:0 0 16px; color:#94a3b8; font-size:14px; line-height:1.5; }
+    a { display:inline-block; padding:10px 14px; border-radius:8px; font-size:13.5px; font-weight:600; text-decoration:none; background:#0ea5e9; color:#04131c; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Private preview session expired</h1>
+    <p>This temporary preview link has expired or is invalid. Re-open the port preview from your Kernbox workspace to refresh it.</p>
+    <a href="/">← Open Kernbox</a>
+  </div>
+</body>
+</html>`);
+      return;
+    }
+    const meta = await storage.readMeta(cap.u, cap.i);
+    if (!meta) {
+      res.status(404).send("Instance not found");
+      return;
+    }
+    // Redirect bare /preview-cap/:capToken -> /preview-cap/:capToken/ so relative assets/WS resolve cleanly
+    const rawPath = req.originalUrl.split("?")[0];
+    const basePrefix = `/preview-cap/${capToken}`;
+    if (rawPath === basePrefix) {
+      const qs = req.originalUrl.includes("?") ? req.originalUrl.slice(req.originalUrl.indexOf("?")) : "";
+      res.redirect(302, `${basePrefix}/${qs}`);
+      return;
+    }
+    await proxyGuestPreviewHttp(req, res, cap.u, meta, cap.p, basePrefix, true);
   });
 
   // Public unauthenticated share proxy over vsock (/share/:token/*)
@@ -1502,12 +1726,33 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       return;
     }
 
+    // Public share pages run in an opaque `Origin: null` CSP sandbox; credential-less CORS lets guest SPAs use fetch() & ES modules.
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS");
+    const shareReqHeaders =
+      typeof req.headers["access-control-request-headers"] === "string"
+        ? req.headers["access-control-request-headers"]
+        : "Content-Type, Accept, X-Requested-With";
+    res.setHeader("Access-Control-Allow-Headers", shareReqHeaders);
+    if (req.method.toUpperCase() === "OPTIONS" && req.headers["access-control-request-method"]) {
+      res.status(204).end();
+      return;
+    }
+
     try {
       const subPath = req.url || "/";
       const forwardHeaders = new Headers();
       for (const [k, v] of Object.entries(req.headers)) {
         const lower = k.toLowerCase();
-        if (lower === "host" || lower === "cookie" || lower === "authorization" || lower === "connection") continue;
+        if (
+          lower === "host" ||
+          lower === "cookie" ||
+          lower === "authorization" ||
+          lower === "proxy-authorization" ||
+          lower === "connection"
+        ) {
+          continue;
+        }
         if (typeof v === "string") forwardHeaders.set(k, v);
       }
       const method = req.method.toUpperCase();
@@ -1527,13 +1772,15 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       res.status(guestRes.status);
       res.setHeader("Content-Security-Policy", "sandbox allow-scripts allow-forms allow-popups allow-downloads");
       res.setHeader("X-Robots-Tag", "noindex, nofollow");
+      res.setHeader("Referrer-Policy", "no-referrer");
       guestRes.headers.forEach((v, k) => {
         const lower = k.toLowerCase();
         if (
           lower === "transfer-encoding" ||
           lower === "connection" ||
           lower === "set-cookie" ||
-          lower === "content-security-policy"
+          lower === "content-security-policy" ||
+          lower.startsWith("access-control-allow-")
         ) {
           return;
         }
@@ -1633,6 +1880,92 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       }
       const url = new URL(req.url || "/", `http://${req.headers.host || "localhost"}`);
 
+      const attachTrackedGuestUpgrade = async (opts: {
+        userId: string;
+        instanceId: string;
+        port: number;
+        targetPath: string;
+        shareToken?: string;
+        expiresAtMs?: number | null;
+      }): Promise<void> => {
+        const instKey = `${opts.userId}:${opts.instanceId}`;
+        const existingSet = activeProxySocketsByInstance.get(instKey);
+        if (existingSet && existingSet.size >= MAX_WS_PROXIES_PER_INSTANCE) {
+          socket.write("HTTP/1.1 503 Service Unavailable\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+        let guestSock;
+        try {
+          guestSock = await vmManager.connectToGuestPort(opts.userId, opts.instanceId, opts.port);
+        } catch {
+          socket.write("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+
+        const instSet = existingSet || new Set<() => void>();
+        activeProxySocketsByInstance.set(instKey, instSet);
+        let shareSet: Set<() => void> | null = null;
+        if (opts.shareToken) {
+          shareSet = activeProxySocketsByShare.get(opts.shareToken) || new Set<() => void>();
+          activeProxySocketsByShare.set(opts.shareToken, shareSet);
+        }
+
+        let lastTouchMs = 0;
+        let expiryTimer: NodeJS.Timeout | null = null;
+        let closeTunnel: (() => void) | null = null;
+
+        const cleanup = () => {
+          if (expiryTimer) {
+            clearTimeout(expiryTimer);
+            expiryTimer = null;
+          }
+          if (closeTunnel) {
+            instSet.delete(closeTunnel);
+            if (instSet.size === 0) activeProxySocketsByInstance.delete(instKey);
+            if (shareSet && opts.shareToken) {
+              shareSet.delete(closeTunnel);
+              if (shareSet.size === 0) activeProxySocketsByShare.delete(opts.shareToken);
+            }
+          }
+        };
+
+        closeTunnel = bridgeHttpUpgradeToGuest(req, socket, head, guestSock, opts.port, opts.targetPath, {
+          onActivity: () => {
+            const now = Date.now();
+            if (now - lastTouchMs >= 10_000) {
+              lastTouchMs = now;
+              vmManager.touchActivity(opts.userId, opts.instanceId);
+            }
+          },
+          onClose: cleanup
+        });
+
+        if (closeTunnel) {
+          instSet.add(closeTunnel);
+          shareSet?.add(closeTunnel);
+          if (opts.expiresAtMs && Number.isFinite(opts.expiresAtMs)) {
+            const delayMs = opts.expiresAtMs - Date.now();
+            if (delayMs <= 0) {
+              closeTunnel();
+            } else {
+              // Cap setTimeout to 24h chunks to stay safely below Node's 32-bit signed int limit
+              const scheduleExpiry = () => {
+                const remaining = (opts.expiresAtMs as number) - Date.now();
+                if (remaining <= 0) {
+                  closeTunnel?.();
+                  return;
+                }
+                expiryTimer = setTimeout(scheduleExpiry, Math.min(remaining, 24 * 3600 * 1000));
+                expiryTimer.unref?.();
+              };
+              scheduleExpiry();
+            }
+          }
+        }
+      };
+
       // 0a. Public share WebSocket passthrough (/share/:token/* -> guest 127.0.0.1:<port> via vsock)
       const shareWsMatch = WS_SHARE_PATH_RE.exec(url.pathname);
       if (shareWsMatch) {
@@ -1644,26 +1977,52 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
           return;
         }
         const targetPath = `${shareWsMatch[2] || "/"}${url.search}`;
-        let guestSock;
-        try {
-          guestSock = await vmManager.connectToGuestPort(share.userId, share.instanceId, share.port);
-        } catch {
-          socket.write("HTTP/1.1 502 Bad Gateway\r\n\r\n");
-          socket.destroy();
-          return;
-        }
-        bridgeHttpUpgradeToGuest(req, socket, head, guestSock, share.port, targetPath);
+        const expiresAtMs = share.expiresAt ? Date.parse(share.expiresAt) : null;
+        await attachTrackedGuestUpgrade({
+          userId: share.userId,
+          instanceId: share.instanceId,
+          port: share.port,
+          targetPath,
+          shareToken: token,
+          expiresAtMs
+        });
         return;
       }
 
-      // 0b. Authenticated guest loopback preview WebSocket passthrough (/preview/:id/:port/*)
+      // 0b. Port-scoped HMAC capability private preview WebSocket passthrough (/preview-cap/:capToken/*)
+      const previewCapWsMatch = WS_PREVIEW_CAP_PATH_RE.exec(url.pathname);
+      if (previewCapWsMatch) {
+        const capToken = previewCapWsMatch[1];
+        const cap = verifyPreviewCapability(config.sessionSecret, capToken);
+        if (!cap) {
+          socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+        const meta = await storage.readMeta(cap.u, cap.i);
+        if (!meta) {
+          socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+        const targetPath = `${previewCapWsMatch[2] || "/"}${url.search}`;
+        await attachTrackedGuestUpgrade({
+          userId: cap.u,
+          instanceId: meta.id,
+          port: cap.p,
+          targetPath,
+          expiresAtMs: cap.exp * 1000
+        });
+        return;
+      }
+
+      // 0c. Authenticated guest loopback preview WebSocket passthrough (/preview/:id/:port/*)
       const previewWsMatch = WS_PREVIEW_PATH_RE.exec(url.pathname);
       if (previewWsMatch) {
         const origin = req.headers.origin;
         const fetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
         if (origin) {
           if (origin === "null") {
-            // Allow same-origin sandboxed preview pages (CSP: sandbox), block cross-site sandboxed iframes
             if (fetchSite === "cross-site") {
               socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
               socket.destroy();
@@ -1702,15 +2061,12 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
           return;
         }
         const targetPath = `${previewWsMatch[3] || "/"}${url.search}`;
-        let guestSock;
-        try {
-          guestSock = await vmManager.connectToGuestPort(user.id, meta.id, port);
-        } catch {
-          socket.write("HTTP/1.1 502 Bad Gateway\r\n\r\n");
-          socket.destroy();
-          return;
-        }
-        bridgeHttpUpgradeToGuest(req, socket, head, guestSock, port, targetPath);
+        await attachTrackedGuestUpgrade({
+          userId: user.id,
+          instanceId: meta.id,
+          port,
+          targetPath
+        });
         return;
       }
 
@@ -2065,6 +2421,17 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
   const close = async (): Promise<void> => {
     if (closing) return;
     closing = true;
+    for (const set of activeProxySocketsByInstance.values()) {
+      for (const closeFn of [...set]) {
+        try {
+          closeFn();
+        } catch {
+          // ignore
+        }
+      }
+    }
+    activeProxySocketsByInstance.clear();
+    activeProxySocketsByShare.clear();
     for (const sess of chunkedImports.values()) {
       await fsp.rm(sess.tmpPath, { force: true }).catch(() => {});
     }
@@ -2086,7 +2453,8 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
 
 /**
  * Bridges an HTTP Upgrade (WebSocket, HMR, OpenTerminal, ttyd, code-server, Jupyter, etc.)
- * directly to a guest loopback port over `GuestSocket`, stripping Kernbox credentials (`Cookie`/`Authorization`).
+ * directly to a guest loopback port over `GuestSocket`, stripping Kernbox credentials
+ * (`Cookie`/`Authorization`/`Proxy-Authorization`) and guarding against request smuggling.
  */
 function bridgeHttpUpgradeToGuest(
   req: http.IncomingMessage,
@@ -2094,16 +2462,29 @@ function bridgeHttpUpgradeToGuest(
   head: Buffer,
   guestSocket: GuestSocket,
   port: number,
-  targetPath: string
-): void {
+  targetPath: string,
+  hooks?: { onActivity?: () => void; onClose?: () => void }
+): (() => void) | null {
+  const method = (req.method || "GET").toUpperCase();
   const safeTarget = targetPath.startsWith("/") ? targetPath : `/${targetPath}`;
-  const lines: string[] = [`${req.method || "GET"} ${safeTarget} HTTP/1.1`, `Host: 127.0.0.1:${port}`];
+  if (!/^[A-Z]+$/.test(method) || /[\r\n\0]/.test(safeTarget)) {
+    void guestSocket.close().catch(() => {});
+    if (!clientSocket.destroyed) {
+      clientSocket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
+      clientSocket.destroy();
+    }
+    hooks?.onClose?.();
+    return null;
+  }
+
+  const lines: string[] = [`${method} ${safeTarget} HTTP/1.1`, `Host: 127.0.0.1:${port}`];
   for (let i = 0; i < req.rawHeaders.length; i += 2) {
     const name = req.rawHeaders[i];
     const value = req.rawHeaders[i + 1];
+    if (/[\r\n\0]/.test(name) || /[\r\n\0]/.test(value)) continue;
     const lower = name.toLowerCase();
-    // Never forward Kernbox session cookies or API tokens into guest VMs
-    if (lower === "host" || lower === "cookie" || lower === "authorization") continue;
+    // Never forward Kernbox session cookies or API/proxy credentials into guest VMs
+    if (lower === "host" || lower === "cookie" || lower === "authorization" || lower === "proxy-authorization") continue;
     // Sandboxed CSP preview pages send Origin: null; omit it so strict guest WS servers accept the upgrade
     if (lower === "origin" && value === "null") continue;
     lines.push(`${name}: ${value}`);
@@ -2131,6 +2512,7 @@ function bridgeHttpUpgradeToGuest(
     if (!clientSocket.destroyed) {
       clientSocket.destroy();
     }
+    hooks?.onClose?.();
   };
 
   let writeChain = (async () => {
@@ -2144,6 +2526,7 @@ function bridgeHttpUpgradeToGuest(
   // Client -> Guest (serialized with backpressure)
   clientSocket.on("data", (chunk: Buffer) => {
     if (closed) return;
+    hooks?.onActivity?.();
     const copy = new Uint8Array(chunk.buffer, chunk.byteOffset, chunk.byteLength);
     clientSocket.pause();
     writeChain = writeChain
@@ -2169,6 +2552,7 @@ function bridgeHttpUpgradeToGuest(
         const { done, value } = await reader.read();
         if (done) break;
         if (!value || value.byteLength === 0) continue;
+        hooks?.onActivity?.();
         const ok = clientSocket.write(Buffer.from(value.buffer, value.byteOffset, value.byteLength));
         if (!ok && !closed) {
           await new Promise<void>((resolve) => {
@@ -2188,8 +2572,11 @@ function bridgeHttpUpgradeToGuest(
       } catch {
         // ignore
       }
+      teardown();
     }
   })();
+
+  return teardown;
 }
 
 function escapeHtmlServer(s: string): string {

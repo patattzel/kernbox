@@ -547,6 +547,7 @@ export class VmManager {
     network?: boolean;
     egressPolicy?: Partial<InstanceEgressPolicy>;
     sharedMount?: SharedMountMode;
+    allowGuestShare?: boolean;
     keepAlive?: boolean;
     autoStartOnBoot?: boolean;
     startupCommand?: string;
@@ -596,6 +597,8 @@ export class VmManager {
     const network = params.network ?? tpl?.network ?? true;
     const egressPolicy = sanitizeEgressPolicy(params.egressPolicy ?? tpl?.egressPolicy);
     const sharedMount = sanitizeSharedMount(params.sharedMount ?? tpl?.sharedMount);
+    const allowGuestShare =
+      params.allowGuestShare !== undefined ? Boolean(params.allowGuestShare) : Boolean(tpl?.allowGuestShare);
     const keepAlive = computeMode === "server" ? Boolean(params.keepAlive ?? tpl?.keepAlive) : false;
     const autoStartOnBoot = computeMode === "server" ? Boolean(params.autoStartOnBoot) : false;
     const startupCommand = (params.startupCommand ?? tpl?.startupCommand ?? "").trim().slice(0, 2000);
@@ -627,6 +630,7 @@ export class VmManager {
       network,
       egressPolicy,
       sharedMount,
+      allowGuestShare,
       keepAlive,
       autoStartOnBoot,
       startupCommand,
@@ -680,6 +684,7 @@ export class VmManager {
       network?: boolean;
       egressPolicy?: Partial<InstanceEgressPolicy>;
       sharedMount?: SharedMountMode;
+      allowGuestShare?: boolean;
       keepAlive?: boolean;
       autoStartOnBoot?: boolean;
       startupCommand?: string;
@@ -747,6 +752,9 @@ export class VmManager {
     }
     if (patch.sharedMount === "off" || patch.sharedMount === "ro" || patch.sharedMount === "rw") {
       meta.sharedMount = patch.sharedMount;
+    }
+    if (typeof patch.allowGuestShare === "boolean") {
+      meta.allowGuestShare = patch.allowGuestShare;
     }
     if (typeof patch.keepAlive === "boolean") {
       meta.keepAlive = patch.keepAlive;
@@ -1179,6 +1187,12 @@ export class VmManager {
           listSnapshots: () => this.listSnapshots(userId, instanceId),
           createSnapshot: (label) => this.createSnapshot(userId, instanceId, { name: label }),
           createShare: async (port, ttlHours) => {
+            const latestMeta = await this.storage.readMeta(userId, instanceId);
+            if (!latestMeta?.allowGuestShare) {
+              throw new Error(
+                'disabled for this instance — enable "Allow guest CLI public shares" in Instance Settings to allow publishing public /share/ links from inside the VM'
+              );
+            }
             const share = await this.shares.createShare({
               userId,
               instanceId,
@@ -1187,7 +1201,15 @@ export class VmManager {
               ttlHours: ttlHours ?? null
             });
             const origin = this.config.appOrigin.replace(/\/+$/, "");
-            return { share, url: `${origin}/share/${encodeURIComponent(share.token)}/` };
+            const url = `${origin}/share/${encodeURIComponent(share.token)}/`;
+            this.pushNotification(
+              userId,
+              instanceId,
+              latestMeta.name,
+              `Guest CLI published public share for :${port}${share.expiresAt ? ` (expires ${share.expiresAt})` : " (no expiry)"}`,
+              "info"
+            );
+            return { share, url };
           },
           notify: (message, kind) => {
             this.pushNotification(userId, instanceId, meta.name, message, kind);
@@ -1397,6 +1419,7 @@ export class VmManager {
       network: source.network,
       egressPolicy: source.egressPolicy,
       sharedMount: source.sharedMount,
+      allowGuestShare: source.allowGuestShare,
       keepAlive: source.keepAlive,
       autoStartOnBoot: false,
       startupCommand: source.startupCommand
@@ -1495,6 +1518,7 @@ export class VmManager {
         browserUsb: source.browserUsb,
         browserBluetooth: source.browserBluetooth,
         sharedMount: source.sharedMount,
+        allowGuestShare: source.allowGuestShare,
         memoryMiB: source.memoryMiB,
         cpus: source.cpus,
         network: source.network,
@@ -1664,6 +1688,21 @@ export class VmManager {
         });
 
         await registerKernboxCompatCommand(vm);
+
+        // Alpine base images ship with only `main` enabled in /etc/apk/repositories;
+        // automatically enable `community` so packages like `go`, `ripgrep`, `uv`, `tmux`, etc. resolve out of the box.
+        if (params.distro === "alpine") {
+          await vm
+            .exec(
+              "/bin/sh",
+              [
+                "-c",
+                'if [ -f /etc/apk/repositories ] && ! grep -q "/community" /etc/apk/repositories; then sed -n "s#/main#/community#p" /etc/apk/repositories >> /etc/apk/repositories; fi'
+              ],
+              { user: "root" }
+            )
+            .catch(() => {});
+        }
 
         // Write recipe into temp VM and execute with live streaming output
         const writeRes = await vm.exec(

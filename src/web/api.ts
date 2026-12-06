@@ -161,6 +161,7 @@ export interface InstanceView {
   network: boolean;
   egressPolicy: InstanceEgressPolicy;
   sharedMount: SharedMountMode;
+  allowGuestShare: boolean;
   keepAlive: boolean;
   autoStartOnBoot: boolean;
   startupCommand: string;
@@ -248,6 +249,7 @@ export interface TemplateView {
   browserUsb?: boolean;
   browserBluetooth?: boolean;
   sharedMount?: SharedMountMode;
+  allowGuestShare?: boolean;
   memoryMiB: number;
   cpus: number;
   network: boolean;
@@ -412,6 +414,7 @@ export const api = {
     network: boolean;
     egressPolicy?: Partial<InstanceEgressPolicy>;
     sharedMount?: SharedMountMode;
+    allowGuestShare?: boolean;
     keepAlive?: boolean;
     autoStartOnBoot?: boolean;
     startupCommand?: string;
@@ -439,6 +442,7 @@ export const api = {
       network?: boolean;
       egressPolicy?: Partial<InstanceEgressPolicy>;
       sharedMount?: SharedMountMode;
+      allowGuestShare?: boolean;
       keepAlive?: boolean;
       autoStartOnBoot?: boolean;
       startupCommand?: string;

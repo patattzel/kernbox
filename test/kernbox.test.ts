@@ -1853,7 +1853,7 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
       "  fi",
       "  case \"$LINE\" in",
       "    [Ss]ec-[Ww]eb[Ss]ocket-[Kk]ey:*|[Ss]ec-[Ww]ebsocket-[Kk]ey:*) WS_KEY=$(printf '%s' \"${LINE#*:}\" | tr -d ' ') ;;",
-      "    [Cc]ookie:*|[Aa]uthorization:*) HAS_CREDS=1 ;;",
+      "    [Cc]ookie:*|[Aa]uthorization:*|[Pp]roxy-[Aa]uthorization:*) HAS_CREDS=1 ;;",
       "  esac",
       "done",
       "REQ_PATH=$(printf '%s' \"$REQ_LINE\" | awk '{print $2}')",
@@ -1867,7 +1867,7 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
       "LEN=${#MSG}",
       "LEN_HEX=$(printf '%02x' \"$LEN\")",
       "printf \"\\x81\\x${LEN_HEX}%s\" \"$MSG\"",
-      "sleep 0.2"
+      "case \"$REQ_PATH\" in /hold*) sleep 10 ;; *) sleep 0.2 ;; esac"
     ].join("\n");
 
     await alice.json(`/api/instances/${vm1Id}/files/content`, {
@@ -1884,6 +1884,18 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
     });
     assert.equal(startWsSrv.data.exitCode, 0, startWsSrv.data.stderr);
 
+    // Re-save executable file via inline editor and verify atomic O_NOFOLLOW rename preserves +x (0755)
+    const resaveExec = await alice.json<{ ok: boolean }>(`/api/instances/${vm1Id}/files/content`, {
+      method: "PUT",
+      body: JSON.stringify({ path: "ws-handler.sh", content: wsHandlerScript + "\n" })
+    });
+    assert.equal(resaveExec.status, 200);
+    const modeCheck = await alice.json<{ exitCode: number; stdout: string }>(`/api/instances/${vm1Id}/exec`, {
+      method: "POST",
+      body: JSON.stringify({ shell: true, command: "test -x /work/ws-handler.sh && echo EXEC_OK" })
+    });
+    assert.match(modeCheck.data.stdout, /EXEC_OK/);
+
     // 4a. Auto-Port Detection via REST API & in-guest `kernbox ports`
     const portsRes = await alice.json<{ ports: number[] }>(`/api/instances/${vm1Id}/ports?fresh=1`);
     assert.equal(portsRes.status, 200);
@@ -1896,11 +1908,11 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
     assert.equal(cliPorts.data.exitCode, 0);
     assert.match(cliPorts.data.stdout, /:8765/);
 
-    // 4b. Authenticated WebSocket passthrough via /preview/:id/8765/live?x=1 (Cookie must be stripped!)
+    // 4b. Authenticated WebSocket passthrough via /preview/:id/8765/live?x=1 (Cookie + Proxy-Auth must be stripped!)
     const wsBaseUrl = baseUrl.replace(/^http/, "ws");
     const previewWsMsg = await new Promise<string>((resolve, reject) => {
       const ws = new WebSocket(`${wsBaseUrl}/preview/${vm1Id}/8765/live?x=1`, {
-        headers: { cookie: alice.cookieHeader, origin: baseUrl }
+        headers: { cookie: alice.cookieHeader, "proxy-authorization": "Basic secret", origin: baseUrl }
       });
       const timer = setTimeout(() => {
         ws.terminate();
@@ -1921,6 +1933,48 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
     });
     assert.equal(previewWsMsg, "WS_OK:/live?x=1:CREDS=0");
 
+    // 4b-cap. Browser HTML navigation to /preview/:id/8765/ redirects to port-scoped HMAC /preview-cap/<cap>/
+    // so CSP: sandbox (Origin: null, no SameSite=Lax cookie) can still open WebSockets safely without accessing /api/*
+    const navRes = await alice.fetch(`/preview/${vm1Id}/8765/`, {
+      headers: { accept: "text/html", "sec-fetch-mode": "navigate" },
+      redirect: "manual"
+    });
+    assert.equal(navRes.status, 302);
+    const capLoc = navRes.headers.get("location") || "";
+    const capMatch = capLoc.match(/^\/preview-cap\/([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)\//);
+    assert.ok(capMatch, `Expected /preview-cap/<cap>/ redirect, got: ${capLoc}`);
+    const capToken = capMatch[1];
+
+    // Cookie-less WebSocket with Origin: null on /preview-cap/<cap>/capws?ok=1 MUST succeed!
+    const capWsMsg = await new Promise<string>((resolve, reject) => {
+      const ws = new WebSocket(`${wsBaseUrl}/preview-cap/${capToken}/capws?ok=1`, {
+        headers: { origin: "null" }
+      });
+      const timer = setTimeout(() => {
+        ws.terminate();
+        reject(new Error("Preview-cap WebSocket timed out"));
+      }, 6000);
+      ws.on("open", () => {
+        ws.send("CAP!");
+      });
+      ws.on("message", (data) => {
+        clearTimeout(timer);
+        ws.close();
+        resolve(data.toString("utf8"));
+      });
+      ws.on("error", (err) => {
+        clearTimeout(timer);
+        reject(new Error(`Preview-cap WS error: ${err.message}`));
+      });
+    });
+    assert.equal(capWsMsg, "WS_OK:/capws?ok=1:CREDS=0");
+
+    // Capability token MUST NOT grant access to /api/instances
+    const capApiReject = await fetch(`${baseUrl}/api/instances`, {
+      headers: { authorization: `Bearer ${capToken}` }
+    });
+    assert.equal(capApiReject.status, 401);
+
     // Bob MUST NOT be able to open a WebSocket to Alice's /preview/
     const bobWsRejected = await new Promise<boolean>((resolve) => {
       const ws = new WebSocket(`${wsBaseUrl}/preview/${vm1Id}/8765/live`, {
@@ -1938,7 +1992,7 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
     });
     assert.equal(bobWsRejected, true, "Bob should not be able to WS-connect to Alice's preview");
 
-    // 5. In-Guest `kernbox` Host CLI: info, peers, notify, share (and WS over that public share!), snapshot
+    // 5. In-Guest `kernbox` Host CLI: info, peers, notify, allowGuestShare opt-in + permanent share, active revoke disconnect, snapshot
     const cliInfo = await alice.json<{ exitCode: number; stdout: string }>(`/api/instances/${vm1Id}/exec`, {
       method: "POST",
       body: JSON.stringify({ shell: true, command: "kernbox info && echo ---PEERS--- && kernbox peers" })
@@ -1946,6 +2000,7 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
     assert.equal(cliInfo.data.exitCode, 0);
     assert.match(cliInfo.data.stdout, /v15-main/);
     assert.match(cliInfo.data.stdout, /\/shared \(read-write/);
+    assert.match(cliInfo.data.stdout, /Guest Shares:\s+disabled/);
     assert.match(cliInfo.data.stdout, /v15-reader\.kernbox\.local/);
 
     const cliNotify = await alice.json<{ exitCode: number; stdout: string }>(`/api/instances/${vm1Id}/exec`, {
@@ -1966,39 +2021,85 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
     const bobNotifs = await bob.json<{ notifications: Array<{ message: string }> }>("/api/notifications?since=0");
     assert.equal(bobNotifs.data.notifications.some((n) => n.message === "Deploy complete from VM"), false);
 
-    // Create public share directly from inside guest via `kernbox share 8765 1`
+    // By default (`allowGuestShare: false`), untrusted guest code CANNOT publish public shares
+    const cliShareBlocked = await alice.json<{ exitCode: number; stderr: string }>(`/api/instances/${vm1Id}/exec`, {
+      method: "POST",
+      body: JSON.stringify({ shell: true, command: "kernbox share 8765" })
+    });
+    assert.notEqual(cliShareBlocked.data.exitCode, 0);
+    assert.match(cliShareBlocked.data.stderr, /disabled for this instance/i);
+
+    // Enable `allowGuestShare` permanently via PATCH (takes effect immediately without VM restart!)
+    const enableSharePatch = await alice.json<{ instance: { allowGuestShare: boolean } }>(`/api/instances/${vm1Id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ allowGuestShare: true })
+    });
+    assert.equal(enableSharePatch.status, 200);
+    assert.equal(enableSharePatch.data.instance.allowGuestShare, true);
+
+    // Create a permanent (no-expiry) public share directly from inside guest via `kernbox share 8765`
     const cliShare = await alice.json<{ exitCode: number; stdout: string }>(`/api/instances/${vm1Id}/exec`, {
       method: "POST",
-      body: JSON.stringify({ shell: true, command: "kernbox share 8765 1" })
+      body: JSON.stringify({ shell: true, command: "kernbox share 8765" })
     });
     assert.equal(cliShare.data.exitCode, 0, cliShare.data.stdout);
     const shareMatch = cliShare.data.stdout.match(/\/share\/([A-Za-z0-9_-]+)\//);
     assert.ok(shareMatch, `Expected /share/<token>/ URL in output: ${cliShare.data.stdout}`);
+    assert.doesNotMatch(cliShare.data.stdout, /Expires:/, "Permanent guest share should not set an expiry");
     const shareToken = shareMatch[1];
 
-    // 4c. Unauthenticated Public Share WebSocket passthrough (with forged Cookie/Auth headers that MUST be stripped!)
-    const shareWsMsg = await new Promise<string>((resolve, reject) => {
-      const ws = new WebSocket(`${wsBaseUrl}/share/${shareToken}/pubws?hello=world`, {
-        headers: { cookie: "kernbox_session=secret-should-strip", authorization: "Bearer kbx_secret" }
+    // Creating a share from guest CLI must also notify the Web UI transparently
+    const postShareNotifs = await alice.json<{ notifications: Array<{ message: string; kind: string }> }>("/api/notifications?since=0");
+    assert.ok(
+      postShareNotifs.data.notifications.some((n) => n.message.includes("published public share for :8765")),
+      "Expected UI notification when guest CLI publishes a public share"
+    );
+
+    // 4c. Unauthenticated Public Share WebSocket passthrough + active disconnect when share is revoked!
+    await new Promise<void>((resolve, reject) => {
+      const ws = new WebSocket(`${wsBaseUrl}/share/${shareToken}/hold?hello=world`, {
+        headers: {
+          cookie: "kernbox_session=secret-should-strip",
+          authorization: "Bearer kbx_secret",
+          "proxy-authorization": "Basic kbx_proxy"
+        }
       });
+      let gotMsg = false;
       const timer = setTimeout(() => {
         ws.terminate();
-        reject(new Error("Public share WebSocket timed out"));
+        reject(new Error("Public share WebSocket / revoke disconnect timed out"));
       }, 6000);
       ws.on("open", () => {
         ws.send("PONG");
       });
-      ws.on("message", (data) => {
+      ws.on("message", async (data) => {
+        try {
+          assert.equal(data.toString("utf8"), "WS_OK:/hold?hello=world:CREDS=0");
+          gotMsg = true;
+          // Revoke the share while the WS connection is actively held open -> server MUST disconnect it immediately!
+          const rev = await alice.json(`/api/instances/${vm1Id}/shares/${shareToken}`, { method: "DELETE" });
+          assert.equal(rev.status, 200);
+        } catch (err) {
+          clearTimeout(timer);
+          ws.terminate();
+          reject(err);
+        }
+      });
+      ws.on("close", () => {
+        if (!gotMsg) return;
         clearTimeout(timer);
-        ws.close();
-        resolve(data.toString("utf8"));
+        resolve();
       });
       ws.on("error", (err) => {
+        if (gotMsg) {
+          clearTimeout(timer);
+          resolve();
+          return;
+        }
         clearTimeout(timer);
         reject(new Error(`Share WS error: ${err.message}`));
       });
     });
-    assert.equal(shareWsMsg, "WS_OK:/pubws?hello=world:CREDS=0");
 
     // Capture & list live snapshot directly from inside guest via `kernbox snapshot`
     const cliSnap = await alice.json<{ exitCode: number; stdout: string }>(`/api/instances/${vm1Id}/exec`, {

@@ -120,6 +120,7 @@ export interface CreateTemplateInput {
   browserUsb?: boolean;
   browserBluetooth?: boolean;
   sharedMount?: SharedMountMode;
+  allowGuestShare?: boolean;
   memoryMiB: number;
   cpus: number;
   network?: boolean;
@@ -200,6 +201,7 @@ export class TemplateStore {
       browserUsb: Boolean(parsed.browserUsb),
       browserBluetooth: Boolean(parsed.browserBluetooth),
       sharedMount: sanitizeSharedMount(parsed.sharedMount),
+      allowGuestShare: Boolean(parsed.allowGuestShare),
       memoryMiB: typeof parsed.memoryMiB === "number" && Number.isFinite(parsed.memoryMiB) ? parsed.memoryMiB : 512,
       cpus: typeof parsed.cpus === "number" && Number.isFinite(parsed.cpus) ? parsed.cpus : 2,
       network: parsed.network !== false,
@@ -329,6 +331,7 @@ export class TemplateStore {
         browserUsb: Boolean(input.browserUsb),
         browserBluetooth: Boolean(input.browserBluetooth),
         sharedMount: sanitizeSharedMount(input.sharedMount),
+        allowGuestShare: Boolean(input.allowGuestShare),
         memoryMiB: input.memoryMiB,
         cpus: input.cpus,
         network: input.network !== false,

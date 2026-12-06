@@ -131,6 +131,7 @@ export interface InstanceMeta {
   network: boolean;
   egressPolicy: InstanceEgressPolicy;
   sharedMount: SharedMountMode;
+  allowGuestShare: boolean;
   keepAlive: boolean;
   autoStartOnBoot: boolean;
   startupCommand: string;
@@ -241,6 +242,7 @@ export interface TemplateMeta {
   browserUsb?: boolean;
   browserBluetooth?: boolean;
   sharedMount?: SharedMountMode;
+  allowGuestShare?: boolean;
   memoryMiB: number;
   cpus: number;
   network: boolean;

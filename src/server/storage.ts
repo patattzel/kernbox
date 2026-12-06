@@ -190,6 +190,7 @@ export class InstanceStorage {
             browserBluetooth: Boolean(parsed.browserBluetooth),
             egressPolicy: sanitizeEgressPolicy(parsed.egressPolicy),
             sharedMount: sanitizeSharedMount(parsed.sharedMount),
+            allowGuestShare: Boolean(parsed.allowGuestShare),
             keepAlive: Boolean(parsed.keepAlive),
             autoStartOnBoot: Boolean(parsed.autoStartOnBoot),
             startupCommand: typeof parsed.startupCommand === "string" ? parsed.startupCommand : "",
@@ -225,6 +226,7 @@ export class InstanceStorage {
         browserBluetooth: Boolean(parsed.browserBluetooth),
         egressPolicy: sanitizeEgressPolicy(parsed.egressPolicy),
         sharedMount: sanitizeSharedMount(parsed.sharedMount),
+        allowGuestShare: Boolean(parsed.allowGuestShare),
         keepAlive: Boolean(parsed.keepAlive),
         autoStartOnBoot: Boolean(parsed.autoStartOnBoot),
         startupCommand: typeof parsed.startupCommand === "string" ? parsed.startupCommand : "",
@@ -300,6 +302,7 @@ export class InstanceStorage {
     network: boolean;
     egressPolicy?: Partial<InstanceEgressPolicy>;
     sharedMount?: SharedMountMode;
+    allowGuestShare?: boolean;
     keepAlive?: boolean;
     autoStartOnBoot?: boolean;
     startupCommand?: string;
@@ -329,6 +332,7 @@ export class InstanceStorage {
       network: params.network,
       egressPolicy: sanitizeEgressPolicy(params.egressPolicy),
       sharedMount: sanitizeSharedMount(params.sharedMount),
+      allowGuestShare: Boolean(params.allowGuestShare),
       keepAlive: Boolean(params.keepAlive),
       autoStartOnBoot: Boolean(params.autoStartOnBoot),
       startupCommand: (params.startupCommand ?? "").trim().slice(0, 2000),

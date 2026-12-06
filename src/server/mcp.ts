@@ -59,6 +59,10 @@ const MCP_TOOLS: McpToolDef[] = [
           enum: ["off", "ro", "rw"],
           description: "Optional per-user shared folder mounted at /shared across your VMs (off, ro, or rw)"
         },
+        allowGuestShare: {
+          type: "boolean",
+          description: "Allow the in-guest `kernbox share` CLI to publish public /share/ links (default false)"
+        },
         keepAlive: { type: "boolean", description: "Disable idle auto-stop (default false)" },
         autoStartOnBoot: { type: "boolean", description: "Auto-start after app restart (default false)" },
         startupCommand: { type: "string", description: "Optional command run on VM boot" },
@@ -505,6 +509,7 @@ async function executeMcpTool(
       cpus: typeof args.cpus === "number" ? args.cpus : undefined,
       network: typeof args.network === "boolean" ? args.network : undefined,
       sharedMount,
+      allowGuestShare: typeof args.allowGuestShare === "boolean" ? args.allowGuestShare : undefined,
       keepAlive: typeof args.keepAlive === "boolean" ? args.keepAlive : undefined,
       autoStartOnBoot: args.autoStartOnBoot === true,
       startupCommand: typeof args.startupCommand === "string" ? args.startupCommand : undefined

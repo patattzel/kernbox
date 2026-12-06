@@ -163,6 +163,7 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
                     cpus: { type: "integer", default: 2 },
                     network: { type: "boolean", default: true },
                     sharedMount: { type: "string", enum: ["off", "ro", "rw"], default: "off" },
+                    allowGuestShare: { type: "boolean", default: false },
                     browserSerial: { type: "boolean", default: false },
                     browserUsb: { type: "boolean", default: false },
                     browserBluetooth: { type: "boolean", default: false },

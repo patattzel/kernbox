@@ -105,6 +105,7 @@ export async function registerKernboxGuestCli(vm: WorkerKernel, cb: GuestCliCall
             `Mesh Hostname: ${meshHost}\n` +
             `Workspace:     /work (persistent)\n` +
             `Shared Folder: ${sharedDesc}\n` +
+            `Guest Shares:  ${meta.allowGuestShare ? "enabled (kernbox share allowed)" : "disabled (enable in Instance Settings)"}\n` +
             `Egress Policy: ${meta.egressPolicy.mode}${meta.egressPolicy.domains.length ? ` (${meta.egressPolicy.domains.join(", ")})` : ""}\n` +
             `Preview Base:  ${baseOrigin}/preview/${meta.id}/<port>/\n`
         );
