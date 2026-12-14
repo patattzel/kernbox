@@ -600,6 +600,19 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
   });
 
+  api.post("/instances/migrate", auth.requireScope("full"), async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await vmManager.migrateInstances(req.user!.id, {
+        enableZram: req.body?.enableZram !== false,
+        cleanIncompatibleSnapshots: req.body?.cleanIncompatibleSnapshots !== false,
+        restartRunning: req.body?.restartRunning !== false
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
   api.post("/instances", auth.requireScope("full"), async (req: AuthenticatedRequest, res) => {
     try {
       const name = typeof req.body?.name === "string" ? req.body.name : "";
@@ -629,6 +642,10 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       const browserBluetooth = typeof req.body?.browserBluetooth === "boolean" ? req.body.browserBluetooth : undefined;
       const memoryMiB = typeof req.body?.memoryMiB === "number" ? req.body.memoryMiB : undefined;
       const cpus = typeof req.body?.cpus === "number" ? req.body.cpus : undefined;
+      const swapMode =
+        req.body?.swapMode === "off" || req.body?.swapMode === "zram" || req.body?.swapMode === "zswap"
+          ? req.body.swapMode
+          : undefined;
       const diskSizeGiB = typeof req.body?.diskSizeGiB === "number" ? req.body.diskSizeGiB : undefined;
       const network = typeof req.body?.network === "boolean" ? req.body.network : undefined;
       const egressPolicy = req.body?.egressPolicy && typeof req.body.egressPolicy === "object" ? req.body.egressPolicy : undefined;
@@ -662,6 +679,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         browserBluetooth,
         memoryMiB,
         cpus,
+        swapMode,
         diskSizeGiB,
         network,
         egressPolicy,
@@ -892,6 +910,10 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         browserBluetooth: typeof req.body?.browserBluetooth === "boolean" ? req.body.browserBluetooth : undefined,
         memoryMiB: typeof req.body?.memoryMiB === "number" ? req.body.memoryMiB : undefined,
         cpus: typeof req.body?.cpus === "number" ? req.body.cpus : undefined,
+        swapMode:
+          req.body?.swapMode === "off" || req.body?.swapMode === "zram" || req.body?.swapMode === "zswap"
+            ? req.body.swapMode
+            : undefined,
         network: typeof req.body?.network === "boolean" ? req.body.network : undefined,
         egressPolicy: req.body?.egressPolicy && typeof req.body.egressPolicy === "object" ? req.body.egressPolicy : undefined,
         sharedMount:
@@ -1111,6 +1133,25 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       const includeWork = typeof req.body?.includeWork === "boolean" ? req.body.includeWork : undefined;
       const instance = await vmManager.cloneInstance(req.user!.id, id, name, { includeWork });
       res.status(201).json({ instance });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.post("/instances/:id/migrate", auth.requireScope("full"), async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    if (!isValidInstanceId(id)) {
+      res.status(400).json({ error: "Invalid instance ID" });
+      return;
+    }
+    try {
+      const result = await vmManager.migrateInstances(req.user!.id, {
+        instanceId: id,
+        enableZram: req.body?.enableZram !== false,
+        cleanIncompatibleSnapshots: req.body?.cleanIncompatibleSnapshots !== false,
+        restartRunning: req.body?.restartRunning !== false
+      });
+      res.json(result);
     } catch (err) {
       res.status(statusForError(err)).json({ error: errorMessage(err) });
     }

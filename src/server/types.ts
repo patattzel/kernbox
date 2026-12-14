@@ -103,6 +103,8 @@ export interface InstanceSnapshotSummary {
 
 export type SharedMountMode = "off" | "ro" | "rw";
 
+export type SwapMode = "off" | "zram" | "zswap";
+
 export interface UserNotification {
   id: number;
   instanceId: string;
@@ -129,6 +131,8 @@ export interface InstanceMeta {
   browserBluetooth: boolean;
   memoryMiB: number;
   cpus: number;
+  swapMode: SwapMode;
+  legacySwapDefault?: boolean;
   diskSizeGiB: number;
   network: boolean;
   egressPolicy: InstanceEgressPolicy;
@@ -174,6 +178,8 @@ export interface InstanceView extends InstanceMeta {
   secretCount: number;
   publicShareCount: number;
   snapshotCount: number;
+  incompatibleSnapshotCount: number;
+  needsMigration: boolean;
   hasTailscaleAuthKey: boolean;
   hasTailscaleState: boolean;
   tailscaleStatus?: InstanceTailscaleStatusView;
@@ -248,6 +254,7 @@ export interface TemplateMeta {
   allowGuestShare?: boolean;
   memoryMiB: number;
   cpus: number;
+  swapMode?: SwapMode;
   diskSizeGiB?: number;
   network: boolean;
   egressPolicy: InstanceEgressPolicy;

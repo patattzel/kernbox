@@ -29,7 +29,8 @@ import { isHostAllowedByEgressPolicy, matchesDomainRule, sanitizeEgressPolicy } 
 import { parseProcNetTcpListeningPorts } from "../src/server/guest-cli.js";
 import { createKernboxServer, type KernboxServerHandle } from "../src/server/index.js";
 import { isBlockedIp, SafeWispServer } from "../src/server/safe-wisp.js";
-import { InstanceStorage } from "../src/server/storage.js";
+import { SnapshotStore } from "../src/server/snapshots.js";
+import { InstanceStorage, safeUserDirName } from "../src/server/storage.js";
 
 class CookieClient {
   private cookie = "";
@@ -2519,3 +2520,237 @@ describe("Configurable & expandable sparse OS overlay disks (kwdata.img)", () =>
     }
   });
 });
+
+describe("One-click legacy instance migration", () => {
+  it("detects legacy meta.json without swapMode, cleans incompatible snapshots, enables zram, and clears needsMigration", async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "kernbox-migrate-"));
+    const dataDir = path.join(tmpDir, "data");
+    const serverHandle = await createKernboxServer({
+      port: 0,
+      host: "127.0.0.1",
+      appOrigin: "http://127.0.0.1",
+      dataDir,
+      distroCacheDir: path.join(tmpDir, "cache"),
+      allowDevAuth: true,
+      idleTimeoutMs: 0
+    });
+
+    try {
+      const appUrl = `http://127.0.0.1:${serverHandle.port}`;
+      const client = new CookieClient(appUrl);
+      const login = await client.json("/auth/dev-login", {
+        method: "POST",
+        body: JSON.stringify({ username: "migrator" })
+      });
+      assert.equal(login.status, 200);
+
+      // Fetch current unkernelVersion from /api/me
+      const me = await client.json<{ unkernelVersion: string }>("/api/me");
+      assert.equal(me.status, 200);
+      assert.ok(me.data.unkernelVersion);
+
+      // Create two stopped instances (no VM boot required)
+      const c1 = await client.json<{ instance: { id: string; swapMode: string; needsMigration: boolean } }>(
+        "/api/instances",
+        {
+          method: "POST",
+          body: JSON.stringify({ name: "legacy-box", distro: "alpine", autoStart: false })
+        }
+      );
+      assert.equal(c1.status, 201);
+      assert.equal(c1.data.instance.swapMode, "zram");
+      assert.equal(c1.data.instance.needsMigration, false);
+
+      const c2 = await client.json<{ instance: { id: string; swapMode: string; needsMigration: boolean } }>(
+        "/api/instances",
+        {
+          method: "POST",
+          body: JSON.stringify({ name: "modern-box", distro: "alpine", swapMode: "off", autoStart: false })
+        }
+      );
+      assert.equal(c2.status, 201);
+      assert.equal(c2.data.instance.swapMode, "off");
+      assert.equal(c2.data.instance.needsMigration, false);
+
+      const legacyId = c1.data.instance.id;
+      const modernId = c2.data.instance.id;
+
+      // Simulate pre-upgrade legacy state for legacy-box:
+      // 1) Remove swapMode from meta.json
+      const instDir = path.join(dataDir, "users", safeUserDirName("dev:migrator"), "instances", legacyId);
+      const metaPath = path.join(instDir, "meta.json");
+      const rawMeta = JSON.parse(await fsp.readFile(metaPath, "utf8")) as Record<string, unknown>;
+      delete rawMeta.swapMode;
+      await fsp.writeFile(metaPath, JSON.stringify(rawMeta, null, 2), "utf8");
+
+      // 2) Add one incompatible snapshot (older unkernelVersion) and one compatible snapshot (current unkernelVersion)
+      const oldSnapDir = path.join(instDir, "snapshots", "snap-old001");
+      const curSnapDir = path.join(instDir, "snapshots", "snap-cur001");
+      await fsp.mkdir(oldSnapDir, { recursive: true });
+      await fsp.mkdir(curSnapDir, { recursive: true });
+      await fsp.writeFile(path.join(oldSnapDir, "vm.snap"), "old-snap");
+      await fsp.writeFile(path.join(oldSnapDir, "kwdata.img"), "old-disk");
+      await fsp.writeFile(
+        path.join(oldSnapDir, "meta.json"),
+        JSON.stringify({
+          id: "snap-old001",
+          name: "Before upgrade",
+          createdAt: "2026-12-01T00:00:00.000Z",
+          distro: "alpine",
+          memoryMiB: 256,
+          cpus: 1,
+          desktop: false,
+          unkernelVersion: "0.3.0-261202-b033dc7",
+          vmSnapBytes: 8,
+          diskBytes: 8
+        })
+      );
+      await fsp.writeFile(path.join(curSnapDir, "vm.snap"), "cur-snap");
+      await fsp.writeFile(path.join(curSnapDir, "kwdata.img"), "cur-disk");
+      await fsp.writeFile(
+        path.join(curSnapDir, "meta.json"),
+        JSON.stringify({
+          id: "snap-cur001",
+          name: "After upgrade",
+          createdAt: "2026-12-14T00:00:00.000Z",
+          distro: "alpine",
+          memoryMiB: 256,
+          cpus: 1,
+          desktop: false,
+          unkernelVersion: me.data.unkernelVersion,
+          vmSnapBytes: 8,
+          diskBytes: 8
+        })
+      );
+
+      // Reload list: legacy-box should now flag needsMigration=true, incompatibleSnapshotCount=1, swapMode="off"
+      const beforeList = await client.json<{
+        instances: Array<{ id: string; swapMode: string; needsMigration: boolean; incompatibleSnapshotCount: number; snapshotCount: number }>;
+      }>("/api/instances");
+      assert.equal(beforeList.status, 200);
+      const legacyBefore = beforeList.data.instances.find((i) => i.id === legacyId)!;
+      const modernBefore = beforeList.data.instances.find((i) => i.id === modernId)!;
+      assert.equal(legacyBefore.swapMode, "off");
+      assert.equal(legacyBefore.needsMigration, true);
+      assert.equal(legacyBefore.incompatibleSnapshotCount, 1);
+      assert.equal(legacyBefore.snapshotCount, 2);
+      assert.equal(modernBefore.swapMode, "off");
+      assert.equal(modernBefore.needsMigration, false);
+
+      // Run 1-click migration
+      const mig = await client.json<{
+        migratedCount: number;
+        swapEnabledCount: number;
+        snapshotsRemoved: number;
+        restartedCount: number;
+        instances: Array<{ id: string; swapMode: string; needsMigration: boolean; incompatibleSnapshotCount: number; snapshotCount: number }>;
+      }>("/api/instances/migrate", {
+        method: "POST",
+        body: JSON.stringify({ enableZram: true, cleanIncompatibleSnapshots: true, restartRunning: true })
+      });
+      assert.equal(mig.status, 200);
+      assert.equal(mig.data.migratedCount, 1);
+      assert.equal(mig.data.swapEnabledCount, 1);
+      assert.equal(mig.data.snapshotsRemoved, 1);
+      assert.equal(mig.data.restartedCount, 0);
+
+      const legacyAfter = mig.data.instances.find((i) => i.id === legacyId)!;
+      const modernAfter = mig.data.instances.find((i) => i.id === modernId)!;
+      assert.equal(legacyAfter.swapMode, "zram");
+      assert.equal(legacyAfter.needsMigration, false);
+      assert.equal(legacyAfter.incompatibleSnapshotCount, 0);
+      assert.equal(legacyAfter.snapshotCount, 1);
+      // modern-box explicitly opted out of swap -> untouched
+      assert.equal(modernAfter.swapMode, "off");
+      assert.equal(modernAfter.needsMigration, false);
+
+      // Persisted meta.json must have explicit swapMode="zram" and no legacySwapDefault
+      const persisted = JSON.parse(await fsp.readFile(metaPath, "utf8")) as Record<string, unknown>;
+      assert.equal(persisted.swapMode, "zram");
+      assert.equal("legacySwapDefault" in persisted, false);
+      assert.equal(fs.existsSync(oldSnapDir), false);
+      assert.equal(fs.existsSync(curSnapDir), true);
+    } finally {
+      await serverHandle.close();
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it("flags legacySwapDefault on missing swapMode, strips it on write, and removes only incompatible snapshots", async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "kernbox-mig-unit-"));
+    try {
+      const storage = new InstanceStorage(tmpDir);
+      const created = await storage.createInstanceRecord({
+        userId: "alice",
+        name: "old-vm",
+        distro: "alpine",
+        memoryMiB: 256,
+        cpus: 1,
+        network: true
+      });
+      assert.equal(created.swapMode, "zram");
+      assert.equal(created.legacySwapDefault, undefined);
+
+      // Strip swapMode from disk to simulate pre-0.3.0-261211 meta.json
+      const instDir = path.join(storage.userInstancesDir("alice"), created.id);
+      const metaPath = path.join(instDir, "meta.json");
+      const raw = JSON.parse(await fsp.readFile(metaPath, "utf8")) as Record<string, unknown>;
+      delete raw.swapMode;
+      await fsp.writeFile(metaPath, JSON.stringify(raw, null, 2), "utf8");
+
+      const loaded = await storage.readMeta("alice", created.id);
+      assert.ok(loaded);
+      assert.equal(loaded.swapMode, "off");
+      assert.equal(loaded.legacySwapDefault, true);
+
+      // Persist explicit zram and verify legacySwapDefault is stripped
+      loaded.swapMode = "zram";
+      await storage.writeMeta(loaded);
+      const persisted = JSON.parse(await fsp.readFile(metaPath, "utf8")) as Record<string, unknown>;
+      assert.equal(persisted.swapMode, "zram");
+      assert.equal("legacySwapDefault" in persisted, false);
+      const reloaded = await storage.readMeta("alice", created.id);
+      assert.equal(reloaded?.legacySwapDefault, undefined);
+
+      // Verify SnapshotStore incompatible snapshot detection and cleanup
+      const snaps = new SnapshotStore();
+      const oldDir = path.join(instDir, "snapshots", "snap-old111");
+      const curDir = path.join(instDir, "snapshots", "snap-cur222");
+      await fsp.mkdir(oldDir, { recursive: true });
+      await fsp.mkdir(curDir, { recursive: true });
+      for (const [dir, id, ver] of [
+        [oldDir, "snap-old111", "0.3.0-261202-b033dc7"],
+        [curDir, "snap-cur222", "0.3.0-261211-8c60aa6"]
+      ] as const) {
+        await fsp.writeFile(path.join(dir, "vm.snap"), "snap");
+        await fsp.writeFile(path.join(dir, "kwdata.img"), "disk");
+        await fsp.writeFile(
+          path.join(dir, "meta.json"),
+          JSON.stringify({
+            id,
+            name: id,
+            createdAt: "2026-12-14T00:00:00.000Z",
+            distro: "alpine",
+            memoryMiB: 256,
+            cpus: 1,
+            desktop: false,
+            unkernelVersion: ver,
+            vmSnapBytes: 4,
+            diskBytes: 4
+          })
+        );
+      }
+
+      assert.equal(await snaps.countIncompatible(instDir, "0.3.0-261211-8c60aa6"), 1);
+      const removed = await snaps.removeIncompatible(instDir, "0.3.0-261211-8c60aa6");
+      assert.equal(removed, 1);
+      assert.equal(await snaps.countIncompatible(instDir, "0.3.0-261211-8c60aa6"), 0);
+      assert.equal(await snaps.count(instDir), 1);
+      assert.equal(fs.existsSync(oldDir), false);
+      assert.equal(fs.existsSync(curDir), true);
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
+});
+

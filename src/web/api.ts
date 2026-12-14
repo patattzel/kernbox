@@ -133,6 +133,7 @@ export interface InstanceNetBirdStatusView {
 }
 
 export type SharedMountMode = "off" | "ro" | "rw";
+export type SwapMode = "off" | "zram" | "zswap";
 
 export interface UserNotification {
   id: number;
@@ -162,6 +163,7 @@ export interface InstanceView {
   listeningPorts?: number[];
   memoryMiB: number;
   cpus: number;
+  swapMode?: SwapMode;
   diskSizeGiB?: number;
   network: boolean;
   egressPolicy: InstanceEgressPolicy;
@@ -191,8 +193,18 @@ export interface InstanceView {
   secretCount: number;
   publicShareCount: number;
   snapshotCount: number;
+  incompatibleSnapshotCount?: number;
+  needsMigration?: boolean;
   terminals: TerminalTabSummary[];
   stats?: InstanceStatsView;
+}
+
+export interface MigrateInstancesResult {
+  migratedCount: number;
+  swapEnabledCount: number;
+  snapshotsRemoved: number;
+  restartedCount: number;
+  instances: InstanceView[];
 }
 
 export interface PublicShare {
@@ -258,6 +270,7 @@ export interface TemplateView {
   allowGuestShare?: boolean;
   memoryMiB: number;
   cpus: number;
+  swapMode?: SwapMode;
   diskSizeGiB?: number;
   network: boolean;
   egressPolicy: InstanceEgressPolicy;
@@ -400,6 +413,27 @@ export const api = {
     requestJson<{ ok: boolean }>(`/api/templates/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
   listInstances: () => requestJson<{ instances: InstanceView[] }>("/api/instances"),
+  migrateInstances: (opts?: {
+    enableZram?: boolean;
+    cleanIncompatibleSnapshots?: boolean;
+    restartRunning?: boolean;
+  }) =>
+    requestJson<MigrateInstancesResult>("/api/instances/migrate", {
+      method: "POST",
+      body: JSON.stringify(opts ?? {})
+    }),
+  migrateInstance: (
+    id: string,
+    opts?: {
+      enableZram?: boolean;
+      cleanIncompatibleSnapshots?: boolean;
+      restartRunning?: boolean;
+    }
+  ) =>
+    requestJson<MigrateInstancesResult>(`/api/instances/${encodeURIComponent(id)}/migrate`, {
+      method: "POST",
+      body: JSON.stringify(opts ?? {})
+    }),
   listPorts: (id: string, fresh = false) =>
     requestJson<{ ports: number[] }>(
       `/api/instances/${encodeURIComponent(id)}/ports${fresh ? "?fresh=1" : ""}`
@@ -420,6 +454,7 @@ export const api = {
     browserBluetooth?: boolean;
     memoryMiB: number;
     cpus: number;
+    swapMode?: SwapMode;
     diskSizeGiB?: number;
     network: boolean;
     egressPolicy?: Partial<InstanceEgressPolicy>;
@@ -460,6 +495,7 @@ export const api = {
       browserBluetooth?: boolean;
       memoryMiB?: number;
       cpus?: number;
+      swapMode?: SwapMode;
       network?: boolean;
       egressPolicy?: Partial<InstanceEgressPolicy>;
       sharedMount?: SharedMountMode;

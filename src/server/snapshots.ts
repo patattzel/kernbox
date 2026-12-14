@@ -156,6 +156,24 @@ export class SnapshotStore {
     return list.length;
   }
 
+  async countIncompatible(instanceDir: string, currentUnkernelVersion: string): Promise<number> {
+    if (!currentUnkernelVersion) return 0;
+    const list = await this.list(instanceDir, currentUnkernelVersion);
+    return list.filter((s) => !s.compatible).length;
+  }
+
+  async removeIncompatible(instanceDir: string, currentUnkernelVersion: string): Promise<number> {
+    if (!currentUnkernelVersion) return 0;
+    const list = await this.list(instanceDir, currentUnkernelVersion);
+    let removed = 0;
+    for (const s of list) {
+      if (!s.compatible && (await this.remove(instanceDir, s.id))) {
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
   toSummary(meta: StoredSnapshotMeta, currentUnkernelVersion: string): InstanceSnapshotSummary {
     return {
       id: meta.id,

@@ -70,6 +70,7 @@ import {
   sanitizeComputeMode,
   sanitizeDesktopSize,
   sanitizeSharedMount,
+  sanitizeSwapMode,
   type InstanceStorage
 } from "./storage.js";
 import { sanitizeTailscaleConfig, TailscaleCredentialStore, validateControlUrl } from "./tailscale-store.js";
@@ -93,6 +94,7 @@ import type {
   InstanceTailscaleStatusView,
   InstanceView,
   SharedMountMode,
+  SwapMode,
   TemplateBuildJob,
   TemplateView,
   TerminalTabSummary,
@@ -482,13 +484,15 @@ export class VmManager {
   private async toView(meta: InstanceMeta): Promise<InstanceView> {
     const rt = this.runtime.get(this.key(meta.userId, meta.id));
     const paths = this.storage.instancePaths(meta.userId, meta.id);
-    const [diskUsageBytes, diskSizeBytes, workUsageBytes, secretCount, snapshotCount, tsCreds, nbCreds] =
+    const currentVersion = getInstalledUnkernelVersion();
+    const [diskUsageBytes, diskSizeBytes, workUsageBytes, secretCount, snapshotCount, incompatibleSnapshotCount, tsCreds, nbCreds] =
       await Promise.all([
         this.storage.allocatedFileBytes(paths.dataImgPath),
         readDiskLogicalBytes(paths.dataImgPath, meta.diskSizeGiB),
         this.storage.dirUsageBytes(paths.workDir),
         this.secrets.countEffectiveSecrets(meta.userId, meta.id),
         this.snapshots.count(paths.dir),
+        this.snapshots.countIncompatible(paths.dir, currentVersion),
         this.tailscaleCreds.read(meta.userId, meta.id),
         this.netbirdCreds.read(meta.userId, meta.id)
       ]);
@@ -530,6 +534,8 @@ export class VmManager {
       secretCount,
       publicShareCount: this.shares.countForInstance(meta.userId, meta.id),
       snapshotCount,
+      incompatibleSnapshotCount,
+      needsMigration: Boolean(meta.legacySwapDefault) || incompatibleSnapshotCount > 0,
       hasTailscaleAuthKey: Boolean(tsCreds.authKey),
       hasTailscaleState: Boolean(tsCreds.state),
       tailscaleStatus: rt?.tailscaleStatus,
@@ -560,6 +566,7 @@ export class VmManager {
     browserBluetooth?: boolean;
     memoryMiB?: number;
     cpus?: number;
+    swapMode?: SwapMode;
     diskSizeGiB?: number;
     network?: boolean;
     egressPolicy?: Partial<InstanceEgressPolicy>;
@@ -611,6 +618,7 @@ export class VmManager {
       1,
       Math.min(this.config.maxCpusPerInstance, Math.floor(params.cpus ?? tpl?.cpus ?? this.config.defaultCpus))
     );
+    const swapMode = sanitizeSwapMode(params.swapMode ?? tpl?.swapMode, "zram");
     const tplDiskGiB = tpl?.diskSizeGiB ? sanitizeDiskSizeGiB(tpl.diskSizeGiB, DEFAULT_DISK_GIB, this.config.maxDiskGiB) : undefined;
     const requestedDiskGiB =
       params.diskSizeGiB !== undefined
@@ -652,6 +660,7 @@ export class VmManager {
       browserBluetooth,
       memoryMiB,
       cpus,
+      swapMode,
       diskSizeGiB,
       network,
       egressPolicy,
@@ -711,6 +720,7 @@ export class VmManager {
       browserBluetooth?: boolean;
       memoryMiB?: number;
       cpus?: number;
+      swapMode?: SwapMode;
       network?: boolean;
       egressPolicy?: Partial<InstanceEgressPolicy>;
       sharedMount?: SharedMountMode;
@@ -773,6 +783,9 @@ export class VmManager {
     }
     if (typeof patch.cpus === "number" && Number.isFinite(patch.cpus)) {
       meta.cpus = Math.max(1, Math.min(this.config.maxCpusPerInstance, Math.floor(patch.cpus)));
+    }
+    if (patch.swapMode === "off" || patch.swapMode === "zram" || patch.swapMode === "zswap") {
+      meta.swapMode = patch.swapMode;
     }
     if (typeof patch.network === "boolean") {
       meta.network = patch.network;
@@ -1114,8 +1127,13 @@ export class VmManager {
         // Pre-populate RAM-only secrets & prepare 9p host mounts so createKernel
         // registers them on restore AND fresh boots await them cleanly before startupCommand/exec.
         await this.populateSecretsFs(rt);
-        const mountEntries: Array<{ mountPath: string; fs: ReturnType<typeof nodeFs> | MemoryFs; readOnly?: boolean }> = [
-          { mountPath: "/work", fs: nodeFs(paths.workDir) },
+        const mountEntries: Array<{
+          mountPath: string;
+          fs: ReturnType<typeof nodeFs> | MemoryFs;
+          readOnly?: boolean;
+          inodes?: "backend" | "path";
+        }> = [
+          { mountPath: "/work", fs: nodeFs(paths.workDir), inodes: "path" },
           { mountPath: "/run/kernbox/secrets", fs: rt.secretsFs, readOnly: true }
         ];
 
@@ -1124,7 +1142,8 @@ export class VmManager {
           mountEntries.push({
             mountPath: "/shared",
             fs: nodeFs(sharedDir),
-            readOnly: meta.sharedMount === "ro"
+            readOnly: meta.sharedMount === "ro",
+            inodes: "path"
           });
         }
 
@@ -1160,7 +1179,15 @@ export class VmManager {
 
         const mounts: MountsOption = {};
         for (const entry of mountEntries) {
-          mounts[entry.mountPath] = entry.readOnly ? { fs: entry.fs, readOnly: true } : entry.fs;
+          if (entry.readOnly || entry.inodes) {
+            mounts[entry.mountPath] = {
+              fs: entry.fs,
+              ...(entry.readOnly ? { readOnly: true } : {}),
+              ...(entry.inodes ? { inodes: entry.inodes } : {})
+            };
+          } else {
+            mounts[entry.mountPath] = entry.fs;
+          }
         }
 
         const decodedRestore = restoreOpt ? decodeSnapshot(restoreOpt.snapBytes) : undefined;
@@ -1194,6 +1221,7 @@ export class VmManager {
           },
           memoryMiB: meta.memoryMiB,
           cpus,
+          ...(meta.swapMode === "zram" ? { zram: true } : meta.swapMode === "zswap" ? { zswap: true } : {}),
           jit: true,
           display: desktop ? parseDesktopSize(desktopSize) : false,
           log: (msg) => {
@@ -1208,7 +1236,14 @@ export class VmManager {
         // (On restore, createKernel already awaited restoreMounts() for all entries in `mounts`.)
         if (!decodedRestore) {
           for (const entry of mountEntries) {
-            await vm.mount(entry.mountPath, entry.fs, entry.readOnly ? { readOnly: true } : undefined);
+            const mountOpts =
+              entry.readOnly || entry.inodes
+                ? {
+                    ...(entry.readOnly ? { readOnly: true } : {}),
+                    ...(entry.inodes ? { inodes: entry.inodes } : {})
+                  }
+                : undefined;
+            await vm.mount(entry.mountPath, entry.fs, mountOpts);
           }
         }
 
@@ -1450,6 +1485,7 @@ export class VmManager {
       browserBluetooth: source.browserBluetooth,
       memoryMiB: source.memoryMiB,
       cpus: source.cpus,
+      swapMode: source.swapMode,
       diskSizeGiB: source.diskSizeGiB,
       network: source.network,
       egressPolicy: source.egressPolicy,
@@ -1556,6 +1592,7 @@ export class VmManager {
         allowGuestShare: source.allowGuestShare,
         memoryMiB: source.memoryMiB,
         cpus: source.cpus,
+        swapMode: source.swapMode,
         diskSizeGiB: await readDiskLogicalGiB(srcPaths.dataImgPath, source.diskSizeGiB),
         network: source.network,
         egressPolicy: source.egressPolicy,
@@ -1721,6 +1758,7 @@ export class VmManager {
           },
           memoryMiB,
           cpus,
+          zram: true,
           jit: true,
           display: false
         });
@@ -1975,6 +2013,90 @@ export class VmManager {
     });
   }
 
+  async migrateInstances(
+    userId: string,
+    opts?: {
+      instanceId?: string;
+      enableZram?: boolean;
+      cleanIncompatibleSnapshots?: boolean;
+      restartRunning?: boolean;
+    }
+  ): Promise<{
+    migratedCount: number;
+    swapEnabledCount: number;
+    snapshotsRemoved: number;
+    restartedCount: number;
+    instances: InstanceView[];
+  }> {
+    const enableZram = opts?.enableZram !== false;
+    const cleanIncompatibleSnapshots = opts?.cleanIncompatibleSnapshots !== false;
+    const restartRunning = opts?.restartRunning !== false;
+    const currentVersion = getInstalledUnkernelVersion();
+
+    const targets: InstanceMeta[] = [];
+    if (opts?.instanceId) {
+      const one = await this.storage.readMeta(userId, opts.instanceId);
+      if (!one) throw new Error("Instance not found");
+      targets.push(one);
+    } else {
+      const all = await this.storage.listInstances(userId);
+      for (const m of all) {
+        const paths = this.storage.instancePaths(userId, m.id);
+        const incompat = await this.snapshots.countIncompatible(paths.dir, currentVersion);
+        if (m.legacySwapDefault || incompat > 0) {
+          targets.push(m);
+        }
+      }
+    }
+
+    let migratedCount = 0;
+    let swapEnabledCount = 0;
+    let snapshotsRemoved = 0;
+    let restartedCount = 0;
+
+    for (const meta of targets) {
+      const paths = this.storage.instancePaths(userId, meta.id);
+      let changed = false;
+
+      if (cleanIncompatibleSnapshots) {
+        const removed = await this.snapshots.removeIncompatible(paths.dir, currentVersion);
+        if (removed > 0) {
+          snapshotsRemoved += removed;
+          changed = true;
+        }
+      }
+
+      if (meta.legacySwapDefault) {
+        if (enableZram && meta.swapMode === "off") {
+          meta.swapMode = "zram";
+          swapEnabledCount += 1;
+        }
+        delete meta.legacySwapDefault;
+        meta.updatedAt = new Date().toISOString();
+        await this.storage.writeMeta(meta);
+        changed = true;
+      }
+
+      if (changed) {
+        migratedCount += 1;
+        const rt = this.runtime.get(this.key(userId, meta.id));
+        if (restartRunning && meta.computeMode === "server" && rt?.status === "running") {
+          await this.restartInstance(userId, meta.id);
+          restartedCount += 1;
+        }
+      }
+    }
+
+    const instances = await this.listViews(userId);
+    return {
+      migratedCount,
+      swapEnabledCount,
+      snapshotsRemoved,
+      restartedCount,
+      instances
+    };
+  }
+
   async resizeInstanceDisk(
     userId: string,
     instanceId: string,
@@ -2123,6 +2245,7 @@ export class VmManager {
         distro: m.distro,
         memoryMiB,
         cpus,
+        swapMode: m.swapMode,
         diskSizeGiB,
         network: m.network,
         keepAlive: m.keepAlive,

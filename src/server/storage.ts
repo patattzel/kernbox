@@ -13,6 +13,7 @@ import type {
   InstanceNetBirdConfig,
   InstanceTailscaleConfig,
   SharedMountMode,
+  SwapMode,
   WorkFileEntry
 } from "./types.js";
 import { DEFAULT_DISK_GIB, sanitizeDiskSizeGiB } from "./distro-manager.js";
@@ -31,6 +32,11 @@ export function sanitizeComputeMode(input: unknown): ComputeMode {
 export function sanitizeSharedMount(input: unknown): SharedMountMode {
   if (input === "ro" || input === "rw") return input;
   return "off";
+}
+
+export function sanitizeSwapMode(input: unknown, fallback: SwapMode = "off"): SwapMode {
+  if (input === "off" || input === "zram" || input === "zswap") return input;
+  return fallback;
 }
 
 export function sanitizeDesktopSize(input: unknown): DesktopSizePreset {
@@ -193,6 +199,8 @@ export class InstanceStorage {
             browserSerial: Boolean(parsed.browserSerial),
             browserUsb: Boolean(parsed.browserUsb),
             browserBluetooth: Boolean(parsed.browserBluetooth),
+            swapMode: sanitizeSwapMode(parsed.swapMode, "off"),
+            ...(parsed.swapMode === undefined ? { legacySwapDefault: true } : {}),
             diskSizeGiB: sanitizeDiskSizeGiB(parsed.diskSizeGiB, DEFAULT_DISK_GIB),
             egressPolicy: sanitizeEgressPolicy(parsed.egressPolicy),
             sharedMount: sanitizeSharedMount(parsed.sharedMount),
@@ -230,6 +238,8 @@ export class InstanceStorage {
         browserSerial: Boolean(parsed.browserSerial),
         browserUsb: Boolean(parsed.browserUsb),
         browserBluetooth: Boolean(parsed.browserBluetooth),
+        swapMode: sanitizeSwapMode(parsed.swapMode, "off"),
+        ...(parsed.swapMode === undefined ? { legacySwapDefault: true } : {}),
         diskSizeGiB: sanitizeDiskSizeGiB(parsed.diskSizeGiB, DEFAULT_DISK_GIB),
         egressPolicy: sanitizeEgressPolicy(parsed.egressPolicy),
         sharedMount: sanitizeSharedMount(parsed.sharedMount),
@@ -285,8 +295,9 @@ export class InstanceStorage {
     const paths = this.instancePaths(meta.userId, meta.id);
     await fsp.mkdir(paths.dir, { recursive: true });
     await fsp.mkdir(paths.workDir, { recursive: true });
+    const { legacySwapDefault: _omit, ...persistable } = meta;
     const tmpPath = `${paths.metaPath}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-    await fsp.writeFile(tmpPath, JSON.stringify(meta, null, 2) + "\n", "utf8");
+    await fsp.writeFile(tmpPath, JSON.stringify(persistable, null, 2) + "\n", "utf8");
     await fsp.rename(tmpPath, paths.metaPath);
   }
 
@@ -306,6 +317,7 @@ export class InstanceStorage {
     browserBluetooth?: boolean;
     memoryMiB: number;
     cpus: number;
+    swapMode?: SwapMode;
     diskSizeGiB?: number;
     network: boolean;
     egressPolicy?: Partial<InstanceEgressPolicy>;
@@ -337,6 +349,7 @@ export class InstanceStorage {
       browserBluetooth: Boolean(params.browserBluetooth),
       memoryMiB: params.memoryMiB,
       cpus: params.cpus,
+      swapMode: sanitizeSwapMode(params.swapMode, "zram"),
       diskSizeGiB: sanitizeDiskSizeGiB(params.diskSizeGiB, DEFAULT_DISK_GIB),
       network: params.network,
       egressPolicy: sanitizeEgressPolicy(params.egressPolicy),

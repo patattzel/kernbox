@@ -53,6 +53,11 @@ const MCP_TOOLS: McpToolDef[] = [
         includeTemplateWork: { type: "boolean", description: "Copy template /work skeleton if bundled (default true)" },
         memoryMiB: { type: "integer", description: "Guest RAM in MiB (default 512 or template default)" },
         cpus: { type: "integer", description: "Number of vCPUs (1-4)" },
+        swapMode: {
+          type: "string",
+          enum: ["off", "zram", "zswap"],
+          description: "Guest swap mode: zram (compressed RAM, default), zswap (compressed RAM + /data/swapfile), or off"
+        },
         diskSizeGiB: { type: "integer", description: "Sparse ext4 OS overlay disk size in GiB (min 4, e.g. 4, 8, 16, 32)" },
         network: { type: "boolean", description: "Enable SSRF-safe internet access (default true)" },
         sharedMount: {
@@ -522,6 +527,10 @@ async function executeMcpTool(
       args.sharedMount === "off" || args.sharedMount === "ro" || args.sharedMount === "rw"
         ? args.sharedMount
         : undefined;
+    const swapMode =
+      args.swapMode === "off" || args.swapMode === "zram" || args.swapMode === "zswap"
+        ? args.swapMode
+        : undefined;
     let instance = await vmManager.createInstance({
       userId,
       name,
@@ -530,6 +539,7 @@ async function executeMcpTool(
       includeTemplateWork: typeof args.includeTemplateWork === "boolean" ? args.includeTemplateWork : undefined,
       memoryMiB: typeof args.memoryMiB === "number" ? args.memoryMiB : undefined,
       cpus: typeof args.cpus === "number" ? args.cpus : undefined,
+      swapMode,
       diskSizeGiB: typeof args.diskSizeGiB === "number" ? args.diskSizeGiB : undefined,
       network: typeof args.network === "boolean" ? args.network : undefined,
       sharedMount,

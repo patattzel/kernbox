@@ -21,6 +21,7 @@ import {
   type PublicShare,
   type SecretSummary,
   type SharedMountMode,
+  type SwapMode,
   type TemplateBuildJob,
   type TemplateView,
   type TokenScope,
@@ -245,7 +246,8 @@ interface AppState {
     | "snippets"
     | "mobile-actions"
     | "paste"
-    | "copy";
+    | "copy"
+    | "migrate";
   userSecrets: SecretSummary[];
   instanceSecrets: EffectiveSecretSummary[];
   instanceShares: PublicShare[];
@@ -1660,6 +1662,14 @@ function renderModal(): void {
                   </select>
                 </div>
               </div>
+              <div class="field" style="margin-bottom:8px;">
+                <label for="new-swap-mode">Guest Swap (prevents OOM on builds &amp; Desktop)</label>
+                <select id="new-swap-mode" class="input">
+                  <option value="zram" ${!initialTpl?.swapMode || initialTpl.swapMode === "zram" ? "selected" : ""}>zram — Compressed RAM swap (50% of RAM, zero disk I/O)</option>
+                  <option value="zswap" ${initialTpl?.swapMode === "zswap" ? "selected" : ""}>zswap — Compressed RAM + /data/swapfile on OS disk (100% of RAM)</option>
+                  <option value="off" ${initialTpl?.swapMode === "off" ? "selected" : ""}>Off — No swap</option>
+                </select>
+              </div>
 
               <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin:2px 0 6px;flex-wrap:wrap;">
                 <label class="checkbox-row" style="margin:0;">
@@ -1790,6 +1800,8 @@ function renderModal(): void {
         const targetCpu = cpuOptions.find((c) => c >= tpl.cpus) ?? cpuOptions[cpuOptions.length - 1];
         if (targetCpu) cpuSel.value = String(targetCpu);
       }
+      const swapSel = document.getElementById("new-swap-mode") as HTMLSelectElement | null;
+      if (swapSel) swapSel.value = tpl.swapMode || "zram";
       const diskSel = document.getElementById("new-disk") as HTMLSelectElement | null;
       if (diskSel) {
         const tplDisk = tpl.diskSizeGiB ?? minDiskGiB;
@@ -1932,6 +1944,7 @@ function renderModal(): void {
       const name = (document.getElementById("new-name") as HTMLInputElement).value.trim();
       const memoryMiB = Number((document.getElementById("new-mem") as HTMLSelectElement).value);
       const cpus = Number((document.getElementById("new-cpus") as HTMLSelectElement).value);
+      const swapMode = ((document.getElementById("new-swap-mode") as HTMLSelectElement)?.value || "zram") as SwapMode;
       const diskSizeGiB =
         chosenCompute === "server"
           ? Number((document.getElementById("new-disk") as HTMLSelectElement)?.value || defaultDiskGiB)
@@ -1977,6 +1990,7 @@ function renderModal(): void {
           browserBluetooth,
           memoryMiB,
           cpus,
+          swapMode,
           ...(diskSizeGiB ? { diskSizeGiB } : {}),
           network,
           sharedMount,
@@ -2326,6 +2340,23 @@ function renderModal(): void {
           </div>
           <form id="rename-form">
             <div class="modal-scroll">
+              ${
+                inst.needsMigration
+                  ? `<div class="migrate-banner">
+                       <div>
+                         <strong>⚡ Legacy instance detected</strong>
+                         <div style="font-size:11.5px;color:var(--text-secondary);margin-top:2px;">
+                           ${
+                             inst.incompatibleSnapshotCount
+                               ? `${inst.incompatibleSnapshotCount} incompatible snapshot(s) from an older kernel and/or `
+                               : ""
+                           }pre-zram settings. One click updates metadata, enables zram swap &amp; cleans old snapshots.
+                         </div>
+                       </div>
+                       <button type="button" class="btn btn-primary btn-sm" id="btn-migrate-single">⚡ Migrate Now</button>
+                     </div>`
+                  : ""
+              }
               <div class="form-grid-2" style="margin-bottom:12px;">
                 <div class="field" style="margin:0;">
                   <label>Instance ID (API &amp; MCP)</label>
@@ -2378,6 +2409,14 @@ function renderModal(): void {
                     ${cpuOptions.map((c) => `<option value="${c}" ${c === inst.cpus ? "selected" : ""}>${c} ${c === 1 ? "CPU" : "CPUs"}</option>`).join("")}
                   </select>
                 </div>
+              </div>
+              <div class="field" style="margin-bottom:8px;">
+                <label for="edit-swap-mode">Guest Swap (applies on next start)</label>
+                <select id="edit-swap-mode" class="input">
+                  <option value="zram" ${inst.swapMode === "zram" ? "selected" : ""}>zram — Compressed RAM swap (50% of RAM, zero disk I/O)</option>
+                  <option value="zswap" ${inst.swapMode === "zswap" ? "selected" : ""}>zswap — Compressed RAM + /data/swapfile on OS disk (100% of RAM)</option>
+                  <option value="off" ${!inst.swapMode || inst.swapMode === "off" ? "selected" : ""}>Off — No swap</option>
+                </select>
               </div>
               ${
                 inst.computeMode !== "browser"
@@ -2640,6 +2679,30 @@ function renderModal(): void {
     });
     layer.querySelector("#modal-close-x")?.addEventListener("click", () => closeActiveModal());
     layer.querySelector("#modal-cancel")?.addEventListener("click", () => closeActiveModal());
+    layer.querySelector("#btn-migrate-single")?.addEventListener("click", async (e) => {
+      const btn = e.currentTarget as HTMLButtonElement;
+      btn.disabled = true;
+      btn.textContent = "Migrating…";
+      try {
+        const res = await api.migrateInstance(inst.id, {
+          enableZram: true,
+          cleanIncompatibleSnapshots: true,
+          restartRunning: true
+        });
+        state.instances = res.instances;
+        renderApp(true);
+        renderModal();
+        const parts: string[] = [];
+        if (res.swapEnabledCount > 0) parts.push("zram enabled");
+        if (res.snapshotsRemoved > 0) parts.push(`${res.snapshotsRemoved} old snapshot(s) removed`);
+        if (res.restartedCount > 0) parts.push("restarted");
+        toast(`Migrated "${inst.name}"${parts.length ? ` (${parts.join(", ")})` : ""}`, "success");
+      } catch (err) {
+        btn.disabled = false;
+        btn.textContent = "⚡ Migrate Now";
+        toast(err instanceof Error ? err.message : String(err), "error");
+      }
+    });
     layer.querySelector("#copy-settings-id")?.addEventListener("click", async () => {
       try {
         await navigator.clipboard.writeText(inst.id);
@@ -2754,6 +2817,7 @@ function renderModal(): void {
       const name = (document.getElementById("edit-name") as HTMLInputElement).value.trim();
       const memoryMiB = Number((document.getElementById("edit-mem") as HTMLSelectElement).value);
       const cpus = Number((document.getElementById("edit-cpus") as HTMLSelectElement).value);
+      const swapMode = ((document.getElementById("edit-swap-mode") as HTMLSelectElement)?.value || "off") as SwapMode;
       const desktop = (document.getElementById("edit-desktop") as HTMLInputElement).checked;
       const desktopSize = (document.getElementById("edit-desktop-size") as HTMLSelectElement).value as DesktopSizePreset;
       const browserGpu = (document.getElementById("edit-browser-gpu") as HTMLInputElement).checked;
@@ -2808,6 +2872,7 @@ function renderModal(): void {
           browserBluetooth,
           memoryMiB,
           cpus,
+          swapMode,
           network,
           sharedMount,
           allowGuestShare,
@@ -4449,6 +4514,110 @@ function renderModal(): void {
       renderModal();
       term?.focus();
     });
+  } else if (state.modal === "migrate") {
+    const legacy = state.instances.filter((i) => i.needsMigration);
+    const totalIncompatSnaps = legacy.reduce((acc, i) => acc + (i.incompatibleSnapshotCount || 0), 0);
+    const runningLegacy = legacy.filter((i) => i.computeMode !== "browser" && i.status === "running").length;
+    layer.innerHTML = `
+      <div class="modal-backdrop" id="modal-backdrop">
+        <div class="modal modal-flex">
+          <div class="modal-head">
+            <div class="modal-head-title">
+              <h3>⚡ Migrate Legacy Instances</h3>
+              <span class="badge badge-alpine">${legacy.length} ${legacy.length === 1 ? "box" : "boxes"}</span>
+            </div>
+            <button type="button" class="btn-icon" id="modal-close-x" aria-label="Close">✕</button>
+          </div>
+          <form id="migrate-form">
+            <div class="modal-scroll">
+              <p style="margin:0 0 12px;font-size:12.5px;color:var(--text-secondary);line-height:1.45;">
+                Your existing files in <code>/work</code> and OS overlay (<code>kwdata.img</code>) are 100% preserved.
+                This updates legacy instance metadata for <strong>unkernel ${escapeHtml(state.unkernelVersion || "latest")}</strong>.
+              </p>
+              <div style="margin-bottom:14px;display:flex;flex-direction:column;gap:6px;max-height:160px;overflow:auto;border:1px solid var(--border);border-radius:8px;padding:8px 10px;background:var(--bg-root);">
+                ${
+                  legacy.length === 0
+                    ? `<div style="font-size:12px;color:var(--text-muted);">All instances are already up to date.</div>`
+                    : legacy
+                        .map(
+                          (item) => `
+                          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px;">
+                            <div style="display:flex;align-items:center;gap:6px;min-width:0;">
+                              <span class="status-dot ${item.status}"></span>
+                              <strong style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(item.name)}</strong>
+                              <span class="badge badge-${item.distro}">${escapeHtml(item.distro)}</span>
+                            </div>
+                            <span style="color:var(--text-muted);font-size:11px;white-space:nowrap;">
+                              ${
+                                item.incompatibleSnapshotCount
+                                  ? `${item.incompatibleSnapshotCount} old snap${item.incompatibleSnapshotCount === 1 ? "" : "s"}`
+                                  : "pre-zram"
+                              }
+                            </span>
+                          </div>`
+                        )
+                        .join("")
+                }
+              </div>
+              <label class="checkbox-row" style="margin-bottom:8px;">
+                <input type="checkbox" id="mig-zram" checked />
+                <span>Enable <strong>zram</strong> compressed swap (2× RAM) on legacy instances</span>
+              </label>
+              <label class="checkbox-row" style="margin-bottom:8px;">
+                <input type="checkbox" id="mig-snaps" checked />
+                <span>Remove incompatible snapshots from older kernel versions (${totalIncompatSnaps} found)</span>
+              </label>
+              <label class="checkbox-row" style="margin-bottom:4px;">
+                <input type="checkbox" id="mig-restart" checked />
+                <span>Restart currently running Server instances so zram activates now (${runningLegacy} running)</span>
+              </label>
+            </div>
+            <div class="modal-actions modal-actions-sticky">
+              <button type="button" class="btn" id="modal-cancel">Cancel</button>
+              <button type="submit" class="btn btn-primary" id="mig-submit" ${legacy.length === 0 ? "disabled" : ""}>⚡ Migrate ${legacy.length} ${legacy.length === 1 ? "Instance" : "Instances"}</button>
+            </div>
+          </form>
+        </div>
+      </div>
+    `;
+    layer.querySelector("#modal-close-x")?.addEventListener("click", () => closeActiveModal());
+    layer.querySelector("#modal-cancel")?.addEventListener("click", () => closeActiveModal());
+    layer.querySelector("#migrate-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const btn = document.getElementById("mig-submit") as HTMLButtonElement | null;
+      const enableZram = (document.getElementById("mig-zram") as HTMLInputElement).checked;
+      const cleanIncompatibleSnapshots = (document.getElementById("mig-snaps") as HTMLInputElement).checked;
+      const restartRunning = (document.getElementById("mig-restart") as HTMLInputElement).checked;
+      if (btn) {
+        btn.disabled = true;
+        btn.textContent = "Migrating…";
+      }
+      try {
+        const res = await api.migrateInstances({
+          enableZram,
+          cleanIncompatibleSnapshots,
+          restartRunning
+        });
+        state.instances = res.instances;
+        state.modal = null;
+        renderModal();
+        renderApp(true);
+        const parts: string[] = [];
+        if (res.swapEnabledCount > 0) parts.push(`${res.swapEnabledCount} zram enabled`);
+        if (res.snapshotsRemoved > 0) parts.push(`${res.snapshotsRemoved} old snapshot(s) removed`);
+        if (res.restartedCount > 0) parts.push(`${res.restartedCount} restarted`);
+        toast(
+          `Migrated ${res.migratedCount} instance${res.migratedCount === 1 ? "" : "s"}${parts.length ? ` (${parts.join(", ")})` : ""}`,
+          "success"
+        );
+      } catch (err) {
+        if (btn) {
+          btn.disabled = false;
+          btn.textContent = `⚡ Migrate ${legacy.length} ${legacy.length === 1 ? "Instance" : "Instances"}`;
+        }
+        toast(err instanceof Error ? err.message : String(err), "error");
+      }
+    });
   }
 
   layer.querySelector("#modal-backdrop")?.addEventListener("click", (e) => {
@@ -4492,6 +4661,7 @@ function ensureWorkspaceShell(): void {
             <option value="created" ${state.sidebarSort === "created" ? "selected" : ""}>✦ Newest</option>
           </select>
         </div>
+        <div class="sidebar-migrate-wrap" id="sidebar-migrate-wrap" style="display:none;"></div>
         <div class="instance-list" id="instance-list"></div>
         <div class="sidebar-footer" id="sidebar-footer"></div>
       </aside>
@@ -4732,6 +4902,23 @@ function renderApp(connectIfRunning: boolean): void {
   const sortSelectEl = document.getElementById("sidebar-sort-select") as HTMLSelectElement | null;
   if (controlsWrap) {
     controlsWrap.style.display = state.instances.length >= 2 ? "flex" : "none";
+  }
+
+  // Show 1-click migration banner when legacy instances need metadata/snapshot migration
+  const migrateWrap = document.getElementById("sidebar-migrate-wrap");
+  if (migrateWrap) {
+    const legacyInstances = state.instances.filter((i) => i.needsMigration);
+    if (legacyInstances.length > 0) {
+      migrateWrap.style.display = "block";
+      migrateWrap.innerHTML = `<button type="button" class="sidebar-migrate-btn" id="btn-open-migrate" title="Update legacy instances for unkernel ${escapeHtml(state.unkernelVersion || "latest")} (zram swap &amp; snapshot cleanup)"><span>⚡ Migrate ${legacyInstances.length} legacy ${legacyInstances.length === 1 ? "box" : "boxes"}</span><span>→</span></button>`;
+      migrateWrap.querySelector("#btn-open-migrate")?.addEventListener("click", () => {
+        state.modal = "migrate";
+        renderModal();
+      });
+    } else {
+      migrateWrap.style.display = "none";
+      migrateWrap.innerHTML = "";
+    }
   }
   if (filterInputEl) {
     filterInputEl.style.display = state.instances.length >= 3 ? "block" : "none";

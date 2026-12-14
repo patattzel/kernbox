@@ -24,6 +24,7 @@ export interface ExportArchiveManifest {
   distro: DistroId;
   memoryMiB: number;
   cpus: number;
+  swapMode?: "off" | "zram" | "zswap";
   diskSizeGiB?: number;
   network: boolean;
   keepAlive: boolean;
@@ -407,6 +408,7 @@ export async function exportInstanceArchive(params: {
       distro: params.meta.distro,
       memoryMiB: params.meta.memoryMiB,
       cpus: params.meta.cpus,
+      swapMode: params.meta.swapMode,
       diskSizeGiB: params.meta.diskSizeGiB,
       network: params.meta.network,
       keepAlive: params.meta.keepAlive,
@@ -655,6 +657,10 @@ export async function extractInstanceArchive(
           distro: parsed.distro,
           memoryMiB: typeof parsed.memoryMiB === "number" ? parsed.memoryMiB : 512,
           cpus: typeof parsed.cpus === "number" ? parsed.cpus : 2,
+          swapMode:
+            parsed.swapMode === "off" || parsed.swapMode === "zram" || parsed.swapMode === "zswap"
+              ? parsed.swapMode
+              : undefined,
           diskSizeGiB: typeof parsed.diskSizeGiB === "number" ? parsed.diskSizeGiB : undefined,
           network: typeof parsed.network === "boolean" ? parsed.network : true,
           keepAlive: Boolean(parsed.keepAlive),

@@ -162,6 +162,12 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
                     computeMode: { type: "string", enum: ["server", "browser"], default: "server" },
                     memoryMiB: { type: "integer", default: 512 },
                     cpus: { type: "integer", default: 2 },
+                    swapMode: {
+                      type: "string",
+                      enum: ["off", "zram", "zswap"],
+                      default: "zram",
+                      description: "Guest swap mode (zram compressed RAM, zswap + disk swapfile, or off)"
+                    },
                     diskSizeGiB: { type: "integer", default: 4, description: "Sparse ext4 OS overlay disk size in GiB (min 4)" },
                     network: { type: "boolean", default: true },
                     sharedMount: { type: "string", enum: ["off", "ro", "rw"], default: "off" },
@@ -179,6 +185,26 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
             }
           },
           responses: { "201": { description: "Created instance" } }
+        }
+      },
+      "/api/instances/migrate": {
+        post: {
+          summary: "One-click migrate legacy instances (enable zram swap, clean incompatible snapshots, optionally restart running VMs; scope: full)",
+          requestBody: {
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    enableZram: { type: "boolean", default: true },
+                    cleanIncompatibleSnapshots: { type: "boolean", default: true },
+                    restartRunning: { type: "boolean", default: true }
+                  }
+                }
+              }
+            }
+          },
+          responses: { "200": { description: "Migration summary and updated instances" } }
         }
       },
       "/api/instances/{id}": {
