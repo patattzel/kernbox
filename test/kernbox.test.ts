@@ -2140,7 +2140,8 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
 
     const toolsList = await mcpPost("tools/list");
     const toolNames = ((toolsList.result.tools as Array<{ name: string }>) || []).map((t) => t.name);
-    assert.equal(toolNames.length, 21, `Expected 21 MCP tools, got ${toolNames.length}: ${toolNames.join(", ")}`);
+    assert.equal(toolNames.length, 22, `Expected 22 MCP tools, got ${toolNames.length}: ${toolNames.join(", ")}`);
+    assert.ok(toolNames.includes("kernbox_resize_disk"));
     assert.ok(toolNames.includes("kernbox_build_template"));
     assert.ok(toolNames.includes("kernbox_rebuild_template"));
     assert.ok(toolNames.includes("kernbox_list_ports"));
