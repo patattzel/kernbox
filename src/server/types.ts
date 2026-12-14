@@ -102,6 +102,8 @@ export interface InstanceSnapshotSummary {
 
 export type SharedMountMode = "off" | "ro" | "rw";
 
+export type SwapMode = "off" | "zram" | "zswap";
+
 export interface UserNotification {
   id: number;
   instanceId: string;
@@ -128,6 +130,7 @@ export interface InstanceMeta {
   browserBluetooth: boolean;
   memoryMiB: number;
   cpus: number;
+  swapMode: SwapMode;
   network: boolean;
   egressPolicy: InstanceEgressPolicy;
   sharedMount: SharedMountMode;
@@ -245,6 +248,7 @@ export interface TemplateMeta {
   allowGuestShare?: boolean;
   memoryMiB: number;
   cpus: number;
+  swapMode?: SwapMode;
   network: boolean;
   egressPolicy: InstanceEgressPolicy;
   keepAlive: boolean;

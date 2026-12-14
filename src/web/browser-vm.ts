@@ -742,7 +742,9 @@ export class BrowserVmManager {
         const vm = await uk.createKernel({
           worker: true,
           kernel: compiledKernel,
-          ...(decodedRestore ? { restore: decodedRestore, transferRestore: true, mounts: { "/work": workFs } } : {}),
+          ...(decodedRestore
+            ? { restore: decodedRestore, transferRestore: true, mounts: { "/work": { fs: workFs, inodes: "path" } } }
+            : {}),
           ...(inst.distro !== "base" ? { distro: distroUrl } : {}),
           disks: [
             {
@@ -756,6 +758,7 @@ export class BrowserVmManager {
           memoryMiB: inst.memoryMiB,
           ...(memoryFallbackMiB.length > 0 ? { memoryFallbackMiB } : {}),
           cpus: requestedCpus,
+          ...(inst.swapMode === "zram" ? { zram: true } : inst.swapMode === "zswap" ? { zswap: true } : {}),
           jit: true,
           display: inst.desktop ? parseDesktopSize(inst.desktopSize) : false,
           ...(inst.browserSerial ? { serial: true } : {}),
@@ -801,7 +804,7 @@ export class BrowserVmManager {
         }
 
         if (!decodedRestore) {
-          await vm.mount("/work", workFs);
+          await vm.mount("/work", workFs, { inodes: "path" });
         }
 
         rec.vm = vm;

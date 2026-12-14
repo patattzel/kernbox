@@ -7,13 +7,14 @@ import zlib from "node:zlib";
 import { encodeKwsparse, isZeroBlock } from "unkernel/node";
 import { sanitizeEgressPolicy } from "./egress-policy.js";
 import { copySparseFilePreserve } from "./snapshots.js";
-import { sanitizeSharedMount } from "./storage.js";
+import { sanitizeSharedMount, sanitizeSwapMode } from "./storage.js";
 import type {
   ComputeMode,
   DesktopSizePreset,
   DistroId,
   InstanceEgressPolicy,
   SharedMountMode,
+  SwapMode,
   TemplateMeta,
   TemplateView
 } from "./types.js";
@@ -123,6 +124,7 @@ export interface CreateTemplateInput {
   allowGuestShare?: boolean;
   memoryMiB: number;
   cpus: number;
+  swapMode?: SwapMode;
   network?: boolean;
   egressPolicy?: InstanceEgressPolicy;
   keepAlive?: boolean;
@@ -204,6 +206,7 @@ export class TemplateStore {
       allowGuestShare: Boolean(parsed.allowGuestShare),
       memoryMiB: typeof parsed.memoryMiB === "number" && Number.isFinite(parsed.memoryMiB) ? parsed.memoryMiB : 512,
       cpus: typeof parsed.cpus === "number" && Number.isFinite(parsed.cpus) ? parsed.cpus : 2,
+      swapMode: parsed.swapMode ? sanitizeSwapMode(parsed.swapMode, "zram") : undefined,
       network: parsed.network !== false,
       egressPolicy: sanitizeEgressPolicy(parsed.egressPolicy),
       keepAlive: Boolean(parsed.keepAlive),
@@ -334,6 +337,7 @@ export class TemplateStore {
         allowGuestShare: Boolean(input.allowGuestShare),
         memoryMiB: input.memoryMiB,
         cpus: input.cpus,
+        ...(input.swapMode ? { swapMode: sanitizeSwapMode(input.swapMode, "zram") } : {}),
         network: input.network !== false,
         egressPolicy: sanitizeEgressPolicy(input.egressPolicy),
         keepAlive: Boolean(input.keepAlive),

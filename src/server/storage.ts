@@ -11,6 +11,7 @@ import type {
   InstanceNetBirdConfig,
   InstanceTailscaleConfig,
   SharedMountMode,
+  SwapMode,
   WorkFileEntry
 } from "./types.js";
 import { sanitizeEgressPolicy } from "./egress-policy.js";
@@ -26,6 +27,11 @@ export function sanitizeComputeMode(input: unknown): ComputeMode {
 export function sanitizeSharedMount(input: unknown): SharedMountMode {
   if (input === "ro" || input === "rw") return input;
   return "off";
+}
+
+export function sanitizeSwapMode(input: unknown, fallback: SwapMode = "off"): SwapMode {
+  if (input === "off" || input === "zram" || input === "zswap") return input;
+  return fallback;
 }
 
 export function sanitizeDesktopSize(input: unknown): DesktopSizePreset {
@@ -188,6 +194,7 @@ export class InstanceStorage {
             browserSerial: Boolean(parsed.browserSerial),
             browserUsb: Boolean(parsed.browserUsb),
             browserBluetooth: Boolean(parsed.browserBluetooth),
+            swapMode: sanitizeSwapMode(parsed.swapMode, "off"),
             egressPolicy: sanitizeEgressPolicy(parsed.egressPolicy),
             sharedMount: sanitizeSharedMount(parsed.sharedMount),
             allowGuestShare: Boolean(parsed.allowGuestShare),
@@ -224,6 +231,7 @@ export class InstanceStorage {
         browserSerial: Boolean(parsed.browserSerial),
         browserUsb: Boolean(parsed.browserUsb),
         browserBluetooth: Boolean(parsed.browserBluetooth),
+        swapMode: sanitizeSwapMode(parsed.swapMode, "off"),
         egressPolicy: sanitizeEgressPolicy(parsed.egressPolicy),
         sharedMount: sanitizeSharedMount(parsed.sharedMount),
         allowGuestShare: Boolean(parsed.allowGuestShare),
@@ -299,6 +307,7 @@ export class InstanceStorage {
     browserBluetooth?: boolean;
     memoryMiB: number;
     cpus: number;
+    swapMode?: SwapMode;
     network: boolean;
     egressPolicy?: Partial<InstanceEgressPolicy>;
     sharedMount?: SharedMountMode;
@@ -329,6 +338,7 @@ export class InstanceStorage {
       browserBluetooth: Boolean(params.browserBluetooth),
       memoryMiB: params.memoryMiB,
       cpus: params.cpus,
+      swapMode: sanitizeSwapMode(params.swapMode, "zram"),
       network: params.network,
       egressPolicy: sanitizeEgressPolicy(params.egressPolicy),
       sharedMount: sanitizeSharedMount(params.sharedMount),

@@ -24,6 +24,7 @@ export interface ExportArchiveManifest {
   distro: DistroId;
   memoryMiB: number;
   cpus: number;
+  swapMode?: "off" | "zram" | "zswap";
   network: boolean;
   keepAlive: boolean;
   autoStartOnBoot: boolean;
@@ -391,6 +392,7 @@ export async function exportInstanceArchive(params: {
       distro: params.meta.distro,
       memoryMiB: params.meta.memoryMiB,
       cpus: params.meta.cpus,
+      swapMode: params.meta.swapMode,
       network: params.meta.network,
       keepAlive: params.meta.keepAlive,
       autoStartOnBoot: params.meta.autoStartOnBoot,
@@ -635,6 +637,10 @@ export async function extractInstanceArchive(archivePath: string): Promise<Extra
           distro: parsed.distro,
           memoryMiB: typeof parsed.memoryMiB === "number" ? parsed.memoryMiB : 512,
           cpus: typeof parsed.cpus === "number" ? parsed.cpus : 2,
+          swapMode:
+            parsed.swapMode === "off" || parsed.swapMode === "zram" || parsed.swapMode === "zswap"
+              ? parsed.swapMode
+              : undefined,
           network: typeof parsed.network === "boolean" ? parsed.network : true,
           keepAlive: Boolean(parsed.keepAlive),
           autoStartOnBoot: Boolean(parsed.autoStartOnBoot),

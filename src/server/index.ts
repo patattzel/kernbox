@@ -623,6 +623,10 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       const browserBluetooth = typeof req.body?.browserBluetooth === "boolean" ? req.body.browserBluetooth : undefined;
       const memoryMiB = typeof req.body?.memoryMiB === "number" ? req.body.memoryMiB : undefined;
       const cpus = typeof req.body?.cpus === "number" ? req.body.cpus : undefined;
+      const swapMode =
+        req.body?.swapMode === "off" || req.body?.swapMode === "zram" || req.body?.swapMode === "zswap"
+          ? req.body.swapMode
+          : undefined;
       const network = typeof req.body?.network === "boolean" ? req.body.network : undefined;
       const egressPolicy = req.body?.egressPolicy && typeof req.body.egressPolicy === "object" ? req.body.egressPolicy : undefined;
       const sharedMount =
@@ -655,6 +659,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         browserBluetooth,
         memoryMiB,
         cpus,
+        swapMode,
         network,
         egressPolicy,
         sharedMount,
@@ -884,6 +889,10 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         browserBluetooth: typeof req.body?.browserBluetooth === "boolean" ? req.body.browserBluetooth : undefined,
         memoryMiB: typeof req.body?.memoryMiB === "number" ? req.body.memoryMiB : undefined,
         cpus: typeof req.body?.cpus === "number" ? req.body.cpus : undefined,
+        swapMode:
+          req.body?.swapMode === "off" || req.body?.swapMode === "zram" || req.body?.swapMode === "zswap"
+            ? req.body.swapMode
+            : undefined,
         network: typeof req.body?.network === "boolean" ? req.body.network : undefined,
         egressPolicy: req.body?.egressPolicy && typeof req.body.egressPolicy === "object" ? req.body.egressPolicy : undefined,
         sharedMount:

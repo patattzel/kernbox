@@ -62,6 +62,7 @@ import {
   sanitizeComputeMode,
   sanitizeDesktopSize,
   sanitizeSharedMount,
+  sanitizeSwapMode,
   type InstanceStorage
 } from "./storage.js";
 import { sanitizeTailscaleConfig, TailscaleCredentialStore, validateControlUrl } from "./tailscale-store.js";
@@ -85,6 +86,7 @@ import type {
   InstanceTailscaleStatusView,
   InstanceView,
   SharedMountMode,
+  SwapMode,
   TemplateBuildJob,
   TemplateView,
   TerminalTabSummary,
@@ -544,6 +546,7 @@ export class VmManager {
     browserBluetooth?: boolean;
     memoryMiB?: number;
     cpus?: number;
+    swapMode?: SwapMode;
     network?: boolean;
     egressPolicy?: Partial<InstanceEgressPolicy>;
     sharedMount?: SharedMountMode;
@@ -594,6 +597,7 @@ export class VmManager {
       1,
       Math.min(this.config.maxCpusPerInstance, Math.floor(params.cpus ?? tpl?.cpus ?? this.config.defaultCpus))
     );
+    const swapMode = sanitizeSwapMode(params.swapMode ?? tpl?.swapMode, "zram");
     const network = params.network ?? tpl?.network ?? true;
     const egressPolicy = sanitizeEgressPolicy(params.egressPolicy ?? tpl?.egressPolicy);
     const sharedMount = sanitizeSharedMount(params.sharedMount ?? tpl?.sharedMount);
@@ -627,6 +631,7 @@ export class VmManager {
       browserBluetooth,
       memoryMiB,
       cpus,
+      swapMode,
       network,
       egressPolicy,
       sharedMount,
@@ -681,6 +686,7 @@ export class VmManager {
       browserBluetooth?: boolean;
       memoryMiB?: number;
       cpus?: number;
+      swapMode?: SwapMode;
       network?: boolean;
       egressPolicy?: Partial<InstanceEgressPolicy>;
       sharedMount?: SharedMountMode;
@@ -743,6 +749,9 @@ export class VmManager {
     }
     if (typeof patch.cpus === "number" && Number.isFinite(patch.cpus)) {
       meta.cpus = Math.max(1, Math.min(this.config.maxCpusPerInstance, Math.floor(patch.cpus)));
+    }
+    if (patch.swapMode === "off" || patch.swapMode === "zram" || patch.swapMode === "zswap") {
+      meta.swapMode = patch.swapMode;
     }
     if (typeof patch.network === "boolean") {
       meta.network = patch.network;
@@ -1080,8 +1089,13 @@ export class VmManager {
         // Pre-populate RAM-only secrets & prepare 9p host mounts so createKernel
         // registers them on restore AND fresh boots await them cleanly before startupCommand/exec.
         await this.populateSecretsFs(rt);
-        const mountEntries: Array<{ mountPath: string; fs: ReturnType<typeof nodeFs> | MemoryFs; readOnly?: boolean }> = [
-          { mountPath: "/work", fs: nodeFs(paths.workDir) },
+        const mountEntries: Array<{
+          mountPath: string;
+          fs: ReturnType<typeof nodeFs> | MemoryFs;
+          readOnly?: boolean;
+          inodes?: "backend" | "path";
+        }> = [
+          { mountPath: "/work", fs: nodeFs(paths.workDir), inodes: "path" },
           { mountPath: "/run/kernbox/secrets", fs: rt.secretsFs, readOnly: true }
         ];
 
@@ -1090,7 +1104,8 @@ export class VmManager {
           mountEntries.push({
             mountPath: "/shared",
             fs: nodeFs(sharedDir),
-            readOnly: meta.sharedMount === "ro"
+            readOnly: meta.sharedMount === "ro",
+            inodes: "path"
           });
         }
 
@@ -1126,7 +1141,15 @@ export class VmManager {
 
         const mounts: MountsOption = {};
         for (const entry of mountEntries) {
-          mounts[entry.mountPath] = entry.readOnly ? { fs: entry.fs, readOnly: true } : entry.fs;
+          if (entry.readOnly || entry.inodes) {
+            mounts[entry.mountPath] = {
+              fs: entry.fs,
+              ...(entry.readOnly ? { readOnly: true } : {}),
+              ...(entry.inodes ? { inodes: entry.inodes } : {})
+            };
+          } else {
+            mounts[entry.mountPath] = entry.fs;
+          }
         }
 
         const decodedRestore = restoreOpt ? decodeSnapshot(restoreOpt.snapBytes) : undefined;
@@ -1160,6 +1183,7 @@ export class VmManager {
           },
           memoryMiB: meta.memoryMiB,
           cpus,
+          ...(meta.swapMode === "zram" ? { zram: true } : meta.swapMode === "zswap" ? { zswap: true } : {}),
           jit: true,
           display: desktop ? parseDesktopSize(desktopSize) : false,
           log: (msg) => {
@@ -1174,7 +1198,14 @@ export class VmManager {
         // (On restore, createKernel already awaited restoreMounts() for all entries in `mounts`.)
         if (!decodedRestore) {
           for (const entry of mountEntries) {
-            await vm.mount(entry.mountPath, entry.fs, entry.readOnly ? { readOnly: true } : undefined);
+            const mountOpts =
+              entry.readOnly || entry.inodes
+                ? {
+                    ...(entry.readOnly ? { readOnly: true } : {}),
+                    ...(entry.inodes ? { inodes: entry.inodes } : {})
+                  }
+                : undefined;
+            await vm.mount(entry.mountPath, entry.fs, mountOpts);
           }
         }
 
@@ -1416,6 +1447,7 @@ export class VmManager {
       browserBluetooth: source.browserBluetooth,
       memoryMiB: source.memoryMiB,
       cpus: source.cpus,
+      swapMode: source.swapMode,
       network: source.network,
       egressPolicy: source.egressPolicy,
       sharedMount: source.sharedMount,
@@ -1521,6 +1553,7 @@ export class VmManager {
         allowGuestShare: source.allowGuestShare,
         memoryMiB: source.memoryMiB,
         cpus: source.cpus,
+        swapMode: source.swapMode,
         network: source.network,
         egressPolicy: source.egressPolicy,
         keepAlive: source.keepAlive,
@@ -1683,6 +1716,7 @@ export class VmManager {
           },
           memoryMiB,
           cpus,
+          zram: true,
           jit: true,
           display: false
         });
@@ -2006,6 +2040,7 @@ export class VmManager {
         distro: m.distro,
         memoryMiB,
         cpus,
+        swapMode: m.swapMode,
         network: m.network,
         keepAlive: m.keepAlive,
         autoStartOnBoot: m.autoStartOnBoot,

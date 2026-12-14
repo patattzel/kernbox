@@ -21,6 +21,7 @@ import {
   type PublicShare,
   type SecretSummary,
   type SharedMountMode,
+  type SwapMode,
   type TemplateBuildJob,
   type TemplateView,
   type TokenScope,
@@ -1405,6 +1406,14 @@ function renderModal(): void {
                   </select>
                 </div>
               </div>
+              <div class="field" style="margin-bottom:8px;">
+                <label for="new-swap-mode">Guest Swap (prevents OOM on builds &amp; Desktop)</label>
+                <select id="new-swap-mode" class="input">
+                  <option value="zram" ${!initialTpl?.swapMode || initialTpl.swapMode === "zram" ? "selected" : ""}>zram — Compressed RAM swap (50% of RAM, zero disk I/O)</option>
+                  <option value="zswap" ${initialTpl?.swapMode === "zswap" ? "selected" : ""}>zswap — Compressed RAM + /data/swapfile on OS disk (100% of RAM)</option>
+                  <option value="off" ${initialTpl?.swapMode === "off" ? "selected" : ""}>Off — No swap</option>
+                </select>
+              </div>
 
               <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin:2px 0 6px;flex-wrap:wrap;">
                 <label class="checkbox-row" style="margin:0;">
@@ -1532,6 +1541,8 @@ function renderModal(): void {
         const targetCpu = cpuOptions.find((c) => c >= tpl.cpus) ?? cpuOptions[cpuOptions.length - 1];
         if (targetCpu) cpuSel.value = String(targetCpu);
       }
+      const swapSel = document.getElementById("new-swap-mode") as HTMLSelectElement | null;
+      if (swapSel) swapSel.value = tpl.swapMode || "zram";
       (document.getElementById("new-desktop") as HTMLInputElement).checked = tpl.desktop;
       (document.getElementById("new-desktop-size") as HTMLSelectElement).value = tpl.desktopSize;
       (document.getElementById("new-net") as HTMLInputElement).checked = tpl.network;
@@ -1659,6 +1670,7 @@ function renderModal(): void {
       const name = (document.getElementById("new-name") as HTMLInputElement).value.trim();
       const memoryMiB = Number((document.getElementById("new-mem") as HTMLSelectElement).value);
       const cpus = Number((document.getElementById("new-cpus") as HTMLSelectElement).value);
+      const swapMode = ((document.getElementById("new-swap-mode") as HTMLSelectElement)?.value || "zram") as SwapMode;
       const desktop = (document.getElementById("new-desktop") as HTMLInputElement).checked;
       const desktopSize = (document.getElementById("new-desktop-size") as HTMLSelectElement).value as DesktopSizePreset;
       const browserGpu = (document.getElementById("new-browser-gpu") as HTMLInputElement).checked;
@@ -1700,6 +1712,7 @@ function renderModal(): void {
           browserBluetooth,
           memoryMiB,
           cpus,
+          swapMode,
           network,
           sharedMount,
           allowGuestShare,
@@ -2094,6 +2107,14 @@ function renderModal(): void {
                   </select>
                 </div>
               </div>
+              <div class="field" style="margin-bottom:8px;">
+                <label for="edit-swap-mode">Guest Swap (applies on next start)</label>
+                <select id="edit-swap-mode" class="input">
+                  <option value="zram" ${inst.swapMode === "zram" ? "selected" : ""}>zram — Compressed RAM swap (50% of RAM, zero disk I/O)</option>
+                  <option value="zswap" ${inst.swapMode === "zswap" ? "selected" : ""}>zswap — Compressed RAM + /data/swapfile on OS disk (100% of RAM)</option>
+                  <option value="off" ${!inst.swapMode || inst.swapMode === "off" ? "selected" : ""}>Off — No swap</option>
+                </select>
+              </div>
               <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin:4px 0 8px;flex-wrap:wrap;">
                 <label class="checkbox-row" style="margin:0;">
                   <input type="checkbox" id="edit-desktop" ${inst.desktop ? "checked" : ""} />
@@ -2399,6 +2420,7 @@ function renderModal(): void {
       const name = (document.getElementById("edit-name") as HTMLInputElement).value.trim();
       const memoryMiB = Number((document.getElementById("edit-mem") as HTMLSelectElement).value);
       const cpus = Number((document.getElementById("edit-cpus") as HTMLSelectElement).value);
+      const swapMode = ((document.getElementById("edit-swap-mode") as HTMLSelectElement)?.value || "off") as SwapMode;
       const desktop = (document.getElementById("edit-desktop") as HTMLInputElement).checked;
       const desktopSize = (document.getElementById("edit-desktop-size") as HTMLSelectElement).value as DesktopSizePreset;
       const browserGpu = (document.getElementById("edit-browser-gpu") as HTMLInputElement).checked;
@@ -2453,6 +2475,7 @@ function renderModal(): void {
           browserBluetooth,
           memoryMiB,
           cpus,
+          swapMode,
           network,
           sharedMount,
           allowGuestShare,

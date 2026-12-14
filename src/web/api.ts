@@ -129,6 +129,7 @@ export interface InstanceNetBirdStatusView {
 }
 
 export type SharedMountMode = "off" | "ro" | "rw";
+export type SwapMode = "off" | "zram" | "zswap";
 
 export interface UserNotification {
   id: number;
@@ -158,6 +159,7 @@ export interface InstanceView {
   listeningPorts?: number[];
   memoryMiB: number;
   cpus: number;
+  swapMode?: SwapMode;
   network: boolean;
   egressPolicy: InstanceEgressPolicy;
   sharedMount: SharedMountMode;
@@ -252,6 +254,7 @@ export interface TemplateView {
   allowGuestShare?: boolean;
   memoryMiB: number;
   cpus: number;
+  swapMode?: SwapMode;
   network: boolean;
   egressPolicy: InstanceEgressPolicy;
   keepAlive: boolean;
@@ -411,6 +414,7 @@ export const api = {
     browserBluetooth?: boolean;
     memoryMiB: number;
     cpus: number;
+    swapMode?: SwapMode;
     network: boolean;
     egressPolicy?: Partial<InstanceEgressPolicy>;
     sharedMount?: SharedMountMode;
@@ -439,6 +443,7 @@ export const api = {
       browserBluetooth?: boolean;
       memoryMiB?: number;
       cpus?: number;
+      swapMode?: SwapMode;
       network?: boolean;
       egressPolicy?: Partial<InstanceEgressPolicy>;
       sharedMount?: SharedMountMode;

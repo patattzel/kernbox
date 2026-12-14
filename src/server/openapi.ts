@@ -161,6 +161,12 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
                     computeMode: { type: "string", enum: ["server", "browser"], default: "server" },
                     memoryMiB: { type: "integer", default: 512 },
                     cpus: { type: "integer", default: 2 },
+                    swapMode: {
+                      type: "string",
+                      enum: ["off", "zram", "zswap"],
+                      default: "zram",
+                      description: "Guest swap mode (zram compressed RAM, zswap + disk swapfile, or off)"
+                    },
                     network: { type: "boolean", default: true },
                     sharedMount: { type: "string", enum: ["off", "ro", "rw"], default: "off" },
                     allowGuestShare: { type: "boolean", default: false },
