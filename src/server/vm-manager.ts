@@ -41,7 +41,15 @@ import { exportInstanceArchive, extractInstanceArchive } from "./archive.js";
 import { registerKernboxCompatCommand } from "./arm64-compat.js";
 import { getInstalledUnkernelVersion } from "./asset-compression.js";
 import type { AppConfig } from "./config.js";
-import type { DistroManager } from "./distro-manager.js";
+import {
+  DEFAULT_DISK_GIB,
+  GIB_BYTES,
+  growExt4DiskImage,
+  readDiskLogicalBytes,
+  readDiskLogicalGiB,
+  sanitizeDiskSizeGiB,
+  type DistroManager
+} from "./distro-manager.js";
 import { sanitizeEgressPolicy } from "./egress-policy.js";
 import { parseProcNetTcpListeningPorts, registerKernboxGuestCli } from "./guest-cli.js";
 import { NetBirdBinaryManager } from "./netbird-binary.js";
@@ -474,14 +482,20 @@ export class VmManager {
   private async toView(meta: InstanceMeta): Promise<InstanceView> {
     const rt = this.runtime.get(this.key(meta.userId, meta.id));
     const paths = this.storage.instancePaths(meta.userId, meta.id);
-    const [diskUsageBytes, workUsageBytes, secretCount, snapshotCount, tsCreds, nbCreds] = await Promise.all([
-      this.storage.allocatedFileBytes(paths.dataImgPath),
-      this.storage.dirUsageBytes(paths.workDir),
-      this.secrets.countEffectiveSecrets(meta.userId, meta.id),
-      this.snapshots.count(paths.dir),
-      this.tailscaleCreds.read(meta.userId, meta.id),
-      this.netbirdCreds.read(meta.userId, meta.id)
-    ]);
+    const [diskUsageBytes, diskSizeBytes, workUsageBytes, secretCount, snapshotCount, tsCreds, nbCreds] =
+      await Promise.all([
+        this.storage.allocatedFileBytes(paths.dataImgPath),
+        readDiskLogicalBytes(paths.dataImgPath, meta.diskSizeGiB),
+        this.storage.dirUsageBytes(paths.workDir),
+        this.secrets.countEffectiveSecrets(meta.userId, meta.id),
+        this.snapshots.count(paths.dir),
+        this.tailscaleCreds.read(meta.userId, meta.id),
+        this.netbirdCreds.read(meta.userId, meta.id)
+      ]);
+    const effectiveDiskSizeGiB = Math.max(
+      this.config.minDiskGiB,
+      Math.round(diskSizeBytes / GIB_BYTES) || meta.diskSizeGiB || DEFAULT_DISK_GIB
+    );
 
     let statsView: InstanceView["stats"];
     if (rt?.vm && rt.status === "running") {
@@ -505,11 +519,13 @@ export class VmManager {
 
     return {
       ...meta,
+      diskSizeGiB: effectiveDiskSizeGiB,
       status: rt?.status ?? "stopped",
       errorMessage: rt?.errorMessage,
       diskError: rt?.diskError,
       meshHostname: meshHostnameForMeta(meta),
       diskUsageBytes,
+      diskSizeBytes,
       workUsageBytes,
       secretCount,
       publicShareCount: this.shares.countForInstance(meta.userId, meta.id),
@@ -544,6 +560,7 @@ export class VmManager {
     browserBluetooth?: boolean;
     memoryMiB?: number;
     cpus?: number;
+    diskSizeGiB?: number;
     network?: boolean;
     egressPolicy?: Partial<InstanceEgressPolicy>;
     sharedMount?: SharedMountMode;
@@ -594,6 +611,14 @@ export class VmManager {
       1,
       Math.min(this.config.maxCpusPerInstance, Math.floor(params.cpus ?? tpl?.cpus ?? this.config.defaultCpus))
     );
+    const tplDiskGiB = tpl?.diskSizeGiB ? sanitizeDiskSizeGiB(tpl.diskSizeGiB, DEFAULT_DISK_GIB, this.config.maxDiskGiB) : undefined;
+    const requestedDiskGiB =
+      params.diskSizeGiB !== undefined
+        ? sanitizeDiskSizeGiB(params.diskSizeGiB, this.config.defaultDiskGiB, this.config.maxDiskGiB)
+        : undefined;
+    const diskSizeGiB = tplDiskGiB
+      ? Math.max(tplDiskGiB, requestedDiskGiB ?? tplDiskGiB)
+      : (requestedDiskGiB ?? this.config.defaultDiskGiB);
     const network = params.network ?? tpl?.network ?? true;
     const egressPolicy = sanitizeEgressPolicy(params.egressPolicy ?? tpl?.egressPolicy);
     const sharedMount = sanitizeSharedMount(params.sharedMount ?? tpl?.sharedMount);
@@ -627,6 +652,7 @@ export class VmManager {
       browserBluetooth,
       memoryMiB,
       cpus,
+      diskSizeGiB,
       network,
       egressPolicy,
       sharedMount,
@@ -652,15 +678,19 @@ export class VmManager {
       const tplPaths = this.templates.templatePaths(tpl.id);
       if (fs.existsSync(tplPaths.dataImgPath)) {
         await this.storage.copySparseFile(tplPaths.dataImgPath, paths.dataImgPath);
+        const copiedGiB = await readDiskLogicalGiB(paths.dataImgPath, DEFAULT_DISK_GIB);
+        if (diskSizeGiB > copiedGiB) {
+          await growExt4DiskImage(paths.dataImgPath, diskSizeGiB);
+        }
       } else {
-        await this.distros.ensureDataDisk(paths.dataImgPath);
+        await this.distros.ensureDataDisk(paths.dataImgPath, diskSizeGiB);
       }
       const copyWork = params.includeTemplateWork !== false && tpl.includeWork && fs.existsSync(tplPaths.workDir);
       if (copyWork) {
         await this.storage.copyDirRecursive(tplPaths.workDir, paths.workDir);
       }
     } else {
-      await this.distros.ensureDataDisk(paths.dataImgPath);
+      await this.distros.ensureDataDisk(paths.dataImgPath, diskSizeGiB);
     }
     return this.toView(meta);
   }
@@ -880,6 +910,7 @@ export class VmManager {
             distro: meta.distro,
             cpus: snap.cpus ?? Math.max(1, Math.min(this.config.maxCpusPerInstance, meta.cpus || 1)),
             memoryMiB: meta.memoryMiB,
+            diskSizeGiB: await readDiskLogicalGiB(paths.dataImgPath, meta.diskSizeGiB),
             desktop: meta.desktop,
             desktopSize: meta.desktopSize,
             network: meta.network,
@@ -929,17 +960,20 @@ export class VmManager {
     // Restore the exact sparse disk image + .kwsnap timestamp companion
     await this.snapshots.restoreDiskFiles(paths.dir, snapshotId, paths.dataImgPath);
     const snapBytes = await this.snapshots.readVmSnapBytes(paths.dir, snapshotId);
+    const restoredDiskGiB = await readDiskLogicalGiB(paths.dataImgPath, snapMeta.diskSizeGiB ?? meta.diskSizeGiB);
 
     // Keep instance metadata aligned with restored snapshot geometry
     if (
       meta.cpus !== snapMeta.cpus ||
       meta.memoryMiB !== snapMeta.memoryMiB ||
+      meta.diskSizeGiB !== restoredDiskGiB ||
       meta.desktop !== snapMeta.desktop ||
       meta.desktopSize !== snapMeta.desktopSize ||
       meta.network !== snapMeta.network
     ) {
       meta.cpus = snapMeta.cpus;
       meta.memoryMiB = snapMeta.memoryMiB;
+      meta.diskSizeGiB = restoredDiskGiB;
       meta.desktop = snapMeta.desktop;
       meta.desktopSize = snapMeta.desktopSize;
       meta.network = snapMeta.network;
@@ -1001,7 +1035,7 @@ export class VmManager {
       try {
         const paths = this.storage.instancePaths(userId, instanceId);
         await fsp.mkdir(paths.workDir, { recursive: true });
-        await this.distros.ensureDataDisk(paths.dataImgPath);
+        await this.distros.ensureDataDisk(paths.dataImgPath, meta.diskSizeGiB);
         const distroId = restoreOpt ? restoreOpt.snapMeta.distro : meta.distro;
         const distroPath = await this.distros.resolveDistroPath(distroId);
 
@@ -1416,6 +1450,7 @@ export class VmManager {
       browserBluetooth: source.browserBluetooth,
       memoryMiB: source.memoryMiB,
       cpus: source.cpus,
+      diskSizeGiB: source.diskSizeGiB,
       network: source.network,
       egressPolicy: source.egressPolicy,
       sharedMount: source.sharedMount,
@@ -1432,7 +1467,7 @@ export class VmManager {
     if (fs.existsSync(srcPaths.dataImgPath)) {
       await this.storage.copySparseFile(srcPaths.dataImgPath, dstPaths.dataImgPath);
     } else {
-      await this.distros.ensureDataDisk(dstPaths.dataImgPath);
+      await this.distros.ensureDataDisk(dstPaths.dataImgPath, source.diskSizeGiB);
     }
     if (opts?.includeWork !== false) {
       await this.storage.copyDirRecursive(srcPaths.workDir, dstPaths.workDir);
@@ -1497,7 +1532,7 @@ export class VmManager {
 
     const srcPaths = this.storage.instancePaths(userId, instanceId);
     if (!fs.existsSync(srcPaths.dataImgPath)) {
-      await this.distros.ensureDataDisk(srcPaths.dataImgPath);
+      await this.distros.ensureDataDisk(srcPaths.dataImgPath, source.diskSizeGiB);
     }
 
     return this.templates.createTemplate(
@@ -1521,6 +1556,7 @@ export class VmManager {
         allowGuestShare: source.allowGuestShare,
         memoryMiB: source.memoryMiB,
         cpus: source.cpus,
+        diskSizeGiB: await readDiskLogicalGiB(srcPaths.dataImgPath, source.diskSizeGiB),
         network: source.network,
         egressPolicy: source.egressPolicy,
         keepAlive: source.keepAlive,
@@ -1587,6 +1623,7 @@ export class VmManager {
       startupCommand?: string;
       memoryMiB?: number;
       cpus?: number;
+      diskSizeGiB?: number;
       desktop?: boolean;
       desktopSize?: DesktopSizePreset;
       keepAlive?: boolean;
@@ -1623,6 +1660,7 @@ export class VmManager {
       1,
       Math.min(this.config.maxCpusPerInstance, Math.floor(params.cpus ?? this.config.defaultCpus))
     );
+    const diskSizeGiB = sanitizeDiskSizeGiB(params.diskSizeGiB, this.config.defaultDiskGiB, this.config.maxDiskGiB);
     const egressPolicy = sanitizeEgressPolicy(params.egressPolicy);
     const desktop = Boolean(params.desktop);
     const desktopSize = sanitizeDesktopSize(params.desktopSize);
@@ -1638,7 +1676,7 @@ export class VmManager {
       distro: params.distro,
       status: "running",
       startedAt: new Date().toISOString(),
-      log: `>>> Starting blueprint build "${cleanName}" (${params.distro}, ${memoryMiB} MiB RAM, ${cpus} vCPU)...\n`
+      log: `>>> Starting blueprint build "${cleanName}" (${params.distro}, ${memoryMiB} MiB RAM, ${cpus} vCPU, ${diskSizeGiB} GiB disk)...\n`
     };
     this.templateBuilds.set(jobId, job);
     this.activeBuildByUser.set(userId, jobId);
@@ -1660,7 +1698,7 @@ export class VmManager {
       let vm: WorkerKernel | null = null;
       try {
         await fsp.mkdir(tmpDir, { recursive: true, mode: 0o700 });
-        await this.distros.ensureDataDisk(tmpDisk);
+        await this.distros.ensureDataDisk(tmpDisk, diskSizeGiB);
 
         appendLog(`>>> Preparing ${params.distro} base image...\n`);
         const distroPath = await this.distros.resolveDistroPath(params.distro);
@@ -1833,6 +1871,7 @@ export class VmManager {
               startupCommand,
               memoryMiB,
               cpus,
+              diskSizeGiB,
               desktop,
               desktopSize,
               keepAlive,
@@ -1852,6 +1891,7 @@ export class VmManager {
                 desktopSize,
                 memoryMiB,
                 cpus,
+                diskSizeGiB,
                 network: true,
                 egressPolicy,
                 keepAlive,
@@ -1904,6 +1944,7 @@ export class VmManager {
       startupCommand?: string;
       memoryMiB?: number;
       cpus?: number;
+      diskSizeGiB?: number;
       desktop?: boolean;
       desktopSize?: DesktopSizePreset;
       keepAlive?: boolean;
@@ -1925,12 +1966,83 @@ export class VmManager {
       startupCommand: patch?.startupCommand ?? existing.startupCommand,
       memoryMiB: patch?.memoryMiB ?? existing.memoryMiB,
       cpus: patch?.cpus ?? existing.cpus,
+      diskSizeGiB: patch?.diskSizeGiB ?? existing.diskSizeGiB,
       desktop: patch?.desktop ?? existing.desktop,
       desktopSize: patch?.desktopSize ?? existing.desktopSize,
       keepAlive: patch?.keepAlive ?? existing.keepAlive,
       egressPolicy: patch?.egressPolicy ?? existing.egressPolicy,
       rebuildTemplateId: existing.id
     });
+  }
+
+  async resizeInstanceDisk(
+    userId: string,
+    instanceId: string,
+    targetDiskSizeGiB: number,
+    opts?: { clearSnapshots?: boolean }
+  ): Promise<{
+    instance: InstanceView;
+    previousDiskSizeGiB: number;
+    diskSizeGiB: number;
+    snapshotsCleared: number;
+    snapshotWarning?: string;
+  }> {
+    const meta = await this.storage.readMeta(userId, instanceId);
+    if (!meta) throw new Error("Instance not found");
+    if (meta.computeMode === "browser") {
+      throw new Error("OS disk expansion is only supported for Server-Compute instances.");
+    }
+
+    const rt = this.runtime.get(this.key(userId, instanceId));
+    if (rt && rt.status !== "stopped") {
+      throw new Error("Stop the instance before expanding its OS disk");
+    }
+
+    const requested = Math.floor(Number(targetDiskSizeGiB));
+    if (!Number.isFinite(requested) || requested < this.config.minDiskGiB) {
+      throw new Error(`Disk size must be at least ${this.config.minDiskGiB} GiB`);
+    }
+    if (requested > this.config.maxDiskGiB) {
+      throw new Error(`Disk size cannot exceed the server limit of ${this.config.maxDiskGiB} GiB`);
+    }
+
+    const paths = this.storage.instancePaths(userId, instanceId);
+    if (!fs.existsSync(paths.dataImgPath)) {
+      await this.distros.ensureDataDisk(paths.dataImgPath, meta.diskSizeGiB);
+    }
+
+    const previousDiskSizeGiB = await readDiskLogicalGiB(paths.dataImgPath, meta.diskSizeGiB);
+    if (requested <= previousDiskSizeGiB) {
+      throw new Error(
+        `Target disk size (${requested} GiB) must be larger than the current disk size (${previousDiskSizeGiB} GiB); shrinking is not supported`
+      );
+    }
+
+    await growExt4DiskImage(paths.dataImgPath, requested);
+
+    let snapshotsCleared = 0;
+    let snapshotWarning: string | undefined;
+    const existingSnapCount = await this.snapshots.count(paths.dir);
+    if (existingSnapCount > 0) {
+      if (opts?.clearSnapshots) {
+        await this.snapshots.removeAll(paths.dir);
+        snapshotsCleared = existingSnapCount;
+      } else {
+        snapshotWarning = `${existingSnapCount} existing live snapshot${existingSnapCount === 1 ? "" : "s"} were captured at ${previousDiskSizeGiB} GiB; restoring them will revert the OS disk size to ${previousDiskSizeGiB} GiB.`;
+      }
+    }
+
+    meta.diskSizeGiB = requested;
+    meta.updatedAt = new Date().toISOString();
+    await this.storage.writeMeta(meta);
+    const instance = await this.toView(meta);
+    return {
+      instance,
+      previousDiskSizeGiB,
+      diskSizeGiB: requested,
+      snapshotsCleared,
+      ...(snapshotWarning ? { snapshotWarning } : {})
+    };
   }
 
   async resetInstance(userId: string, instanceId: string, keepWork = true): Promise<InstanceView> {
@@ -1942,7 +2054,7 @@ export class VmManager {
     await fsp.rm(paths.dataImgPath, { force: true });
     await fsp.rm(`${paths.dataImgPath}.kwsnap`, { force: true });
     await this.snapshots.removeAll(paths.dir);
-    await this.distros.ensureDataDisk(paths.dataImgPath);
+    await this.distros.ensureDataDisk(paths.dataImgPath, meta.diskSizeGiB);
 
     if (!keepWork) {
       await fsp.rm(paths.workDir, { recursive: true, force: true });
@@ -1990,7 +2102,9 @@ export class VmManager {
       throw new Error(`Instance limit reached (max ${this.config.maxInstancesPerUser} per user)`);
     }
 
-    const extracted = await extractInstanceArchive(archivePath);
+    const extracted = await extractInstanceArchive(archivePath, {
+      maxLogicalBytes: this.config.maxDiskGiB * GIB_BYTES
+    });
     try {
       const m = extracted.manifest;
       const cleanName = (opts?.name?.trim() || m.name).slice(0, 48) || "imported-box";
@@ -1999,6 +2113,9 @@ export class VmManager {
         Math.min(this.config.maxMemoryMiB, Math.floor(m.memoryMiB || this.config.defaultMemoryMiB))
       );
       const cpus = Math.max(1, Math.min(this.config.maxCpusPerInstance, Math.floor(m.cpus || this.config.defaultCpus)));
+      const diskSizeGiB = extracted.dataImgPath
+        ? await readDiskLogicalGiB(extracted.dataImgPath, m.diskSizeGiB ?? this.config.defaultDiskGiB)
+        : sanitizeDiskSizeGiB(m.diskSizeGiB, this.config.defaultDiskGiB, this.config.maxDiskGiB);
 
       const meta = await this.storage.createInstanceRecord({
         userId,
@@ -2006,6 +2123,7 @@ export class VmManager {
         distro: m.distro,
         memoryMiB,
         cpus,
+        diskSizeGiB,
         network: m.network,
         keepAlive: m.keepAlive,
         autoStartOnBoot: m.autoStartOnBoot,
@@ -2025,7 +2143,7 @@ export class VmManager {
           }
         }
       } else {
-        await this.distros.ensureDataDisk(dstPaths.dataImgPath);
+        await this.distros.ensureDataDisk(dstPaths.dataImgPath, diskSizeGiB);
       }
 
       await this.storage.copyDirRecursive(extracted.workDir, dstPaths.workDir);

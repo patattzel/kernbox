@@ -251,6 +251,9 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         defaultMemoryMiB: config.defaultMemoryMiB,
         defaultCpus: config.defaultCpus,
         maxCpusPerInstance: config.maxCpusPerInstance,
+        minDiskGiB: config.minDiskGiB,
+        defaultDiskGiB: config.defaultDiskGiB,
+        maxDiskGiB: config.maxDiskGiB,
         idleTimeoutMinutes: Math.round(config.idleTimeoutMs / 60_000),
         maxSnapshotsPerInstance: config.maxSnapshotsPerInstance,
         maxTemplatesPerUser: config.maxTemplatesPerUser
@@ -314,6 +317,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       const startupCommand = typeof req.body?.startupCommand === "string" ? req.body.startupCommand : undefined;
       const memoryMiB = typeof req.body?.memoryMiB === "number" ? req.body.memoryMiB : undefined;
       const cpus = typeof req.body?.cpus === "number" ? req.body.cpus : undefined;
+      const diskSizeGiB = typeof req.body?.diskSizeGiB === "number" ? req.body.diskSizeGiB : undefined;
       const desktop = req.body?.desktop === true;
       const desktopSize =
         req.body?.desktopSize === "800x600" || req.body?.desktopSize === "1024x640" || req.body?.desktopSize === "1280x720"
@@ -335,6 +339,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
           startupCommand,
           memoryMiB,
           cpus,
+          diskSizeGiB,
           desktop,
           desktopSize,
           keepAlive,
@@ -372,6 +377,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
           startupCommand: typeof req.body?.startupCommand === "string" ? req.body.startupCommand : undefined,
           memoryMiB: typeof req.body?.memoryMiB === "number" ? req.body.memoryMiB : undefined,
           cpus: typeof req.body?.cpus === "number" ? req.body.cpus : undefined,
+          diskSizeGiB: typeof req.body?.diskSizeGiB === "number" ? req.body.diskSizeGiB : undefined,
           desktop: typeof req.body?.desktop === "boolean" ? req.body.desktop : undefined,
           desktopSize:
             req.body?.desktopSize === "800x600" || req.body?.desktopSize === "1024x640" || req.body?.desktopSize === "1280x720"
@@ -623,6 +629,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       const browserBluetooth = typeof req.body?.browserBluetooth === "boolean" ? req.body.browserBluetooth : undefined;
       const memoryMiB = typeof req.body?.memoryMiB === "number" ? req.body.memoryMiB : undefined;
       const cpus = typeof req.body?.cpus === "number" ? req.body.cpus : undefined;
+      const diskSizeGiB = typeof req.body?.diskSizeGiB === "number" ? req.body.diskSizeGiB : undefined;
       const network = typeof req.body?.network === "boolean" ? req.body.network : undefined;
       const egressPolicy = req.body?.egressPolicy && typeof req.body.egressPolicy === "object" ? req.body.egressPolicy : undefined;
       const sharedMount =
@@ -655,6 +662,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         browserBluetooth,
         memoryMiB,
         cpus,
+        diskSizeGiB,
         network,
         egressPolicy,
         sharedMount,
@@ -1103,6 +1111,27 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       const includeWork = typeof req.body?.includeWork === "boolean" ? req.body.includeWork : undefined;
       const instance = await vmManager.cloneInstance(req.user!.id, id, name, { includeWork });
       res.status(201).json({ instance });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.post("/instances/:id/resize-disk", auth.requireScope("full"), async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    if (!isValidInstanceId(id)) {
+      res.status(400).json({ error: "Invalid instance ID" });
+      return;
+    }
+    const rawDisk = req.body?.diskSizeGiB;
+    const diskSizeGiB = typeof rawDisk === "number" ? rawDisk : Number.parseInt(String(rawDisk ?? ""), 10);
+    if (!Number.isFinite(diskSizeGiB)) {
+      res.status(400).json({ error: "diskSizeGiB must be an integer" });
+      return;
+    }
+    try {
+      const clearSnapshots = req.body?.clearSnapshots === true;
+      const result = await vmManager.resizeInstanceDisk(req.user!.id, id, diskSizeGiB, { clearSnapshots });
+      res.json(result);
     } catch (err) {
       res.status(statusForError(err)).json({ error: errorMessage(err) });
     }
@@ -2605,7 +2634,7 @@ function errorMessage(err: unknown): string {
 
 function statusForError(err: unknown): number {
   const msg = errorMessage(err).toLowerCase();
-  if (msg.includes("ambiguous")) return 409;
+  if (msg.includes("ambiguous") || msg.includes("stop the instance before")) return 409;
   if (msg.includes("not found")) return 404;
   if (msg.includes("limit reached")) return 429;
   return 400;

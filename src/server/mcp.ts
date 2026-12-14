@@ -53,6 +53,7 @@ const MCP_TOOLS: McpToolDef[] = [
         includeTemplateWork: { type: "boolean", description: "Copy template /work skeleton if bundled (default true)" },
         memoryMiB: { type: "integer", description: "Guest RAM in MiB (default 512 or template default)" },
         cpus: { type: "integer", description: "Number of vCPUs (1-4)" },
+        diskSizeGiB: { type: "integer", description: "Sparse ext4 OS overlay disk size in GiB (min 4, e.g. 4, 8, 16, 32)" },
         network: { type: "boolean", description: "Enable SSRF-safe internet access (default true)" },
         sharedMount: {
           type: "string",
@@ -67,6 +68,24 @@ const MCP_TOOLS: McpToolDef[] = [
         autoStartOnBoot: { type: "boolean", description: "Auto-start after app restart (default false)" },
         startupCommand: { type: "string", description: "Optional command run on VM boot" },
         autoStart: { type: "boolean", description: "Start the instance immediately (default true)" }
+      }
+    }
+  },
+  {
+    name: "kernbox_resize_disk",
+    description:
+      "Expand a stopped Server-Compute instance's sparse ext4 OS overlay disk (kwdata.img) to a larger size in GiB (grow-only; preserves sparseness).",
+    requiredScope: "full",
+    inputSchema: {
+      type: "object",
+      required: ["instanceId", "diskSizeGiB"],
+      properties: {
+        instanceId: { type: "string", description: "Target instance ID or unique instance name (must be stopped)" },
+        diskSizeGiB: { type: "integer", description: "New logical OS disk size in GiB (must be larger than current size)" },
+        clearSnapshots: {
+          type: "boolean",
+          description: "Remove existing live VM snapshots captured at the previous disk size (default false)"
+        }
       }
     }
   },
@@ -292,6 +311,7 @@ const MCP_TOOLS: McpToolDef[] = [
         startupCommand: { type: "string", description: "Default startup command for instances launched from this template" },
         memoryMiB: { type: "integer", description: "Default RAM in MiB (default 512)" },
         cpus: { type: "integer", description: "Default vCPUs (1-4)" },
+        diskSizeGiB: { type: "integer", description: "Sparse ext4 OS overlay disk size in GiB (min 4, e.g. 4, 8, 16, 32)" },
         wait: { type: "boolean", description: "Wait for build completion before returning (default true)" }
       }
     }
@@ -309,6 +329,7 @@ const MCP_TOOLS: McpToolDef[] = [
         description: { type: "string", description: "Optional updated description" },
         shared: { type: "boolean", description: "Optional updated shared visibility" },
         startupCommand: { type: "string", description: "Optional updated startup command" },
+        diskSizeGiB: { type: "integer", description: "Optional updated sparse ext4 OS overlay disk size in GiB (min 4)" },
         wait: { type: "boolean", description: "Wait for rebuild completion before returning (default true)" }
       }
     }
@@ -460,7 +481,8 @@ async function executeMcpTool(
       shared: args.shared === true,
       startupCommand: typeof args.startupCommand === "string" ? args.startupCommand : undefined,
       memoryMiB: typeof args.memoryMiB === "number" ? args.memoryMiB : undefined,
-      cpus: typeof args.cpus === "number" ? args.cpus : undefined
+      cpus: typeof args.cpus === "number" ? args.cpus : undefined,
+      diskSizeGiB: typeof args.diskSizeGiB === "number" ? args.diskSizeGiB : undefined
     });
     const wait = args.wait !== false;
     const job = wait ? await vmManager.waitForTemplateBuild(userId, started.id) : started;
@@ -476,7 +498,8 @@ async function executeMcpTool(
       recipe: typeof args.recipe === "string" ? args.recipe : undefined,
       description: typeof args.description === "string" ? args.description : undefined,
       shared: typeof args.shared === "boolean" ? args.shared : undefined,
-      startupCommand: typeof args.startupCommand === "string" ? args.startupCommand : undefined
+      startupCommand: typeof args.startupCommand === "string" ? args.startupCommand : undefined,
+      diskSizeGiB: typeof args.diskSizeGiB === "number" ? args.diskSizeGiB : undefined
     });
     const wait = args.wait !== false;
     const job = wait ? await vmManager.waitForTemplateBuild(userId, started.id) : started;
@@ -507,6 +530,7 @@ async function executeMcpTool(
       includeTemplateWork: typeof args.includeTemplateWork === "boolean" ? args.includeTemplateWork : undefined,
       memoryMiB: typeof args.memoryMiB === "number" ? args.memoryMiB : undefined,
       cpus: typeof args.cpus === "number" ? args.cpus : undefined,
+      diskSizeGiB: typeof args.diskSizeGiB === "number" ? args.diskSizeGiB : undefined,
       network: typeof args.network === "boolean" ? args.network : undefined,
       sharedMount,
       allowGuestShare: typeof args.allowGuestShare === "boolean" ? args.allowGuestShare : undefined,
@@ -529,6 +553,17 @@ async function executeMcpTool(
     throw new Error(`Instance not found: "${instanceRef}". Call kernbox_list_instances to see available instances.`);
   }
   const instanceId = meta.id;
+
+  if (toolName === "kernbox_resize_disk") {
+    const diskSizeGiB = typeof args.diskSizeGiB === "number" ? args.diskSizeGiB : Number.parseInt(String(args.diskSizeGiB ?? ""), 10);
+    if (!Number.isFinite(diskSizeGiB)) {
+      throw new Error("diskSizeGiB must be an integer");
+    }
+    const result = await vmManager.resizeInstanceDisk(userId, instanceId, diskSizeGiB, {
+      clearSnapshots: args.clearSnapshots === true
+    });
+    return JSON.stringify(result, null, 2);
+  }
 
   if (toolName === "kernbox_list_ports") {
     const ports = await vmManager.listListeningPorts(userId, instanceId, { fresh: true });

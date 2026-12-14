@@ -1,10 +1,98 @@
+import { execFile } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
 import { bundledBoot, bundledKernelUrl, createImageFromKwsparse, fetchDistro } from "unkernel/node";
 import type { AppConfig } from "./config.js";
 import type { DistroId, DistroOption } from "./types.js";
+
+const execFileAsync = promisify(execFile);
+
+export const MIN_DISK_GIB = 4;
+export const DEFAULT_DISK_GIB = 4;
+export const GIB_BYTES = 1024 * 1024 * 1024;
+
+function resolveSystemBin(name: string): string {
+  for (const dir of ["/sbin", "/usr/sbin", "/bin", "/usr/bin"]) {
+    const candidate = path.join(dir, name);
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return name;
+}
+
+export function sanitizeDiskSizeGiB(input: unknown, fallback = DEFAULT_DISK_GIB, maxGiB = 256): number {
+  const num = typeof input === "number" ? input : typeof input === "string" ? Number.parseInt(input, 10) : NaN;
+  if (!Number.isFinite(num)) return Math.max(MIN_DISK_GIB, Math.min(maxGiB, Math.floor(fallback)));
+  return Math.max(MIN_DISK_GIB, Math.min(maxGiB, Math.floor(num)));
+}
+
+export async function readDiskLogicalBytes(dataImgPath: string, fallbackGiB = DEFAULT_DISK_GIB): Promise<number> {
+  try {
+    const st = await fsp.stat(dataImgPath);
+    if (st.size > 0) return st.size;
+  } catch {
+    // ignore missing file
+  }
+  return Math.max(MIN_DISK_GIB, Math.floor(fallbackGiB)) * GIB_BYTES;
+}
+
+export async function readDiskLogicalGiB(dataImgPath: string, fallbackGiB = DEFAULT_DISK_GIB): Promise<number> {
+  const bytes = await readDiskLogicalBytes(dataImgPath, fallbackGiB);
+  return Math.max(MIN_DISK_GIB, Math.round(bytes / GIB_BYTES));
+}
+
+/**
+ * Safely grows a sparse ext4 OS overlay image (`kwdata.img`) in-place while the VM is stopped.
+ * Preserves sparseness via POSIX truncate(2), checks the filesystem with `e2fsck -f -y`,
+ * expands ext4 metadata with `resize2fs`, and invalidates any stale `.kwsnap` companion file.
+ */
+export async function growExt4DiskImage(dataImgPath: string, targetDiskGiB: number): Promise<void> {
+  if (!Number.isInteger(targetDiskGiB) || targetDiskGiB < MIN_DISK_GIB) {
+    throw new Error(`Disk size must be an integer of at least ${MIN_DISK_GIB} GiB`);
+  }
+  const targetBytes = targetDiskGiB * GIB_BYTES;
+  const st = await fsp.stat(dataImgPath);
+  if (targetBytes < st.size) {
+    throw new Error(
+      `Disk shrinking is not supported (current: ${Math.round(st.size / GIB_BYTES)} GiB, requested: ${targetDiskGiB} GiB)`
+    );
+  }
+  if (targetBytes === st.size) {
+    return;
+  }
+
+  // Sparse extend (zero-filled hole, no extra physical blocks allocated)
+  await fsp.truncate(dataImgPath, targetBytes);
+
+  // Run e2fsck -f -y (exit codes 0 = clean, 1 = errors corrected, 2 = corrected/reboot are all success)
+  const e2fsckBin = resolveSystemBin("e2fsck");
+  try {
+    await execFileAsync(e2fsckBin, ["-f", "-y", dataImgPath], { timeout: 120_000 });
+  } catch (err: unknown) {
+    const execErr = err as { code?: number | string; stderr?: string; stdout?: string; message?: string };
+    if (execErr.code !== 1 && execErr.code !== 2) {
+      // Revert file size if e2fsck failed before resize2fs touched it
+      await fsp.truncate(dataImgPath, st.size).catch(() => {});
+      const detail = (execErr.stderr || execErr.stdout || execErr.message || String(err)).trim();
+      throw new Error(`e2fsck failed while expanding OS disk: ${detail}`);
+    }
+  }
+
+  // Expand ext4 filesystem to fill the new sparse size
+  const resize2fsBin = resolveSystemBin("resize2fs");
+  try {
+    await execFileAsync(resize2fsBin, [dataImgPath], { timeout: 120_000 });
+  } catch (err: unknown) {
+    const execErr = err as { stderr?: string; stdout?: string; message?: string };
+    const detail = (execErr.stderr || execErr.stdout || execErr.message || String(err)).trim();
+    throw new Error(`resize2fs failed while expanding OS disk: ${detail}`);
+  }
+
+  // Disk geometry changed: remove any stale .kwsnap sidecar so unkernel doesn't mismatch timestamps/size
+  await fsp.rm(`${dataImgPath}.kwsnap`, { force: true }).catch(() => {});
+}
 
 interface DistroMeta {
   id: DistroId;
@@ -140,10 +228,13 @@ export class DistroManager {
     return this.datadiskTemplatePromise;
   }
 
-  async ensureDataDisk(dataImgPath: string): Promise<void> {
+  async ensureDataDisk(dataImgPath: string, diskSizeGiB = DEFAULT_DISK_GIB): Promise<void> {
     if (fs.existsSync(dataImgPath)) return;
     await fsp.mkdir(path.dirname(dataImgPath), { recursive: true });
     const template = await this.getDataDiskTemplate();
     await createImageFromKwsparse(dataImgPath, template);
+    if (diskSizeGiB > MIN_DISK_GIB) {
+      await growExt4DiskImage(dataImgPath, diskSizeGiB);
+    }
   }
 }

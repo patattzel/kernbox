@@ -39,6 +39,9 @@ export interface UserLimits {
   defaultMemoryMiB: number;
   defaultCpus: number;
   maxCpusPerInstance: number;
+  minDiskGiB?: number;
+  defaultDiskGiB?: number;
+  maxDiskGiB?: number;
   idleTimeoutMinutes: number;
   maxSnapshotsPerInstance: number;
   maxTemplatesPerUser?: number;
@@ -63,6 +66,7 @@ export interface InstanceSnapshotSummary {
   distro: DistroId;
   cpus: number;
   memoryMiB: number;
+  diskSizeGiB?: number;
   desktop: boolean;
 }
 
@@ -158,6 +162,7 @@ export interface InstanceView {
   listeningPorts?: number[];
   memoryMiB: number;
   cpus: number;
+  diskSizeGiB?: number;
   network: boolean;
   egressPolicy: InstanceEgressPolicy;
   sharedMount: SharedMountMode;
@@ -181,6 +186,7 @@ export interface InstanceView {
   errorMessage?: string;
   diskError?: string;
   diskUsageBytes: number;
+  diskSizeBytes?: number;
   workUsageBytes: number;
   secretCount: number;
   publicShareCount: number;
@@ -252,6 +258,7 @@ export interface TemplateView {
   allowGuestShare?: boolean;
   memoryMiB: number;
   cpus: number;
+  diskSizeGiB?: number;
   network: boolean;
   egressPolicy: InstanceEgressPolicy;
   keepAlive: boolean;
@@ -341,6 +348,7 @@ export const api = {
     startupCommand?: string;
     memoryMiB?: number;
     cpus?: number;
+    diskSizeGiB?: number;
     desktop?: boolean;
     desktopSize?: DesktopSizePreset;
     keepAlive?: boolean;
@@ -362,6 +370,7 @@ export const api = {
       startupCommand?: string;
       memoryMiB?: number;
       cpus?: number;
+      diskSizeGiB?: number;
       desktop?: boolean;
       keepAlive?: boolean;
     }
@@ -411,6 +420,7 @@ export const api = {
     browserBluetooth?: boolean;
     memoryMiB: number;
     cpus: number;
+    diskSizeGiB?: number;
     network: boolean;
     egressPolicy?: Partial<InstanceEgressPolicy>;
     sharedMount?: SharedMountMode;
@@ -423,6 +433,17 @@ export const api = {
     requestJson<{ instance: InstanceView }>("/api/instances", {
       method: "POST",
       body: JSON.stringify(payload)
+    }),
+  resizeInstanceDisk: (id: string, diskSizeGiB: number, clearSnapshots = false) =>
+    requestJson<{
+      instance: InstanceView;
+      previousDiskSizeGiB: number;
+      diskSizeGiB: number;
+      snapshotsCleared: number;
+      snapshotWarning?: string;
+    }>(`/api/instances/${encodeURIComponent(id)}/resize-disk`, {
+      method: "POST",
+      body: JSON.stringify({ diskSizeGiB, clearSnapshots })
     }),
   updateInstance: (
     id: string,

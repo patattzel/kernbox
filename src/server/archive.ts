@@ -13,7 +13,7 @@ const SPARSE_MAGIC = Buffer.from("KSP1", "ascii");
 const SPARSE_SCAN_BLOCK = 64 * 1024; // 64 KiB
 const SPARSE_MAX_EXTENT = 1024 * 1024; // 1 MiB
 const MAX_WORK_EXTRACTED_BYTES = 1024 * 1024 * 1024; // 1 GiB
-const MAX_KWDATA_LOGICAL_BYTES = 8 * 1024 * 1024 * 1024; // 8 GiB
+const MAX_KWDATA_LOGICAL_BYTES = 256 * 1024 * 1024 * 1024; // 256 GiB
 const MAX_KWDATA_WRITTEN_BYTES = 2 * 1024 * 1024 * 1024; // 2 GiB
 const MAX_ARCHIVE_ENTRIES = 20_000;
 
@@ -24,6 +24,7 @@ export interface ExportArchiveManifest {
   distro: DistroId;
   memoryMiB: number;
   cpus: number;
+  diskSizeGiB?: number;
   network: boolean;
   keepAlive: boolean;
   autoStartOnBoot: boolean;
@@ -210,8 +211,9 @@ async function encodeSparseImage(srcPath: string, dstPath: string): Promise<numb
     header.writeBigUInt64BE(BigInt(st.size), 4);
     await dst.write(header);
 
-    const readBuf = Buffer.allocUnsafe(SPARSE_SCAN_BLOCK);
-    const zeroBuf = Buffer.alloc(SPARSE_SCAN_BLOCK);
+    const COARSE_READ_BLOCK = 4 * 1024 * 1024; // 4 MiB coarse read skips large sparse holes rapidly
+    const readBuf = Buffer.allocUnsafe(COARSE_READ_BLOCK);
+    const zeroBuf = Buffer.alloc(COARSE_READ_BLOCK);
     const extentHeader = Buffer.alloc(12);
 
     let pendingOffset = -1;
@@ -233,21 +235,30 @@ async function encodeSparseImage(srcPath: string, dstPath: string): Promise<numb
 
     let offset = 0;
     while (offset < st.size) {
-      const toRead = Math.min(SPARSE_SCAN_BLOCK, st.size - offset);
+      const toRead = Math.min(COARSE_READ_BLOCK, st.size - offset);
       const { bytesRead } = await src.read(readBuf, 0, toRead, offset);
       if (bytesRead <= 0) break;
-      const slice = readBuf.subarray(0, bytesRead);
-      const isZero = slice.compare(zeroBuf.subarray(0, bytesRead)) === 0;
-      if (isZero) {
+      const coarseSlice = readBuf.subarray(0, bytesRead);
+      if (coarseSlice.compare(zeroBuf.subarray(0, bytesRead)) === 0) {
         await flushPending();
-      } else {
-        if (pendingOffset < 0) {
-          pendingOffset = offset;
-        }
-        pendingChunks.push(Buffer.from(slice));
-        pendingLen += bytesRead;
-        if (pendingLen >= SPARSE_MAX_EXTENT) {
+        offset += bytesRead;
+        continue;
+      }
+      for (let inner = 0; inner < bytesRead; inner += SPARSE_SCAN_BLOCK) {
+        const subLen = Math.min(SPARSE_SCAN_BLOCK, bytesRead - inner);
+        const slice = coarseSlice.subarray(inner, inner + subLen);
+        const isZero = slice.compare(zeroBuf.subarray(0, subLen)) === 0;
+        if (isZero) {
           await flushPending();
+        } else {
+          if (pendingOffset < 0) {
+            pendingOffset = offset + inner;
+          }
+          pendingChunks.push(Buffer.from(slice));
+          pendingLen += subLen;
+          if (pendingLen >= SPARSE_MAX_EXTENT) {
+            await flushPending();
+          }
         }
       }
       offset += bytesRead;
@@ -264,7 +275,11 @@ async function encodeSparseImage(srcPath: string, dstPath: string): Promise<numb
 /**
  * Decodes a KSP1 sparse extent file back into a true OS sparse file at `dstPath`.
  */
-async function decodeSparseImage(srcPath: string, dstPath: string): Promise<void> {
+async function decodeSparseImage(
+  srcPath: string,
+  dstPath: string,
+  maxLogicalBytes = MAX_KWDATA_LOGICAL_BYTES
+): Promise<void> {
   const src = await fsp.open(srcPath, "r");
   const dst = await fsp.open(dstPath, "w");
   try {
@@ -278,7 +293,8 @@ async function decodeSparseImage(srcPath: string, dstPath: string): Promise<void
       throw new Error("Invalid sparse disk image magic");
     }
     const logicalSizeBig = hdr.readBigUInt64BE(4);
-    if (logicalSizeBig > BigInt(MAX_KWDATA_LOGICAL_BYTES)) {
+    const effectiveMax = Math.min(MAX_KWDATA_LOGICAL_BYTES, Math.max(4 * 1024 * 1024 * 1024, maxLogicalBytes));
+    if (logicalSizeBig > BigInt(effectiveMax)) {
       throw new Error("Sparse disk image exceeds maximum allowed size");
     }
     const logicalSize = Number(logicalSizeBig);
@@ -391,6 +407,7 @@ export async function exportInstanceArchive(params: {
       distro: params.meta.distro,
       memoryMiB: params.meta.memoryMiB,
       cpus: params.meta.cpus,
+      diskSizeGiB: params.meta.diskSizeGiB,
       network: params.meta.network,
       keepAlive: params.meta.keepAlive,
       autoStartOnBoot: params.meta.autoStartOnBoot,
@@ -549,7 +566,10 @@ export interface ExtractedInstanceArchive {
  * Safely extracts and validates a `.kernbox.tar.gz` archive into a temporary staging directory.
  * Caller is responsible for cleaning up `stagingDir`.
  */
-export async function extractInstanceArchive(archivePath: string): Promise<ExtractedInstanceArchive> {
+export async function extractInstanceArchive(
+  archivePath: string,
+  opts?: { maxLogicalBytes?: number }
+): Promise<ExtractedInstanceArchive> {
   const stagingDir = await fsp.mkdtemp(path.join(os.tmpdir(), "kernbox-import-"));
   const workDir = path.join(stagingDir, "work");
   await fsp.mkdir(workDir, { recursive: true });
@@ -635,6 +655,7 @@ export async function extractInstanceArchive(archivePath: string): Promise<Extra
           distro: parsed.distro,
           memoryMiB: typeof parsed.memoryMiB === "number" ? parsed.memoryMiB : 512,
           cpus: typeof parsed.cpus === "number" ? parsed.cpus : 2,
+          diskSizeGiB: typeof parsed.diskSizeGiB === "number" ? parsed.diskSizeGiB : undefined,
           network: typeof parsed.network === "boolean" ? parsed.network : true,
           keepAlive: Boolean(parsed.keepAlive),
           autoStartOnBoot: Boolean(parsed.autoStartOnBoot),
@@ -687,7 +708,7 @@ export async function extractInstanceArchive(archivePath: string): Promise<Extra
     }
 
     if (hasSparseImg) {
-      await decodeSparseImage(sparseTmpPath, dataImgOutPath);
+      await decodeSparseImage(sparseTmpPath, dataImgOutPath, opts?.maxLogicalBytes);
       await fsp.rm(sparseTmpPath, { force: true });
     }
 

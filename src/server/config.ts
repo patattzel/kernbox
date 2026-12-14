@@ -36,6 +36,9 @@ export interface AppConfig {
   maxMemoryMiB: number;
   defaultCpus: number;
   maxCpusPerInstance: number;
+  minDiskGiB: number;
+  defaultDiskGiB: number;
+  maxDiskGiB: number;
   idleTimeoutMs: number;
   maxUploadBytes: number;
   maxImportBytes: number;
@@ -119,6 +122,9 @@ export function loadConfig(): AppConfig {
   const hostCpus = Math.max(1, os.cpus().length);
   const maxCpusPerInstance = intEnv("MAX_CPUS_PER_INSTANCE", Math.min(4, hostCpus), 1, 8);
   const defaultCpus = Math.min(maxCpusPerInstance, Math.max(1, intEnv("DEFAULT_CPUS", Math.min(2, maxCpusPerInstance), 1, maxCpusPerInstance)));
+  const minDiskGiB = 4;
+  const maxDiskGiB = intEnv("MAX_DISK_GIB", 32, minDiskGiB, 256);
+  const defaultDiskGiB = Math.min(maxDiskGiB, Math.max(minDiskGiB, intEnv("DEFAULT_DISK_GIB", 4, minDiskGiB, maxDiskGiB)));
 
   return {
     port,
@@ -140,6 +146,9 @@ export function loadConfig(): AppConfig {
     maxMemoryMiB,
     defaultCpus,
     maxCpusPerInstance,
+    minDiskGiB,
+    defaultDiskGiB,
+    maxDiskGiB,
     idleTimeoutMs: intEnv("IDLE_TIMEOUT_MINUTES", 30, 0, 1440) * 60_000,
     maxUploadBytes: intEnv("MAX_UPLOAD_MB", 50, 1, 500) * 1024 * 1024,
     maxImportBytes: intEnv("MAX_IMPORT_MB", 500, 10, 2048) * 1024 * 1024,

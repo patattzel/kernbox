@@ -97,6 +97,7 @@ export interface InstanceSnapshotSummary {
   distro: DistroId;
   cpus: number;
   memoryMiB: number;
+  diskSizeGiB?: number;
   desktop: boolean;
 }
 
@@ -128,6 +129,7 @@ export interface InstanceMeta {
   browserBluetooth: boolean;
   memoryMiB: number;
   cpus: number;
+  diskSizeGiB: number;
   network: boolean;
   egressPolicy: InstanceEgressPolicy;
   sharedMount: SharedMountMode;
@@ -167,6 +169,7 @@ export interface InstanceView extends InstanceMeta {
   diskError?: string;
   meshHostname: string;
   diskUsageBytes: number;
+  diskSizeBytes: number;
   workUsageBytes: number;
   secretCount: number;
   publicShareCount: number;
@@ -245,6 +248,7 @@ export interface TemplateMeta {
   allowGuestShare?: boolean;
   memoryMiB: number;
   cpus: number;
+  diskSizeGiB?: number;
   network: boolean;
   egressPolicy: InstanceEgressPolicy;
   keepAlive: boolean;
