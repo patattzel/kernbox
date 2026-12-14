@@ -19,6 +19,8 @@ export DEFAULT_MEMORY_MIB=512
 export MAX_MEMORY_MIB=2048
 export DEFAULT_CPUS=2
 export MAX_CPUS_PER_INSTANCE=4
+export DEFAULT_DISK_GIB=4
+export MAX_DISK_GIB=32
 
 # Automatically stop idle VMs (minutes with no active terminal connections; 0 disables)
 export IDLE_TIMEOUT_MINUTES=30

@@ -25,6 +25,7 @@ export interface StoredSnapshotMeta {
   distro: DistroId;
   cpus: number;
   memoryMiB: number;
+  diskSizeGiB?: number;
   desktop: boolean;
   desktopSize: DesktopSizePreset;
   network: boolean;
@@ -186,6 +187,7 @@ export class SnapshotStore {
       distro: meta.distro,
       cpus: meta.cpus,
       memoryMiB: meta.memoryMiB,
+      diskSizeGiB: meta.diskSizeGiB,
       desktop: meta.desktop
     };
   }

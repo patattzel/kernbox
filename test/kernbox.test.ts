@@ -9,13 +9,22 @@ import zlib from "node:zlib";
 import { exportJWK, generateKeyPair, SignJWT } from "jose";
 import { readKwsparse } from "unkernel/node";
 import { WebSocket } from "ws";
+import { exportInstanceArchive, extractInstanceArchive } from "../src/server/archive.js";
 import { patchElf64Buffer } from "../src/server/arm64-compat.js";
+import { loadConfig } from "../src/server/config.js";
 import {
   diffFramebuffer,
   DISPLAY_PKT_FULL,
   DISPLAY_PKT_RECT,
   encodeDisplayFramePacket
 } from "../src/server/display-stream.js";
+import {
+  DistroManager,
+  GIB_BYTES,
+  growExt4DiskImage,
+  readDiskLogicalGiB,
+  sanitizeDiskSizeGiB
+} from "../src/server/distro-manager.js";
 import { isHostAllowedByEgressPolicy, matchesDomainRule, sanitizeEgressPolicy } from "../src/server/egress-policy.js";
 import { parseProcNetTcpListeningPorts } from "../src/server/guest-cli.js";
 import { createKernboxServer, type KernboxServerHandle } from "../src/server/index.js";
@@ -2132,7 +2141,8 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
 
     const toolsList = await mcpPost("tools/list");
     const toolNames = ((toolsList.result.tools as Array<{ name: string }>) || []).map((t) => t.name);
-    assert.equal(toolNames.length, 21, `Expected 21 MCP tools, got ${toolNames.length}: ${toolNames.join(", ")}`);
+    assert.equal(toolNames.length, 22, `Expected 22 MCP tools, got ${toolNames.length}: ${toolNames.join(", ")}`);
+    assert.ok(toolNames.includes("kernbox_resize_disk"));
     assert.ok(toolNames.includes("kernbox_build_template"));
     assert.ok(toolNames.includes("kernbox_rebuild_template"));
     assert.ok(toolNames.includes("kernbox_list_ports"));
@@ -2411,6 +2421,10 @@ describe("Cloudron Community App package integrity", () => {
     assert.equal(manifest.addons.oidc.loginRedirectUri, "/auth/callback");
     assert.ok(fs.existsSync(path.join(root, "Dockerfile")));
     assert.ok(fs.existsSync(path.join(root, "start.sh")));
+    const dockerfile = fs.readFileSync(path.join(root, "Dockerfile"), "utf8");
+    assert.match(dockerfile, /e2fsprogs/, "Dockerfile must guarantee e2fsprogs (e2fsck/resize2fs) is installed");
+    const startSh = fs.readFileSync(path.join(root, "start.sh"), "utf8");
+    assert.match(startSh, /MAX_DISK_GIB=/, "start.sh must document MAX_DISK_GIB in /app/data/env.sh");
     assert.ok(fs.existsSync(path.join(root, "DESCRIPTION.md")));
     assert.ok(fs.existsSync(path.join(root, "POSTINSTALL.md")));
     assert.ok(fs.existsSync(path.join(root, "logo.png")));
@@ -2421,6 +2435,89 @@ describe("Cloudron Community App package integrity", () => {
     assert.ok(fs.existsSync(path.join(root, "src/web/public/icons/icon-192.png")));
     assert.ok(fs.existsSync(path.join(root, "src/web/public/icons/icon-512.png")));
     assert.ok(fs.existsSync(path.join(root, "src/web/public/icons/apple-touch-icon.png")));
+  });
+});
+
+describe("Configurable & expandable sparse OS overlay disks (kwdata.img)", () => {
+  it("creates 8 GiB sparse ext4 disk, grows to 16 GiB, rejects shrinking, invalidates .kwsnap, and preserves sparseness in copy & archive", async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "kernbox-disk-test-"));
+    try {
+      const cfg = loadConfig();
+      const distros = new DistroManager({
+        ...cfg,
+        dataDir: tmpDir,
+        distroCacheDir: path.join(tmpDir, "cache")
+      });
+      const storage = new InstanceStorage(tmpDir);
+
+      // 1. Validate sanitization bounds
+      assert.equal(sanitizeDiskSizeGiB(undefined, 4, 32), 4);
+      assert.equal(sanitizeDiskSizeGiB(2, 4, 32), 4);
+      assert.equal(sanitizeDiskSizeGiB(16, 4, 32), 16);
+      assert.equal(sanitizeDiskSizeGiB(999, 4, 32), 32);
+
+      // 2. Create a sparse 8 GiB ext4 OS overlay via DistroManager.ensureDataDisk
+      const imgPath = path.join(tmpDir, "kwdata.img");
+      await distros.ensureDataDisk(imgPath, 8);
+      const st8 = await fsp.stat(imgPath);
+      assert.equal(st8.size, 8 * GIB_BYTES);
+      assert.equal(await readDiskLogicalGiB(imgPath), 8);
+      const alloc8 = await storage.allocatedFileBytes(imgPath);
+      assert.ok(alloc8 < 64 * 1024 * 1024, `expected sparse 8 GiB image to allocate <64 MiB, got ${alloc8}`);
+
+      // 3. Create a dummy .kwsnap companion and grow from 8 GiB -> 16 GiB
+      const kwsnapPath = `${imgPath}.kwsnap`;
+      await fsp.writeFile(kwsnapPath, Buffer.from("stale-snap"));
+      await growExt4DiskImage(imgPath, 16);
+      const st16 = await fsp.stat(imgPath);
+      assert.equal(st16.size, 16 * GIB_BYTES);
+      assert.equal(await readDiskLogicalGiB(imgPath), 16);
+      assert.equal(fs.existsSync(kwsnapPath), false, ".kwsnap sidecar must be invalidated on disk resize");
+      const alloc16 = await storage.allocatedFileBytes(imgPath);
+      assert.ok(alloc16 < 64 * 1024 * 1024, `expected sparse 16 GiB image to remain <64 MiB allocated, got ${alloc16}`);
+
+      // 4. Reject shrinking
+      await assert.rejects(() => growExt4DiskImage(imgPath, 8), /shrinking is not supported/i);
+
+      // 5. copySparseFile preserves 16 GiB logical size & sparseness
+      const copiedPath = path.join(tmpDir, "kwdata-copy.img");
+      await storage.copySparseFile(imgPath, copiedPath);
+      const copyStat = await fsp.stat(copiedPath);
+      assert.equal(copyStat.size, 16 * GIB_BYTES);
+      const copyAlloc = await storage.allocatedFileBytes(copiedPath);
+      assert.ok(copyAlloc < 64 * 1024 * 1024, `copied sparse image should allocate <64 MiB, got ${copyAlloc}`);
+
+      // 6. .kernbox.tar.gz archive export/import roundtrip preserves 16 GiB logical size & sparseness
+      const workDir = path.join(tmpDir, "work");
+      await fsp.mkdir(workDir, { recursive: true });
+      await fsp.writeFile(path.join(workDir, "hello.txt"), "hi-16g\n");
+      const meta = await storage.createInstanceRecord({
+        userId: "alice",
+        name: "big-disk",
+        distro: "alpine",
+        memoryMiB: 512,
+        cpus: 2,
+        diskSizeGiB: 16,
+        network: true
+      });
+      const archivePath = path.join(tmpDir, "big-disk.kernbox.tar.gz");
+      const outStream = fs.createWriteStream(archivePath);
+      await exportInstanceArchive({ meta, dataImgPath: imgPath, workDir, outStream });
+
+      const extracted = await extractInstanceArchive(archivePath, { maxLogicalBytes: 32 * GIB_BYTES });
+      try {
+        assert.equal(extracted.manifest.diskSizeGiB, 16);
+        assert.ok(extracted.dataImgPath);
+        const extStat = await fsp.stat(extracted.dataImgPath!);
+        assert.equal(extStat.size, 16 * GIB_BYTES);
+        const extAlloc = await storage.allocatedFileBytes(extracted.dataImgPath!);
+        assert.ok(extAlloc < 64 * 1024 * 1024, `extracted sparse image should allocate <64 MiB, got ${extAlloc}`);
+      } finally {
+        await fsp.rm(extracted.stagingDir, { recursive: true, force: true });
+      }
+    } finally {
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
   });
 });
 

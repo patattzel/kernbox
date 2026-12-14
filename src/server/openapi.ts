@@ -96,6 +96,7 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
                     startupCommand: { type: "string" },
                     memoryMiB: { type: "integer" },
                     cpus: { type: "integer" },
+                    diskSizeGiB: { type: "integer", description: "Sparse ext4 OS overlay disk size in GiB (min 4)" },
                     desktop: { type: "boolean" },
                     keepAlive: { type: "boolean" }
                   }
@@ -167,6 +168,7 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
                       default: "zram",
                       description: "Guest swap mode (zram compressed RAM, zswap + disk swapfile, or off)"
                     },
+                    diskSizeGiB: { type: "integer", default: 4, description: "Sparse ext4 OS overlay disk size in GiB (min 4)" },
                     network: { type: "boolean", default: true },
                     sharedMount: { type: "string", enum: ["off", "ro", "rw"], default: "off" },
                     allowGuestShare: { type: "boolean", default: false },
@@ -220,6 +222,28 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
           summary: "Delete instance and all data (scope: full)",
           parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
           responses: { "200": { description: "Deleted" } }
+        }
+      },
+      "/api/instances/{id}/resize-disk": {
+        post: {
+          summary: "Expand a stopped Server-Compute instance's sparse OS overlay disk (grow-only, scope: full)",
+          parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["diskSizeGiB"],
+                  properties: {
+                    diskSizeGiB: { type: "integer", description: "Target logical disk size in GiB (must be larger than current)" },
+                    clearSnapshots: { type: "boolean", default: false }
+                  }
+                }
+              }
+            }
+          },
+          responses: { "200": { description: "Expanded instance and resize summary" } }
         }
       },
       "/api/instances/{id}/ports": {

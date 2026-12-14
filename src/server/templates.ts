@@ -5,6 +5,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import zlib from "node:zlib";
 import { encodeKwsparse, isZeroBlock } from "unkernel/node";
+import { DEFAULT_DISK_GIB, readDiskLogicalGiB, sanitizeDiskSizeGiB } from "./distro-manager.js";
 import { sanitizeEgressPolicy } from "./egress-policy.js";
 import { copySparseFilePreserve } from "./snapshots.js";
 import { sanitizeSharedMount, sanitizeSwapMode } from "./storage.js";
@@ -125,6 +126,7 @@ export interface CreateTemplateInput {
   memoryMiB: number;
   cpus: number;
   swapMode?: SwapMode;
+  diskSizeGiB?: number;
   network?: boolean;
   egressPolicy?: InstanceEgressPolicy;
   keepAlive?: boolean;
@@ -207,6 +209,7 @@ export class TemplateStore {
       memoryMiB: typeof parsed.memoryMiB === "number" && Number.isFinite(parsed.memoryMiB) ? parsed.memoryMiB : 512,
       cpus: typeof parsed.cpus === "number" && Number.isFinite(parsed.cpus) ? parsed.cpus : 2,
       swapMode: parsed.swapMode ? sanitizeSwapMode(parsed.swapMode, "zram") : undefined,
+      diskSizeGiB: sanitizeDiskSizeGiB(parsed.diskSizeGiB, DEFAULT_DISK_GIB),
       network: parsed.network !== false,
       egressPolicy: sanitizeEgressPolicy(parsed.egressPolicy),
       keepAlive: Boolean(parsed.keepAlive),
@@ -308,6 +311,7 @@ export class TemplateStore {
       const stageImg = path.join(stageDir, "kwdata.img");
       await copySparseFilePreserve(srcDataImgPath, stageImg);
       const diskBytes = await allocatedBytes(stageImg);
+      const diskSizeGiB = await readDiskLogicalGiB(stageImg, input.diskSizeGiB ?? DEFAULT_DISK_GIB);
 
       const includeWork = Boolean(input.includeWork && srcWorkDir && fs.existsSync(srcWorkDir));
       if (includeWork && srcWorkDir) {
@@ -338,6 +342,7 @@ export class TemplateStore {
         memoryMiB: input.memoryMiB,
         cpus: input.cpus,
         ...(input.swapMode ? { swapMode: sanitizeSwapMode(input.swapMode, "zram") } : {}),
+        diskSizeGiB,
         network: input.network !== false,
         egressPolicy: sanitizeEgressPolicy(input.egressPolicy),
         keepAlive: Boolean(input.keepAlive),
@@ -371,6 +376,7 @@ export class TemplateStore {
       startupCommand?: string;
       memoryMiB?: number;
       cpus?: number;
+      diskSizeGiB?: number;
       desktop?: boolean;
       desktopSize?: DesktopSizePreset;
       keepAlive?: boolean;
@@ -388,6 +394,10 @@ export class TemplateStore {
     // Invalidate any cached browser kwsparse export since the disk changed
     await fsp.rm(paths.kwsparsePath, { force: true }).catch(() => {});
     const diskBytes = await allocatedBytes(paths.dataImgPath);
+    const diskSizeGiB = await readDiskLogicalGiB(
+      paths.dataImgPath,
+      patch.diskSizeGiB ?? existing.diskSizeGiB ?? DEFAULT_DISK_GIB
+    );
 
     const updated: TemplateMeta = {
       ...existing,
@@ -399,6 +409,7 @@ export class TemplateStore {
         patch.startupCommand !== undefined ? patch.startupCommand.trim().slice(0, 1024) : existing.startupCommand,
       memoryMiB: patch.memoryMiB !== undefined ? patch.memoryMiB : existing.memoryMiB,
       cpus: patch.cpus !== undefined ? patch.cpus : existing.cpus,
+      diskSizeGiB,
       desktop: patch.desktop !== undefined ? Boolean(patch.desktop) : existing.desktop,
       desktopSize: patch.desktopSize !== undefined ? sanitizeDesktopSize(patch.desktopSize) : existing.desktopSize,
       keepAlive: patch.keepAlive !== undefined ? Boolean(patch.keepAlive) : existing.keepAlive,
@@ -469,13 +480,19 @@ export class TemplateStore {
         try {
           const st = await fh.stat();
           const totalSize = st.size;
-          const chunkBlocks = 256; // 1 MiB per read
-          const readBuf = Buffer.allocUnsafe(chunkBlocks * KWSPARSE_BLOCK_SIZE);
+          const chunkBlocks = 1024; // 4 MiB per read for fast sparse hole skipping
+          const chunkBytes = chunkBlocks * KWSPARSE_BLOCK_SIZE;
+          const readBuf = Buffer.allocUnsafe(chunkBytes);
+          const zeroBuf = Buffer.alloc(chunkBytes);
           let offset = 0;
           while (offset < totalSize) {
             const toRead = Math.min(readBuf.byteLength, totalSize - offset);
             const { bytesRead } = await fh.read(readBuf, 0, toRead, offset);
             if (bytesRead <= 0) break;
+            if (readBuf.subarray(0, bytesRead).compare(zeroBuf.subarray(0, bytesRead)) === 0) {
+              offset += bytesRead;
+              continue;
+            }
             for (let inner = 0; inner < bytesRead; inner += KWSPARSE_BLOCK_SIZE) {
               const len = Math.min(KWSPARSE_BLOCK_SIZE, bytesRead - inner);
               const slice = readBuf.subarray(inner, inner + len);

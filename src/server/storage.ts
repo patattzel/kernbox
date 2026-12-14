@@ -1,7 +1,9 @@
+import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
+import { promisify } from "node:util";
 import type {
   ComputeMode,
   DesktopSizePreset,
@@ -14,9 +16,12 @@ import type {
   SwapMode,
   WorkFileEntry
 } from "./types.js";
+import { DEFAULT_DISK_GIB, sanitizeDiskSizeGiB } from "./distro-manager.js";
 import { sanitizeEgressPolicy } from "./egress-policy.js";
 import { sanitizeNetBirdConfig } from "./netbird-store.js";
 import { sanitizeTailscaleConfig } from "./tailscale-store.js";
+
+const execFileAsync = promisify(execFile);
 
 const INSTANCE_ID_RE = /^[a-z0-9][a-z0-9-]{2,47}$/;
 
@@ -196,6 +201,7 @@ export class InstanceStorage {
             browserBluetooth: Boolean(parsed.browserBluetooth),
             swapMode: sanitizeSwapMode(parsed.swapMode, "off"),
             ...(parsed.swapMode === undefined ? { legacySwapDefault: true } : {}),
+            diskSizeGiB: sanitizeDiskSizeGiB(parsed.diskSizeGiB, DEFAULT_DISK_GIB),
             egressPolicy: sanitizeEgressPolicy(parsed.egressPolicy),
             sharedMount: sanitizeSharedMount(parsed.sharedMount),
             allowGuestShare: Boolean(parsed.allowGuestShare),
@@ -234,6 +240,7 @@ export class InstanceStorage {
         browserBluetooth: Boolean(parsed.browserBluetooth),
         swapMode: sanitizeSwapMode(parsed.swapMode, "off"),
         ...(parsed.swapMode === undefined ? { legacySwapDefault: true } : {}),
+        diskSizeGiB: sanitizeDiskSizeGiB(parsed.diskSizeGiB, DEFAULT_DISK_GIB),
         egressPolicy: sanitizeEgressPolicy(parsed.egressPolicy),
         sharedMount: sanitizeSharedMount(parsed.sharedMount),
         allowGuestShare: Boolean(parsed.allowGuestShare),
@@ -311,6 +318,7 @@ export class InstanceStorage {
     memoryMiB: number;
     cpus: number;
     swapMode?: SwapMode;
+    diskSizeGiB?: number;
     network: boolean;
     egressPolicy?: Partial<InstanceEgressPolicy>;
     sharedMount?: SharedMountMode;
@@ -342,6 +350,7 @@ export class InstanceStorage {
       memoryMiB: params.memoryMiB,
       cpus: params.cpus,
       swapMode: sanitizeSwapMode(params.swapMode, "zram"),
+      diskSizeGiB: sanitizeDiskSizeGiB(params.diskSizeGiB, DEFAULT_DISK_GIB),
       network: params.network,
       egressPolicy: sanitizeEgressPolicy(params.egressPolicy),
       sharedMount: sanitizeSharedMount(params.sharedMount),
@@ -405,10 +414,17 @@ export class InstanceStorage {
   }
 
   /**
-   * Copies a sparse disk image while preserving zero-block sparseness so a 4 GiB
+   * Copies a sparse disk image while preserving zero-block sparseness so a 4–32+ GiB
    * sparse ext4 image only allocates its real used blocks on disk.
    */
   async copySparseFile(srcPath: string, dstPath: string): Promise<void> {
+    await fsp.mkdir(path.dirname(dstPath), { recursive: true });
+    try {
+      await execFileAsync("cp", ["--sparse=always", "--reflink=auto", srcPath, dstPath]);
+      return;
+    } catch {
+      // Fallback to portable JS sparse copy when GNU cp is unavailable
+    }
     const src = await fsp.open(srcPath, "r");
     const dst = await fsp.open(dstPath, "w");
     try {
