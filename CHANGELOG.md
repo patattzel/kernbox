@@ -2,6 +2,26 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.16.0] - 2026-12-14
+
+### Added
+- **Configurable & Expandable Sparse OS Overlay Disk (`kwdata.img`)** (#6):
+  - Choose OS overlay disk size (`2 GiB` – `64 GiB`, default `2 GiB`, configurable via `DEFAULT_DISK_GIB` / `MAX_DISK_GIB`) when creating new Server-Compute instances in the Web UI, REST API (`POST /api/instances`), and MCP (`kernbox_create_instance`).
+  - Expand existing stopped Server-Compute instances in-place without data loss via **Instance Settings → Expand OS Disk**, `POST /api/instances/:id/resize-disk`, or the new **`kernbox_resize_disk`** MCP tool (now **22 MCP tools** total). Uses `e2fsck -f -p` + `truncate -s` + `resize2fs` while preserving sparse file holes and invalidating stale `.kwsnap` sidecars.
+  - Optimized sparse disk archive/template export (`encodeSparseImage`) with 4 MiB coarse zero-hole skipping for fast exports of large sparse disks.
+- **UI Productivity: Hover Tooltips, Collapsible Sidebar & VM Sorting / Drag-and-Drop Reordering** (#7):
+  - Added clear native hover tooltips (`title` + `aria-label`) on all icon-only topbar and sidebar controls.
+  - Added a **collapsible left sidebar** toggle (`◧` / `◨`, persisted in `localStorage`) for distraction-free full-width terminal & desktop sessions.
+  - Added **VM sorting** (Custom order, Name A–Z, Status, Distro, Recently created) and **drag-and-drop manual reordering** in the sidebar.
+- **`unkernel` `0.3.0-261211-8c60aa6` Upgrade, Guest Swap (`zram` / `zswap`) & Path-Based 9p Inodes**:
+  - Upgraded `unkernel` from `0.3.0-261202-b033dc7` to `0.3.0-261211-8c60aa6`, bringing `futex_waitv` (modern Node.js/libuv/Go/Rust/glibc workloads), in-kernel 64-bit math (`epoll`, `select`, `pipe`, `sched_setaffinity`), ARM64 crypto/SVE fixes, and improved Node 24/WASM stability.
+  - Added configurable **Guest Swap** (`zram` compressed RAM swap enabled by default on new instances, `zswap` compressed RAM + `/data/swapfile`, or `off`) in Create, Settings, Templates, Archives, REST API, and MCP.
+  - Switched `/work` and `/shared` 9p host mounts to `inodes: "path"` so inode numbers remain stable across VM restarts and snapshots (fixing `git`, `rsync`, `cargo`, and SQLite).
+- **1-Click Legacy Instance Migration (`⚡ Migrate`)**:
+  - Automatically detects existing pre-`0.16.0` instances (missing explicit `swapMode` or carrying incompatible snapshots from older `unkernel` versions) while preserving 100% of `/work` and `kwdata.img`.
+  - Added `POST /api/instances/migrate` and `POST /api/instances/:id/migrate`, plus a 1-click **⚡ Migrate N legacy box(es)** sidebar button/modal and per-instance **⚡ Migrate Now** banner in Instance Settings to enable `zram`, clean incompatible old snapshots, and optionally restart running Server-Compute instances cleanly.
+  - Bumped Service Worker cache to `kernbox-shell-v30` and updated OpenAPI / MCP server versions to `0.16.0`.
+
 ## [0.15.0] - 2026-12-06
 
 ### Added
