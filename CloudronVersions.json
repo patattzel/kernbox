@@ -1495,6 +1495,58 @@
       "creationDate": "Sun, 06 Dec 2026 11:00:00 GMT",
       "ts": "Sun, 06 Dec 2026 11:00:00 GMT",
       "publishState": "published"
+    },
+    "0.16.0": {
+      "manifest": {
+        "id": "org.kernbox.cloudronapp",
+        "title": "Kernbox",
+        "author": "Kernbox Contributors",
+        "tagline": "Multi-user personal Linux playgrounds powered by unkernel",
+        "description": "**Kernbox** gives every Cloudron user their own personal Linux playgrounds — booting real Alpine Linux, Debian 13, or BusyBox environments in under a second inside an isolated WebAssembly Linux 7.x kernel powered by [unkernel](https://github.com/pithings/unkernel).\n\n### Highlights\n\n- **Configurable & Expandable Sparse OS Disks (`kwdata.img`)**: Choose OS overlay disk sizes from `2 GiB` to `64 GiB` at creation and expand stopped instances in-place without data loss (Web UI, REST API & `kernbox_resize_disk` MCP tool).\n- **unkernel `0.3.0-261211`, Guest Swap (`zram`/`zswap`) & Path-Based 9p Inodes**: Faster modern workloads (`futex_waitv`), compressed RAM swap (`zram` on by default for new instances), stable `/work` & `/shared` inodes across restarts, and a **1-Click Legacy Instance Migration (`⚡ Migrate`)** button for existing setups.\n- **UI Productivity**: Native hover tooltips on all icon controls, collapsible left sidebar (`◧`/`◨`), VM sorting, and drag-and-drop reordering.\n- **WebSocket Preview, Auto-Port Detection, In-Guest `kernbox` CLI & Inline `/work` Editor**: Tunnel HTTP & WebSockets over `/preview/` and `/share/`, control the host from inside VMs, and edit `/work` files inline (`Ctrl/Cmd+S`).\n- **Reusable Custom Templates, Hybrid Compute (☁️ Server + 💻 Browser-VM) & 22 MCP Tools**: Save or build golden images from recipes, run locally in the browser with WebGPU/WebSerial/WebUSB/WebBLE, and automate via OpenAPI 3.1 or `/mcp`.",
+        "version": "0.16.0",
+        "healthCheckPath": "/health",
+        "httpPort": 3000,
+        "manifestVersion": 2,
+        "memoryLimit": 2147483648,
+        "minBoxVersion": "10.0.0",
+        "addons": {
+          "localstorage": {},
+          "oidc": {
+            "loginRedirectUri": "/auth/callback",
+            "logoutRedirectUri": "/"
+          }
+        },
+        "tags": [
+          "linux",
+          "terminal",
+          "desktop",
+          "sandbox",
+          "playground",
+          "developer",
+          "wasm",
+          "pwa",
+          "mcp"
+        ],
+        "website": "https://github.com/patattzel/kernbox",
+        "documentationUrl": "https://github.com/patattzel/kernbox#readme",
+        "packageUrl": "https://github.com/patattzel/kernbox",
+        "packagerName": "patattzel",
+        "packagerUrl": "https://github.com/patattzel",
+        "contactEmail": "patattzel@users.noreply.github.com",
+        "iconUrl": "https://raw.githubusercontent.com/patattzel/kernbox/main/logo.png",
+        "mediaLinks": [
+          "https://raw.githubusercontent.com/patattzel/kernbox/main/docs/screenshot.png",
+          "https://raw.githubusercontent.com/patattzel/kernbox/main/docs/screenshot-templates.png",
+          "https://raw.githubusercontent.com/patattzel/kernbox/main/docs/screenshot-mobile.png",
+          "https://raw.githubusercontent.com/patattzel/kernbox/main/docs/screenshot-secrets.png"
+        ],
+        "changelog": "Configurable & expandable sparse OS overlay disks (2–64 GiB, in-place resize without data loss, new `kernbox_resize_disk` MCP tool — 22 tools total), UI productivity polish (icon tooltips, collapsible sidebar, VM sorting & drag-and-drop reordering), unkernel 0.3.0-261211-8c60aa6 upgrade with `futex_waitv`, configurable guest swap (`zram`/`zswap`/`off`), stable path-based 9p inodes for `/work` & `/shared`, and 1-click legacy instance migration (`⚡ Migrate`) in sidebar & Instance Settings.",
+        "postInstallMessage": "### Welcome to Kernbox\n\n1. Open the app URL and sign in with your **Cloudron account** (OpenID Connect is pre-configured automatically).\n2. Open **📦 Templates** in the sidebar to build a reusable golden image from a `setup.sh` recipe (e.g. `git`, `uv`, Go CLI tools, OpenTerminal) — bootable on both **☁️ Server** and **💻 Browser-Compute**.\n3. Configure OS disk size (`2–64 GiB`) and compressed RAM swap (`zram`/`zswap`) per instance, or expand existing stopped instances in-place via **Instance Settings → Expand OS Disk**.\n4. Upgrading from an older version? Click **⚡ Migrate** in the sidebar to enable `zram` and clean incompatible snapshots from older kernel versions in one click (your `/work` and `kwdata.img` files stay 100% intact).\n\n### Tuning Quotas & Limits\n\nYou can customize per-user quotas (`MAX_INSTANCES_PER_USER`, `MAX_TEMPLATES_PER_USER`, `MAX_SNAPSHOTS_PER_INSTANCE`, `DEFAULT_DISK_GIB`, `MAX_DISK_GIB`), guest RAM/CPU limits, idle auto-stop timeouts, and private network rules by editing `/app/data/env.sh` via the Cloudron File Manager and restarting the app.",
+        "dockerImage": "ghcr.io/patattzel/kernbox:0.16.0"
+      },
+      "creationDate": "Mon, 14 Dec 2026 11:17:00 GMT",
+      "ts": "Mon, 14 Dec 2026 11:17:00 GMT",
+      "publishState": "published"
     }
   }
 }
