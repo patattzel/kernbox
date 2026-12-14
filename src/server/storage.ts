@@ -195,6 +195,7 @@ export class InstanceStorage {
             browserUsb: Boolean(parsed.browserUsb),
             browserBluetooth: Boolean(parsed.browserBluetooth),
             swapMode: sanitizeSwapMode(parsed.swapMode, "off"),
+            ...(parsed.swapMode === undefined ? { legacySwapDefault: true } : {}),
             egressPolicy: sanitizeEgressPolicy(parsed.egressPolicy),
             sharedMount: sanitizeSharedMount(parsed.sharedMount),
             allowGuestShare: Boolean(parsed.allowGuestShare),
@@ -232,6 +233,7 @@ export class InstanceStorage {
         browserUsb: Boolean(parsed.browserUsb),
         browserBluetooth: Boolean(parsed.browserBluetooth),
         swapMode: sanitizeSwapMode(parsed.swapMode, "off"),
+        ...(parsed.swapMode === undefined ? { legacySwapDefault: true } : {}),
         egressPolicy: sanitizeEgressPolicy(parsed.egressPolicy),
         sharedMount: sanitizeSharedMount(parsed.sharedMount),
         allowGuestShare: Boolean(parsed.allowGuestShare),
@@ -286,8 +288,9 @@ export class InstanceStorage {
     const paths = this.instancePaths(meta.userId, meta.id);
     await fsp.mkdir(paths.dir, { recursive: true });
     await fsp.mkdir(paths.workDir, { recursive: true });
+    const { legacySwapDefault: _omit, ...persistable } = meta;
     const tmpPath = `${paths.metaPath}.${crypto.randomBytes(4).toString("hex")}.tmp`;
-    await fsp.writeFile(tmpPath, JSON.stringify(meta, null, 2) + "\n", "utf8");
+    await fsp.writeFile(tmpPath, JSON.stringify(persistable, null, 2) + "\n", "utf8");
     await fsp.rename(tmpPath, paths.metaPath);
   }
 

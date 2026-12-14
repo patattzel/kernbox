@@ -476,14 +476,17 @@ export class VmManager {
   private async toView(meta: InstanceMeta): Promise<InstanceView> {
     const rt = this.runtime.get(this.key(meta.userId, meta.id));
     const paths = this.storage.instancePaths(meta.userId, meta.id);
-    const [diskUsageBytes, workUsageBytes, secretCount, snapshotCount, tsCreds, nbCreds] = await Promise.all([
-      this.storage.allocatedFileBytes(paths.dataImgPath),
-      this.storage.dirUsageBytes(paths.workDir),
-      this.secrets.countEffectiveSecrets(meta.userId, meta.id),
-      this.snapshots.count(paths.dir),
-      this.tailscaleCreds.read(meta.userId, meta.id),
-      this.netbirdCreds.read(meta.userId, meta.id)
-    ]);
+    const currentVersion = getInstalledUnkernelVersion();
+    const [diskUsageBytes, workUsageBytes, secretCount, snapshotCount, incompatibleSnapshotCount, tsCreds, nbCreds] =
+      await Promise.all([
+        this.storage.allocatedFileBytes(paths.dataImgPath),
+        this.storage.dirUsageBytes(paths.workDir),
+        this.secrets.countEffectiveSecrets(meta.userId, meta.id),
+        this.snapshots.count(paths.dir),
+        this.snapshots.countIncompatible(paths.dir, currentVersion),
+        this.tailscaleCreds.read(meta.userId, meta.id),
+        this.netbirdCreds.read(meta.userId, meta.id)
+      ]);
 
     let statsView: InstanceView["stats"];
     if (rt?.vm && rt.status === "running") {
@@ -516,6 +519,8 @@ export class VmManager {
       secretCount,
       publicShareCount: this.shares.countForInstance(meta.userId, meta.id),
       snapshotCount,
+      incompatibleSnapshotCount,
+      needsMigration: Boolean(meta.legacySwapDefault) || incompatibleSnapshotCount > 0,
       hasTailscaleAuthKey: Boolean(tsCreds.authKey),
       hasTailscaleState: Boolean(tsCreds.state),
       tailscaleStatus: rt?.tailscaleStatus,
@@ -1965,6 +1970,90 @@ export class VmManager {
       egressPolicy: patch?.egressPolicy ?? existing.egressPolicy,
       rebuildTemplateId: existing.id
     });
+  }
+
+  async migrateInstances(
+    userId: string,
+    opts?: {
+      instanceId?: string;
+      enableZram?: boolean;
+      cleanIncompatibleSnapshots?: boolean;
+      restartRunning?: boolean;
+    }
+  ): Promise<{
+    migratedCount: number;
+    swapEnabledCount: number;
+    snapshotsRemoved: number;
+    restartedCount: number;
+    instances: InstanceView[];
+  }> {
+    const enableZram = opts?.enableZram !== false;
+    const cleanIncompatibleSnapshots = opts?.cleanIncompatibleSnapshots !== false;
+    const restartRunning = opts?.restartRunning !== false;
+    const currentVersion = getInstalledUnkernelVersion();
+
+    const targets: InstanceMeta[] = [];
+    if (opts?.instanceId) {
+      const one = await this.storage.readMeta(userId, opts.instanceId);
+      if (!one) throw new Error("Instance not found");
+      targets.push(one);
+    } else {
+      const all = await this.storage.listInstances(userId);
+      for (const m of all) {
+        const paths = this.storage.instancePaths(userId, m.id);
+        const incompat = await this.snapshots.countIncompatible(paths.dir, currentVersion);
+        if (m.legacySwapDefault || incompat > 0) {
+          targets.push(m);
+        }
+      }
+    }
+
+    let migratedCount = 0;
+    let swapEnabledCount = 0;
+    let snapshotsRemoved = 0;
+    let restartedCount = 0;
+
+    for (const meta of targets) {
+      const paths = this.storage.instancePaths(userId, meta.id);
+      let changed = false;
+
+      if (cleanIncompatibleSnapshots) {
+        const removed = await this.snapshots.removeIncompatible(paths.dir, currentVersion);
+        if (removed > 0) {
+          snapshotsRemoved += removed;
+          changed = true;
+        }
+      }
+
+      if (meta.legacySwapDefault) {
+        if (enableZram && meta.swapMode === "off") {
+          meta.swapMode = "zram";
+          swapEnabledCount += 1;
+        }
+        delete meta.legacySwapDefault;
+        meta.updatedAt = new Date().toISOString();
+        await this.storage.writeMeta(meta);
+        changed = true;
+      }
+
+      if (changed) {
+        migratedCount += 1;
+        const rt = this.runtime.get(this.key(userId, meta.id));
+        if (restartRunning && meta.computeMode === "server" && rt?.status === "running") {
+          await this.restartInstance(userId, meta.id);
+          restartedCount += 1;
+        }
+      }
+    }
+
+    const instances = await this.listViews(userId);
+    return {
+      migratedCount,
+      swapEnabledCount,
+      snapshotsRemoved,
+      restartedCount,
+      instances
+    };
   }
 
   async resetInstance(userId: string, instanceId: string, keepWork = true): Promise<InstanceView> {

@@ -594,6 +594,19 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
   });
 
+  api.post("/instances/migrate", auth.requireScope("full"), async (req: AuthenticatedRequest, res) => {
+    try {
+      const result = await vmManager.migrateInstances(req.user!.id, {
+        enableZram: req.body?.enableZram !== false,
+        cleanIncompatibleSnapshots: req.body?.cleanIncompatibleSnapshots !== false,
+        restartRunning: req.body?.restartRunning !== false
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
   api.post("/instances", auth.requireScope("full"), async (req: AuthenticatedRequest, res) => {
     try {
       const name = typeof req.body?.name === "string" ? req.body.name : "";
@@ -1112,6 +1125,25 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       const includeWork = typeof req.body?.includeWork === "boolean" ? req.body.includeWork : undefined;
       const instance = await vmManager.cloneInstance(req.user!.id, id, name, { includeWork });
       res.status(201).json({ instance });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.post("/instances/:id/migrate", auth.requireScope("full"), async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    if (!isValidInstanceId(id)) {
+      res.status(400).json({ error: "Invalid instance ID" });
+      return;
+    }
+    try {
+      const result = await vmManager.migrateInstances(req.user!.id, {
+        instanceId: id,
+        enableZram: req.body?.enableZram !== false,
+        cleanIncompatibleSnapshots: req.body?.cleanIncompatibleSnapshots !== false,
+        restartRunning: req.body?.restartRunning !== false
+      });
+      res.json(result);
     } catch (err) {
       res.status(statusForError(err)).json({ error: errorMessage(err) });
     }

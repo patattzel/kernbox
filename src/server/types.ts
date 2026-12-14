@@ -131,6 +131,7 @@ export interface InstanceMeta {
   memoryMiB: number;
   cpus: number;
   swapMode: SwapMode;
+  legacySwapDefault?: boolean;
   network: boolean;
   egressPolicy: InstanceEgressPolicy;
   sharedMount: SharedMountMode;
@@ -174,6 +175,8 @@ export interface InstanceView extends InstanceMeta {
   secretCount: number;
   publicShareCount: number;
   snapshotCount: number;
+  incompatibleSnapshotCount: number;
+  needsMigration: boolean;
   hasTailscaleAuthKey: boolean;
   hasTailscaleState: boolean;
   tailscaleStatus?: InstanceTailscaleStatusView;

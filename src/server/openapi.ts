@@ -185,6 +185,26 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
           responses: { "201": { description: "Created instance" } }
         }
       },
+      "/api/instances/migrate": {
+        post: {
+          summary: "One-click migrate legacy instances (enable zram swap, clean incompatible snapshots, optionally restart running VMs; scope: full)",
+          requestBody: {
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    enableZram: { type: "boolean", default: true },
+                    cleanIncompatibleSnapshots: { type: "boolean", default: true },
+                    restartRunning: { type: "boolean", default: true }
+                  }
+                }
+              }
+            }
+          },
+          responses: { "200": { description: "Migration summary and updated instances" } }
+        }
+      },
       "/api/instances/{id}": {
         get: {
           summary: "Get instance details (scope: read)",

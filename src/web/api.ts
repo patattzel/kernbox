@@ -187,8 +187,18 @@ export interface InstanceView {
   secretCount: number;
   publicShareCount: number;
   snapshotCount: number;
+  incompatibleSnapshotCount?: number;
+  needsMigration?: boolean;
   terminals: TerminalTabSummary[];
   stats?: InstanceStatsView;
+}
+
+export interface MigrateInstancesResult {
+  migratedCount: number;
+  swapEnabledCount: number;
+  snapshotsRemoved: number;
+  restartedCount: number;
+  instances: InstanceView[];
 }
 
 export interface PublicShare {
@@ -394,6 +404,27 @@ export const api = {
     requestJson<{ ok: boolean }>(`/api/templates/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
   listInstances: () => requestJson<{ instances: InstanceView[] }>("/api/instances"),
+  migrateInstances: (opts?: {
+    enableZram?: boolean;
+    cleanIncompatibleSnapshots?: boolean;
+    restartRunning?: boolean;
+  }) =>
+    requestJson<MigrateInstancesResult>("/api/instances/migrate", {
+      method: "POST",
+      body: JSON.stringify(opts ?? {})
+    }),
+  migrateInstance: (
+    id: string,
+    opts?: {
+      enableZram?: boolean;
+      cleanIncompatibleSnapshots?: boolean;
+      restartRunning?: boolean;
+    }
+  ) =>
+    requestJson<MigrateInstancesResult>(`/api/instances/${encodeURIComponent(id)}/migrate`, {
+      method: "POST",
+      body: JSON.stringify(opts ?? {})
+    }),
   listPorts: (id: string, fresh = false) =>
     requestJson<{ ports: number[] }>(
       `/api/instances/${encodeURIComponent(id)}/ports${fresh ? "?fresh=1" : ""}`
