@@ -165,6 +165,33 @@ interface EditingFileState {
   isNew?: boolean;
 }
 
+type SidebarSortMode = "custom" | "name" | "uptime" | "status" | "created";
+
+function loadSidebarSort(): SidebarSortMode {
+  const raw = localStorage.getItem("kernbox:sidebarSort");
+  if (raw === "custom" || raw === "name" || raw === "uptime" || raw === "status" || raw === "created") {
+    return raw;
+  }
+  return "custom";
+}
+
+function loadInstanceOrder(): string[] {
+  try {
+    const raw = localStorage.getItem("kernbox:instanceOrder");
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed.filter((x): x is string => typeof x === "string");
+    }
+  } catch {
+    // ignore corrupted storage
+  }
+  return [];
+}
+
+function saveInstanceOrder(order: string[]): void {
+  localStorage.setItem("kernbox:instanceOrder", JSON.stringify(order));
+}
+
 interface AppState {
   auth: AuthStatus | null;
   limits: UserLimits | null;
@@ -190,7 +217,10 @@ interface AppState {
   notificationsPrimed: boolean;
   searchOpen: boolean;
   sidebarOpen: boolean;
+  sidebarCollapsed: boolean;
   sidebarFilter: string;
+  sidebarSort: SidebarSortMode;
+  instanceOrder: string[];
   moreMenuOpen: boolean;
   keybarVisible: boolean;
   ctrlArmed: boolean;
@@ -253,7 +283,10 @@ const state: AppState = {
   notificationsPrimed: false,
   searchOpen: false,
   sidebarOpen: false,
+  sidebarCollapsed: localStorage.getItem("kernbox:sidebarCollapsed") === "1",
   sidebarFilter: "",
+  sidebarSort: loadSidebarSort(),
+  instanceOrder: loadInstanceOrder(),
   moreMenuOpen: false,
   keybarVisible: isMobileViewport() || window.matchMedia("(pointer: coarse)").matches,
   ctrlArmed: false,
@@ -475,6 +508,191 @@ function setSidebarOpen(open: boolean): void {
   state.sidebarOpen = open;
   document.getElementById("sidebar")?.classList.toggle("open", open);
   document.getElementById("mobile-drawer-backdrop")?.classList.toggle("open", open);
+}
+
+function setSidebarCollapsed(collapsed: boolean): void {
+  state.sidebarCollapsed = collapsed;
+  localStorage.setItem("kernbox:sidebarCollapsed", collapsed ? "1" : "0");
+  document.getElementById("workspace-root")?.classList.toggle("sidebar-collapsed", collapsed);
+  renderApp(false);
+  window.setTimeout(() => fitAddon?.fit(), 200);
+}
+
+function statusLabel(status: InstanceView["status"]): string {
+  switch (status) {
+    case "running":
+      return "Running";
+    case "starting":
+      return "Starting…";
+    case "stopping":
+      return "Stopping…";
+    case "error":
+      return "Error";
+    default:
+      return "Stopped";
+  }
+}
+
+const STATUS_SORT_RANK: Record<InstanceView["status"], number> = {
+  running: 0,
+  starting: 1,
+  stopping: 2,
+  error: 3,
+  stopped: 4
+};
+
+function sortInstancesForSidebar(list: InstanceView[]): InstanceView[] {
+  const copy = [...list];
+  if (state.sidebarSort === "name") {
+    copy.sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true }));
+    return copy;
+  }
+  if (state.sidebarSort === "uptime") {
+    copy.sort((a, b) => {
+      const aRunning = a.status === "running" ? 1 : 0;
+      const bRunning = b.status === "running" ? 1 : 0;
+      if (aRunning !== bRunning) return bRunning - aRunning;
+      const aUp = a.stats?.uptimeMs ?? 0;
+      const bUp = b.stats?.uptimeMs ?? 0;
+      if (aUp !== bUp) return bUp - aUp;
+      return a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true });
+    });
+    return copy;
+  }
+  if (state.sidebarSort === "status") {
+    copy.sort((a, b) => {
+      const diff = STATUS_SORT_RANK[a.status] - STATUS_SORT_RANK[b.status];
+      if (diff !== 0) return diff;
+      return a.name.localeCompare(b.name, undefined, { sensitivity: "base", numeric: true });
+    });
+    return copy;
+  }
+  if (state.sidebarSort === "created") {
+    copy.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+    return copy;
+  }
+  // Custom order (drag-and-drop)
+  const orderIndex = new Map<string, number>();
+  state.instanceOrder.forEach((id, idx) => orderIndex.set(id, idx));
+  copy.sort((a, b) => {
+    const ai = orderIndex.has(a.id) ? orderIndex.get(a.id)! : Number.MAX_SAFE_INTEGER;
+    const bi = orderIndex.has(b.id) ? orderIndex.get(b.id)! : Number.MAX_SAFE_INTEGER;
+    if (ai !== bi) return ai - bi;
+    return a.createdAt.localeCompare(b.createdAt);
+  });
+  return copy;
+}
+
+function moveInstanceOrder(dragId: string, targetId: string, placeAfter: boolean): void {
+  if (!dragId || !targetId || dragId === targetId) return;
+  const currentIds = sortInstancesForSidebar(state.instances.map(effectiveInstance)).map((i) => i.id);
+  const filtered = currentIds.filter((id) => id !== dragId);
+  const targetIdx = filtered.indexOf(targetId);
+  if (targetIdx < 0) return;
+  filtered.splice(placeAfter ? targetIdx + 1 : targetIdx, 0, dragId);
+  state.instanceOrder = filtered;
+  saveInstanceOrder(filtered);
+  if (state.sidebarSort !== "custom") {
+    state.sidebarSort = "custom";
+    localStorage.setItem("kernbox:sidebarSort", "custom");
+  }
+  renderApp(false);
+}
+
+let tooltipEl: HTMLDivElement | null = null;
+let tooltipShowTimer: number | null = null;
+let tooltipActiveTarget: HTMLElement | null = null;
+
+function hideHoverTooltip(): void {
+  if (tooltipShowTimer !== null) {
+    window.clearTimeout(tooltipShowTimer);
+    tooltipShowTimer = null;
+  }
+  tooltipActiveTarget = null;
+  if (tooltipEl) {
+    tooltipEl.classList.remove("visible");
+  }
+}
+
+function setupHoverTooltips(): void {
+  if (window.matchMedia("(pointer: coarse)").matches) return;
+  if (!tooltipEl) {
+    tooltipEl = document.createElement("div");
+    tooltipEl.className = "kb-tooltip";
+    tooltipEl.setAttribute("role", "tooltip");
+    document.body.appendChild(tooltipEl);
+  }
+
+  const findTarget = (start: EventTarget | null): HTMLElement | null => {
+    let el = start instanceof HTMLElement ? start : null;
+    while (el && el !== document.body) {
+      if (el.hasAttribute("data-tooltip") || el.hasAttribute("title")) {
+        const text = (el.getAttribute("data-tooltip") || el.getAttribute("title") || "").trim();
+        if (text) return el;
+      }
+      el = el.parentElement;
+    }
+    return null;
+  };
+
+  const positionAndShow = (target: HTMLElement) => {
+    if (!tooltipEl || !document.body.contains(target)) return;
+    const text = (target.getAttribute("data-tooltip") || target.getAttribute("title") || "").trim();
+    if (!text) return;
+    // Promote native title to data-tooltip so browser doesn't render a duplicate slow tooltip
+    if (target.hasAttribute("title")) {
+      target.setAttribute("data-tooltip", text);
+      if (!target.hasAttribute("aria-label") && !target.textContent?.trim()) {
+        target.setAttribute("aria-label", text);
+      }
+      target.removeAttribute("title");
+    }
+    tooltipEl.textContent = text;
+    tooltipEl.style.left = "-9999px";
+    tooltipEl.style.top = "-9999px";
+    tooltipEl.classList.add("visible");
+
+    const rect = target.getBoundingClientRect();
+    const tipRect = tooltipEl.getBoundingClientRect();
+    const margin = 8;
+    let left = rect.left + rect.width / 2 - tipRect.width / 2;
+    left = Math.max(margin, Math.min(window.innerWidth - tipRect.width - margin, left));
+
+    let top = rect.bottom + 7;
+    if (top + tipRect.height > window.innerHeight - margin) {
+      top = Math.max(margin, rect.top - tipRect.height - 7);
+    }
+    tooltipEl.style.left = `${Math.round(left)}px`;
+    tooltipEl.style.top = `${Math.round(top)}px`;
+  };
+
+  document.addEventListener("mouseover", (e) => {
+    const target = findTarget(e.target);
+    if (!target) {
+      hideHoverTooltip();
+      return;
+    }
+    if (target === tooltipActiveTarget) return;
+    hideHoverTooltip();
+    tooltipActiveTarget = target;
+    tooltipShowTimer = window.setTimeout(() => {
+      tooltipShowTimer = null;
+      if (tooltipActiveTarget === target) {
+        positionAndShow(target);
+      }
+    }, 140);
+  });
+
+  document.addEventListener("mouseout", (e) => {
+    if (!tooltipActiveTarget) return;
+    const related = e.relatedTarget as Node | null;
+    if (related && tooltipActiveTarget.contains(related)) return;
+    hideHoverTooltip();
+  });
+
+  document.addEventListener("mousedown", hideHoverTooltip, true);
+  document.addEventListener("scroll", hideHoverTooltip, true);
+  window.addEventListener("blur", hideHoverTooltip);
 }
 
 function mountTerminal(hostEl: HTMLElement): void {
@@ -1059,9 +1277,17 @@ function renderFilesDrawer(): void {
           .map((f) => {
             const editable = isLikelyEditableTextFile(f);
             const icon = f.type === "directory" ? "📁" : f.type === "symlink" ? "🔗" : editable ? "📝" : "📄";
+            const iconTip =
+              f.type === "directory"
+                ? "Folder"
+                : f.type === "symlink"
+                  ? "Symbolic link"
+                  : editable
+                    ? "Editable text file"
+                    : "Binary / downloadable file";
             return `
               <div class="file-row">
-                <span>${icon}</span>
+                <span title="${iconTip}">${icon}</span>
                 <button class="file-name" data-open-type="${f.type}" data-editable="${editable ? "1" : "0"}" data-path="${escapeHtml(f.path)}" title="${editable ? `Click to edit /work/${escapeHtml(f.path)}` : escapeHtml(f.path)}">
                   ${escapeHtml(f.name)}
                 </button>
@@ -1278,12 +1504,30 @@ function renderModal(): void {
     const cpuOptions = [1, 2, 4].filter((c) => c <= limits.maxCpusPerInstance);
     if (!cpuOptions.includes(limits.defaultCpus)) cpuOptions.push(limits.defaultCpus);
     cpuOptions.sort((a, b) => a - b);
+    const minDiskGiB = limits.minDiskGiB ?? 4;
+    const maxDiskGiB = limits.maxDiskGiB ?? 32;
+    const defaultDiskGiB = limits.defaultDiskGiB ?? 4;
+    const diskOptions = [4, 8, 16, 32, 64, 128, 256].filter((g) => g >= minDiskGiB && g <= maxDiskGiB);
+    if (!diskOptions.includes(defaultDiskGiB)) diskOptions.push(defaultDiskGiB);
+    if (!diskOptions.includes(maxDiskGiB)) diskOptions.push(maxDiskGiB);
+    if (
+      initialTpl?.diskSizeGiB &&
+      !diskOptions.includes(initialTpl.diskSizeGiB) &&
+      initialTpl.diskSizeGiB >= minDiskGiB &&
+      initialTpl.diskSizeGiB <= maxDiskGiB
+    ) {
+      diskOptions.push(initialTpl.diskSizeGiB);
+    }
+    diskOptions.sort((a, b) => a - b);
     const initialMem = initialTpl
       ? Math.max(limits.minMemoryMiB, Math.min(limits.maxMemoryMiB, initialTpl.memoryMiB))
       : limits.defaultMemoryMiB;
     const initialCpus = initialTpl
       ? Math.max(1, Math.min(limits.maxCpusPerInstance, initialTpl.cpus))
       : limits.defaultCpus;
+    const initialDiskGiB = initialTpl?.diskSizeGiB
+      ? Math.max(minDiskGiB, Math.min(maxDiskGiB, initialTpl.diskSizeGiB))
+      : defaultDiskGiB;
 
     const templatesPanelHtml =
       state.templates.length > 0
@@ -1296,7 +1540,7 @@ function renderModal(): void {
                    <span>📦 ${escapeHtml(t.name)}</span>
                    <span class="badge badge-${t.distro}">${escapeHtml(t.distro)}${t.shared ? " · Shared" : ""}</span>
                  </div>
-                 <div class="distro-card-desc">${escapeHtml(t.description || `Golden image (${formatBytes(t.diskBytes)})`)}${t.startupCommand ? " · ⚡ startup" : ""}</div>
+                 <div class="distro-card-desc">${escapeHtml(t.description || `Golden image (${formatBytes(t.diskBytes)} / ${t.diskSizeGiB ?? 4} GiB)`)}${t.startupCommand ? " · ⚡ startup" : ""}</div>
                </button>`
                )
                .join("")}
@@ -1384,9 +1628,9 @@ function renderModal(): void {
                 </div>
               </div>
 
-              <div class="form-grid-2">
+              <div class="form-grid-3">
                 <div class="field">
-                  <label for="new-mem">Guest Memory (RAM)</label>
+                  <label for="new-mem">Guest Memory</label>
                   <select id="new-mem" class="input">
                     ${memOptions
                       .map((m) => `<option value="${m}" ${m === initialMem ? "selected" : ""}>${m} MiB</option>`)
@@ -1400,6 +1644,17 @@ function renderModal(): void {
                       .map(
                         (c) =>
                           `<option value="${c}" ${c === initialCpus ? "selected" : ""}>${c} ${c === 1 ? "CPU" : "CPUs"}</option>`
+                      )
+                      .join("")}
+                  </select>
+                </div>
+                <div class="field" id="new-disk-wrap" title="Sparse ext4 OS overlay size (only written blocks use real host space)">
+                  <label for="new-disk">OS Disk (Sparse)</label>
+                  <select id="new-disk" class="input">
+                    ${diskOptions
+                      .map(
+                        (g) =>
+                          `<option value="${g}" ${g === initialDiskGiB ? "selected" : ""}>${g} GiB</option>`
                       )
                       .join("")}
                   </select>
@@ -1513,7 +1768,10 @@ function renderModal(): void {
       if (srvOnly) srvOnly.style.display = chosenCompute === "browser" ? "none" : "block";
       const brwOnly = document.getElementById("new-browser-only-opts");
       if (brwOnly) brwOnly.style.display = chosenCompute === "browser" ? "block" : "none";
+      const diskSel = document.getElementById("new-disk") as HTMLSelectElement | null;
+      if (diskSel) diskSel.disabled = chosenCompute === "browser";
     };
+    syncRuntimeVisibility();
 
     const applyTemplateSelection = (tpl: TemplateView, cardEl?: HTMLElement | null) => {
       chosenTemplateId = tpl.id;
@@ -1531,6 +1789,15 @@ function renderModal(): void {
       if (cpuSel) {
         const targetCpu = cpuOptions.find((c) => c >= tpl.cpus) ?? cpuOptions[cpuOptions.length - 1];
         if (targetCpu) cpuSel.value = String(targetCpu);
+      }
+      const diskSel = document.getElementById("new-disk") as HTMLSelectElement | null;
+      if (diskSel) {
+        const tplDisk = tpl.diskSizeGiB ?? minDiskGiB;
+        const targetDisk = diskOptions.find((g) => g >= tplDisk) ?? diskOptions[diskOptions.length - 1];
+        if (targetDisk) diskSel.value = String(targetDisk);
+        Array.from(diskSel.options).forEach((opt) => {
+          opt.disabled = Number(opt.value) < tplDisk;
+        });
       }
       (document.getElementById("new-desktop") as HTMLInputElement).checked = tpl.desktop;
       (document.getElementById("new-desktop-size") as HTMLSelectElement).value = tpl.desktopSize;
@@ -1561,6 +1828,12 @@ function renderModal(): void {
       if (panelTpl) panelTpl.style.display = mode === "template" ? "block" : "none";
       if (mode === "base") {
         chosenTemplateId = null;
+        const diskSel = document.getElementById("new-disk") as HTMLSelectElement | null;
+        if (diskSel) {
+          Array.from(diskSel.options).forEach((opt) => {
+            opt.disabled = false;
+          });
+        }
         layer!.querySelectorAll<HTMLButtonElement>(".base-distro-card").forEach((c) => {
           c.classList.toggle("selected", c.dataset.distro === chosenDistro);
         });
@@ -1659,6 +1932,10 @@ function renderModal(): void {
       const name = (document.getElementById("new-name") as HTMLInputElement).value.trim();
       const memoryMiB = Number((document.getElementById("new-mem") as HTMLSelectElement).value);
       const cpus = Number((document.getElementById("new-cpus") as HTMLSelectElement).value);
+      const diskSizeGiB =
+        chosenCompute === "server"
+          ? Number((document.getElementById("new-disk") as HTMLSelectElement)?.value || defaultDiskGiB)
+          : undefined;
       const desktop = (document.getElementById("new-desktop") as HTMLInputElement).checked;
       const desktopSize = (document.getElementById("new-desktop-size") as HTMLSelectElement).value as DesktopSizePreset;
       const browserGpu = (document.getElementById("new-browser-gpu") as HTMLInputElement).checked;
@@ -1700,6 +1977,7 @@ function renderModal(): void {
           browserBluetooth,
           memoryMiB,
           cpus,
+          ...(diskSizeGiB ? { diskSizeGiB } : {}),
           network,
           sharedMount,
           allowGuestShare,
@@ -2028,6 +2306,13 @@ function renderModal(): void {
     const cpuOptions = [1, 2, 4].filter((c) => c <= limits.maxCpusPerInstance);
     if (!cpuOptions.includes(inst.cpus)) cpuOptions.push(inst.cpus);
     cpuOptions.sort((a, b) => a - b);
+    const maxDiskGiB = limits.maxDiskGiB ?? 32;
+    const currentDiskGiB = inst.diskSizeGiB ?? 4;
+    const growDiskOptions = [4, 8, 16, 32, 64, 128, 256].filter((g) => g > currentDiskGiB && g <= maxDiskGiB);
+    if (maxDiskGiB > currentDiskGiB && !growDiskOptions.includes(maxDiskGiB)) {
+      growDiskOptions.push(maxDiskGiB);
+      growDiskOptions.sort((a, b) => a - b);
+    }
 
     layer.innerHTML = `
       <div class="modal-backdrop" id="modal-backdrop">
@@ -2094,6 +2379,41 @@ function renderModal(): void {
                   </select>
                 </div>
               </div>
+              ${
+                inst.computeMode !== "browser"
+                  ? `<div class="disk-expand-box" id="edit-disk-box">
+                      <div class="disk-expand-head">
+                        <span>💾 OS Overlay Disk (<code>kwdata.img</code>)</span>
+                        <span class="disk-expand-meta">${currentDiskGiB} GiB logical · ${formatBytes(inst.diskUsageBytes)} used</span>
+                      </div>
+                      ${
+                        growDiskOptions.length > 0
+                          ? `<div class="disk-expand-controls">
+                              <select id="edit-expand-disk" class="input" ${inst.status !== "stopped" ? "disabled" : ""}>
+                                ${growDiskOptions.map((g) => `<option value="${g}">Expand to ${g} GiB</option>`).join("")}
+                              </select>
+                              <button type="button" class="btn btn-sm" id="btn-expand-disk" ${inst.status !== "stopped" ? "disabled" : ""} title="${inst.status !== "stopped" ? "Stop the instance first to expand its OS disk" : "Grow sparse ext4 OS overlay (grow-only, preserves data)"}">
+                                ⤢ Expand OS Disk
+                              </button>
+                            </div>
+                            ${
+                              inst.status !== "stopped"
+                                ? `<div class="disk-expand-hint">Stop this instance first to expand its OS overlay disk safely.</div>`
+                                : `<div class="disk-expand-hint">Grow-only sparse ext4 expansion (<code>truncate</code> + <code>e2fsck</code> + <code>resize2fs</code>). Only written blocks consume host storage.</div>`
+                            }
+                            ${
+                              inst.snapshotCount > 0
+                                ? `<label class="checkbox-row disk-expand-warn" style="margin:6px 0 0;">
+                                    <input type="checkbox" id="edit-expand-clear-snaps" ${inst.status !== "stopped" ? "disabled" : ""} />
+                                    <span>⚠️ ${inst.snapshotCount} live snapshot${inst.snapshotCount === 1 ? "" : "s"} captured at ${currentDiskGiB} GiB — remove them on expand (restoring an older snapshot reverts disk size).</span>
+                                  </label>`
+                                : ""
+                            }`
+                          : `<div class="disk-expand-hint">Already at maximum server disk limit (${maxDiskGiB} GiB). Store large files in <code>/work</code> or <code>/shared</code> (unlimited).</div>`
+                      }
+                    </div>`
+                  : ""
+              }
               <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin:4px 0 8px;flex-wrap:wrap;">
                 <label class="checkbox-row" style="margin:0;">
                   <input type="checkbox" id="edit-desktop" ${inst.desktop ? "checked" : ""} />
@@ -2334,6 +2654,41 @@ function renderModal(): void {
         toast(`Copied Mesh DNS: ${inst.meshHostname}`, "success");
       } catch {
         (document.getElementById("settings-mesh-host") as HTMLInputElement)?.select();
+      }
+    });
+    layer.querySelector("#btn-expand-disk")?.addEventListener("click", async () => {
+      const sel = document.getElementById("edit-expand-disk") as HTMLSelectElement | null;
+      const btn = document.getElementById("btn-expand-disk") as HTMLButtonElement | null;
+      const clearSnapsCb = document.getElementById("edit-expand-clear-snaps") as HTMLInputElement | null;
+      if (!sel || !btn) return;
+      const targetGiB = Number(sel.value);
+      const clearSnapshots = Boolean(clearSnapsCb?.checked);
+      if (
+        !window.confirm(
+          `Expand "${inst.name}" OS overlay disk from ${currentDiskGiB} GiB to ${targetGiB} GiB?` +
+            (clearSnapshots ? `\n\nThis will also remove ${inst.snapshotCount} existing live snapshot(s).` : "")
+        )
+      ) {
+        return;
+      }
+      btn.disabled = true;
+      btn.textContent = "Expanding...";
+      try {
+        const res = await api.resizeInstanceDisk(inst.id, targetGiB, clearSnapshots);
+        await refreshInstances(false);
+        renderModal();
+        toast(
+          `Expanded "${inst.name}" OS disk to ${res.diskSizeGiB} GiB` +
+            (res.snapshotsCleared > 0 ? ` (${res.snapshotsCleared} snapshot(s) cleared)` : ""),
+          "success"
+        );
+        if (res.snapshotWarning) {
+          toast(res.snapshotWarning, "info");
+        }
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), "error");
+        btn.disabled = false;
+        btn.textContent = "⤢ Expand OS Disk";
       }
     });
     layer.querySelector("#btn-ts-clear-key")?.addEventListener("click", () => {
@@ -3069,7 +3424,7 @@ function renderModal(): void {
                     </div>
                     ${t.description ? `<div class="template-row-desc">${escapeHtml(t.description)}</div>` : ""}
                     <div class="template-row-meta">
-                      <code>${escapeHtml(t.id)}</code> · ${t.memoryMiB} MiB · ${t.cpus} vCPU${t.startupCommand ? ` · ⚡ <code>${escapeHtml(t.startupCommand.slice(0, 48))}</code>` : ""}
+                      <code>${escapeHtml(t.id)}</code> · ${t.memoryMiB} MiB · ${t.cpus} vCPU · ${t.diskSizeGiB ?? 4} GiB disk${t.startupCommand ? ` · ⚡ <code>${escapeHtml(t.startupCommand.slice(0, 48))}</code>` : ""}
                     </div>
                   </div>
                   <div class="template-row-actions">
@@ -3100,6 +3455,14 @@ function renderModal(): void {
            <pre class="build-log" id="tpl-build-log">${escapeHtml(activeJob.log)}</pre>
          </div>`
       : "";
+
+    const bpMinDisk = state.limits?.minDiskGiB ?? 4;
+    const bpMaxDisk = state.limits?.maxDiskGiB ?? 32;
+    const bpDefaultDisk = state.limits?.defaultDiskGiB ?? 4;
+    const bpDiskOptions = [4, 8, 16, 32, 64, 128, 256].filter((g) => g >= bpMinDisk && g <= bpMaxDisk);
+    if (!bpDiskOptions.includes(bpDefaultDisk)) bpDiskOptions.push(bpDefaultDisk);
+    if (!bpDiskOptions.includes(bpMaxDisk)) bpDiskOptions.push(bpMaxDisk);
+    bpDiskOptions.sort((a, b) => a - b);
 
     layer.innerHTML = `
       <div class="modal-backdrop" id="modal-backdrop">
@@ -3135,7 +3498,7 @@ function renderModal(): void {
                   ).join("")}
                 </div>
                 <form id="blueprint-build-form">
-                  <div class="form-grid-2-narrow">
+                  <div class="form-grid-3">
                     <div class="field" style="margin-bottom:8px;">
                       <label for="bp-name">Template Name</label>
                       <input id="bp-name" class="input" type="text" required maxlength="48" placeholder="e.g. agent-base" />
@@ -3146,6 +3509,14 @@ function renderModal(): void {
                         <option value="alpine" selected>Alpine Linux</option>
                         <option value="debian">Debian 13</option>
                         <option value="base">BusyBox Base</option>
+                      </select>
+                    </div>
+                    <div class="field" style="margin-bottom:8px;" title="Sparse ext4 OS overlay size for this golden template">
+                      <label for="bp-disk">OS Disk (Sparse)</label>
+                      <select id="bp-disk" class="input">
+                        ${bpDiskOptions
+                          .map((g) => `<option value="${g}" ${g === bpDefaultDisk ? "selected" : ""}>${g} GiB</option>`)
+                          .join("")}
                       </select>
                     </div>
                   </div>
@@ -3193,6 +3564,7 @@ function renderModal(): void {
     let editingTemplateId: string | null = null;
     const bpNameEl = document.getElementById("bp-name") as HTMLInputElement;
     const bpDistroEl = document.getElementById("bp-distro") as HTMLSelectElement;
+    const bpDiskEl = document.getElementById("bp-disk") as HTMLSelectElement;
     const bpDescEl = document.getElementById("bp-desc") as HTMLInputElement;
     const bpRecipeEl = document.getElementById("bp-recipe") as HTMLTextAreaElement;
     const bpStartupEl = document.getElementById("bp-startup") as HTMLInputElement;
@@ -3289,6 +3661,9 @@ function renderModal(): void {
         bpNameEl.disabled = true;
         bpDistroEl.value = tpl.distro;
         bpDistroEl.disabled = true;
+        const tplDisk = tpl.diskSizeGiB ?? bpDefaultDisk;
+        const targetDisk = bpDiskOptions.find((g) => g >= tplDisk) ?? bpDiskOptions[bpDiskOptions.length - 1];
+        if (targetDisk) bpDiskEl.value = String(targetDisk);
         bpDescEl.value = tpl.description || "";
         bpRecipeEl.value = tpl.recipe || "";
         bpStartupEl.value = tpl.startupCommand || "";
@@ -3306,6 +3681,7 @@ function renderModal(): void {
       e.preventDefault();
       const name = bpNameEl.value.trim();
       const distro = bpDistroEl.value as DistroId;
+      const diskSizeGiB = Number(bpDiskEl.value) || bpDefaultDisk;
       const description = bpDescEl.value.trim();
       const recipe = bpRecipeEl.value.trim();
       const startupCommand = bpStartupEl.value.trim();
@@ -3316,13 +3692,14 @@ function renderModal(): void {
       try {
         if (editingTemplateId) {
           await api.updateTemplate(editingTemplateId, { description, startupCommand, keepAlive, shared });
-          const { job } = await api.rebuildTemplate(editingTemplateId, { recipe });
+          const { job } = await api.rebuildTemplate(editingTemplateId, { recipe, diskSizeGiB });
           state.activeBuildJob = job;
         } else {
           const { job } = await api.buildTemplate({
             name,
             description,
             distro,
+            diskSizeGiB,
             recipe,
             startupCommand,
             keepAlive,
@@ -4084,7 +4461,7 @@ function renderModal(): void {
 function ensureWorkspaceShell(): void {
   if (document.getElementById("workspace-root")) return;
   rootEl.innerHTML = `
-    <div class="workspace" id="workspace-root">
+    <div class="workspace ${state.sidebarCollapsed ? "sidebar-collapsed" : ""}" id="workspace-root">
       <div class="mobile-drawer-backdrop" id="mobile-drawer-backdrop"></div>
       <aside class="sidebar" id="sidebar">
         <div class="sidebar-header">
@@ -4093,8 +4470,9 @@ function ensureWorkspaceShell(): void {
             <div class="brand-title" style="font-size:16px;">Kernbox</div>
           </div>
           <div style="display:flex;gap:5px;align-items:center;">
-            <button class="btn btn-primary btn-sm" id="btn-new-instance">+ New</button>
-            <button class="btn-ghost btn-sm mobile-only" id="btn-close-sidebar" title="Close menu">✕</button>
+            <button class="btn btn-primary btn-sm" id="btn-new-instance" title="Create a new Linux instance">+ New</button>
+            <button class="btn-ghost btn-sm desktop-only" id="btn-collapse-sidebar" title="Collapse sidebar (Ctrl+Shift+B)" aria-label="Collapse sidebar">◧</button>
+            <button class="btn-ghost btn-sm mobile-only" id="btn-close-sidebar" title="Close menu" aria-label="Close menu">✕</button>
           </div>
         </div>
         <div class="sidebar-section-title">
@@ -4104,8 +4482,15 @@ function ensureWorkspaceShell(): void {
             <button class="sidebar-mini-btn" id="btn-import-instance" title="Import .kernbox.tar.gz">⬆ Import</button>
           </div>
         </div>
-        <div class="sidebar-filter-wrap" id="sidebar-filter-wrap" style="display:none;">
-          <input id="sidebar-filter-input" class="sidebar-filter-input" type="search" placeholder="Filter instances..." autocomplete="off" />
+        <div class="sidebar-controls-wrap" id="sidebar-controls-wrap" style="display:none;">
+          <input id="sidebar-filter-input" class="sidebar-filter-input" type="search" placeholder="Filter instances..." autocomplete="off" style="display:none;" />
+          <select id="sidebar-sort-select" class="sidebar-sort-select" title="Sort or reorder instances" aria-label="Sort instances">
+            <option value="custom" ${state.sidebarSort === "custom" ? "selected" : ""}>↕ Custom</option>
+            <option value="name" ${state.sidebarSort === "name" ? "selected" : ""}>A–Z Name</option>
+            <option value="uptime" ${state.sidebarSort === "uptime" ? "selected" : ""}>⏱ Uptime</option>
+            <option value="status" ${state.sidebarSort === "status" ? "selected" : ""}>● Running</option>
+            <option value="created" ${state.sidebarSort === "created" ? "selected" : ""}>✦ Newest</option>
+          </select>
         </div>
         <div class="instance-list" id="instance-list"></div>
         <div class="sidebar-footer" id="sidebar-footer"></div>
@@ -4117,9 +4502,9 @@ function ensureWorkspaceShell(): void {
           <div class="terminal-stage" id="terminal-stage">
             <div id="search-bar" class="search-bar" style="display:none;">
               <input id="search-input" class="input" type="text" placeholder="Search terminal..." />
-              <button class="btn btn-sm" id="search-prev">↑</button>
-              <button class="btn btn-sm" id="search-next">↓</button>
-              <button class="btn-ghost btn-sm" id="search-close">✕</button>
+              <button class="btn btn-sm" id="search-prev" title="Previous match (Shift+Enter)" aria-label="Previous match">↑</button>
+              <button class="btn btn-sm" id="search-next" title="Next match (Enter)" aria-label="Next match">↓</button>
+              <button class="btn-ghost btn-sm" id="search-close" title="Close search (Esc)" aria-label="Close search">✕</button>
             </div>
             <div class="xterm-host" id="xterm-host"></div>
             <div class="desktop-host" id="desktop-host"></div>
@@ -4160,6 +4545,9 @@ function ensureWorkspaceShell(): void {
     state.modal = "create";
     renderModal();
   });
+  document.getElementById("btn-collapse-sidebar")!.addEventListener("click", () => {
+    setSidebarCollapsed(true);
+  });
   document.getElementById("btn-import-instance")!.addEventListener("click", () => {
     setSidebarOpen(false);
     state.modal = "import";
@@ -4169,6 +4557,13 @@ function ensureWorkspaceShell(): void {
   const filterInput = document.getElementById("sidebar-filter-input") as HTMLInputElement;
   filterInput.addEventListener("input", () => {
     state.sidebarFilter = filterInput.value;
+    renderApp(false);
+  });
+
+  const sortSelect = document.getElementById("sidebar-sort-select") as HTMLSelectElement;
+  sortSelect.addEventListener("change", () => {
+    state.sidebarSort = sortSelect.value as SidebarSortMode;
+    localStorage.setItem("kernbox:sidebarSort", state.sidebarSort);
     renderApp(false);
   });
 
@@ -4331,17 +4726,28 @@ function renderApp(connectIfRunning: boolean): void {
     ? `${state.instances.length}/${state.limits.maxInstancesPerUser} · ${runningCount} on`
     : `${state.instances.length}`;
 
-  // Show quick search filter when user has 3+ instances
-  const filterWrap = document.getElementById("sidebar-filter-wrap");
-  if (filterWrap) {
-    filterWrap.style.display = state.instances.length >= 3 ? "block" : "none";
+  // Show sort selector at 2+ instances and quick search filter at 3+ instances
+  const controlsWrap = document.getElementById("sidebar-controls-wrap");
+  const filterInputEl = document.getElementById("sidebar-filter-input") as HTMLInputElement | null;
+  const sortSelectEl = document.getElementById("sidebar-sort-select") as HTMLSelectElement | null;
+  if (controlsWrap) {
+    controlsWrap.style.display = state.instances.length >= 2 ? "flex" : "none";
   }
+  if (filterInputEl) {
+    filterInputEl.style.display = state.instances.length >= 3 ? "block" : "none";
+  }
+  if (sortSelectEl && sortSelectEl.value !== state.sidebarSort) {
+    sortSelectEl.value = state.sidebarSort;
+  }
+
+  const sortedInstances = sortInstancesForSidebar(effectiveInstances);
   const needle = state.sidebarFilter.trim().toLowerCase();
   const visibleInstances = needle
-    ? effectiveInstances.filter(
+    ? sortedInstances.filter(
         (i) => i.name.toLowerCase().includes(needle) || i.id.toLowerCase().includes(needle) || i.distro.includes(needle)
       )
-    : effectiveInstances;
+    : sortedInstances;
+  const canDragReorder = state.sidebarSort === "custom" && !needle && visibleInstances.length >= 2;
 
   // Sidebar instance list
   const listEl = document.getElementById("instance-list")!;
@@ -4363,22 +4769,23 @@ function renderApp(connectIfRunning: boolean): void {
             ? `<span class="compute-pill browser" title="Runs locally in your browser (0% server load)">💻 Local</span>`
             : "";
         return `
-          <div class="instance-item ${active ? "active" : ""}" role="button" tabindex="0" data-select-id="${escapeHtml(inst.id)}">
+          <div class="instance-item ${active ? "active" : ""}" role="button" tabindex="0" data-select-id="${escapeHtml(inst.id)}" ${canDragReorder ? 'draggable="true"' : ""}>
             <div class="instance-item-top">
-              <span class="status-dot ${inst.status}"></span>
+              ${canDragReorder ? `<span class="instance-drag-handle" title="Drag to reorder" aria-hidden="true">⋮⋮</span>` : ""}
+              <span class="status-dot ${inst.status}" title="Status: ${statusLabel(inst.status)}"></span>
               <span class="instance-name">${escapeHtml(inst.name)}</span>
               ${computeBadge}
-              <span class="badge badge-${inst.distro}">${inst.distro}</span>
+              <span class="badge badge-${inst.distro}" title="Base distro: ${escapeHtml(inst.distro)}">${inst.distro}</span>
             </div>
             <div class="instance-id-row">
               <code class="instance-id-text" title="Instance ID: ${escapeHtml(inst.id)}">${escapeHtml(inst.id)}</code>
               <button type="button" class="instance-id-copy" data-copy-id="${escapeHtml(inst.id)}" title="Copy instance ID">Copy</button>
             </div>
             <div class="instance-meta-row">
-              <span>${inst.memoryMiB} MiB</span>
+              <span title="Allocated RAM">${inst.memoryMiB} MiB</span>
               <span>·</span>
-              <span>${inst.computeMode === "browser" ? "OPFS/IDB" : totalDisk}</span>
-              ${inst.stats ? `<span>·</span><span>${formatUptime(inst.stats.uptimeMs)}</span>` : ""}
+              <span title="${inst.computeMode === "browser" ? "Stored locally in browser OPFS/IndexedDB" : `OS ${formatBytes(inst.diskUsageBytes)} / ${inst.diskSizeGiB ?? 4} GiB · /work ${formatBytes(inst.workUsageBytes)}`}">${inst.computeMode === "browser" ? "OPFS/IDB" : totalDisk}</span>
+              ${inst.stats ? `<span>·</span><span title="Current VM uptime">${formatUptime(inst.stats.uptimeMs)}</span>` : ""}
               ${inst.desktop ? `<span title="Graphical Desktop enabled (/dev/fb0)">🖥️</span>` : ""}
               ${inst.keepAlive ? `<span title="Keep running (idle auto-stop disabled)" style="color:var(--accent);">∞</span>` : ""}
               ${inst.autoStartOnBoot ? `<span title="Auto-starts on app restart" style="color:var(--green);">↻</span>` : ""}
@@ -4388,6 +4795,13 @@ function renderApp(connectIfRunning: boolean): void {
         `;
       })
       .join("");
+
+    let draggedInstanceId: string | null = null;
+    const clearDragMarkers = () => {
+      listEl.querySelectorAll(".drag-over-before, .drag-over-after, .dragging").forEach((n) => {
+        n.classList.remove("drag-over-before", "drag-over-after", "dragging");
+      });
+    };
 
     listEl.querySelectorAll<HTMLElement>("[data-select-id]").forEach((el) => {
       el.addEventListener("click", (e) => {
@@ -4402,6 +4816,47 @@ function renderApp(connectIfRunning: boolean): void {
           void selectInstance(el.dataset.selectId!);
         }
       });
+
+      if (canDragReorder) {
+        el.addEventListener("dragstart", (e) => {
+          draggedInstanceId = el.dataset.selectId || null;
+          el.classList.add("dragging");
+          if (e.dataTransfer && draggedInstanceId) {
+            e.dataTransfer.effectAllowed = "move";
+            e.dataTransfer.setData("text/plain", draggedInstanceId);
+          }
+          hideHoverTooltip();
+        });
+        el.addEventListener("dragover", (e) => {
+          const targetId = el.dataset.selectId;
+          if (!draggedInstanceId || !targetId || draggedInstanceId === targetId) return;
+          e.preventDefault();
+          if (e.dataTransfer) e.dataTransfer.dropEffect = "move";
+          const rect = el.getBoundingClientRect();
+          const after = e.clientY > rect.top + rect.height / 2;
+          el.classList.toggle("drag-over-after", after);
+          el.classList.toggle("drag-over-before", !after);
+        });
+        el.addEventListener("dragleave", () => {
+          el.classList.remove("drag-over-before", "drag-over-after");
+        });
+        el.addEventListener("drop", (e) => {
+          e.preventDefault();
+          const targetId = el.dataset.selectId;
+          const srcId = draggedInstanceId || e.dataTransfer?.getData("text/plain") || null;
+          const rect = el.getBoundingClientRect();
+          const after = e.clientY > rect.top + rect.height / 2;
+          clearDragMarkers();
+          draggedInstanceId = null;
+          if (srcId && targetId && srcId !== targetId) {
+            moveInstanceOrder(srcId, targetId, after);
+          }
+        });
+        el.addEventListener("dragend", () => {
+          clearDragMarkers();
+          draggedInstanceId = null;
+        });
+      }
     });
 
     listEl.querySelectorAll<HTMLButtonElement>("[data-copy-id]").forEach((btn) => {
@@ -4489,16 +4944,22 @@ function renderApp(connectIfRunning: boolean): void {
   const xtermHostEl = document.getElementById("xterm-host")!;
   const filesDrawerEl = document.getElementById("files-drawer")!;
 
+  const expandSidebarBtnHtml = state.sidebarCollapsed
+    ? `<button class="btn btn-sm desktop-only" id="btn-expand-sidebar" title="Expand sidebar (Ctrl+Shift+B)" aria-label="Expand sidebar">◧</button>`
+    : "";
+
   if (!inst) {
     topbarEl.innerHTML = `
       <div class="topbar-left">
-        <button class="btn btn-sm mobile-only" id="btn-open-sidebar" title="Instances">☰</button>
+        ${expandSidebarBtnHtml}
+        <button class="btn btn-sm mobile-only" id="btn-open-sidebar" title="Instances" aria-label="Open instances">☰</button>
         <span class="active-title">Welcome to Kernbox</span>
       </div>
       <div class="topbar-actions">
-        <button class="btn btn-primary btn-sm" id="empty-create-btn">+ Create Playground</button>
+        <button class="btn btn-primary btn-sm" id="empty-create-btn" title="Create a new Linux instance">+ Create Playground</button>
       </div>
     `;
+    document.getElementById("btn-expand-sidebar")?.addEventListener("click", () => setSidebarCollapsed(false));
     document.getElementById("btn-open-sidebar")?.addEventListener("click", () => setSidebarOpen(true));
     document.getElementById("empty-create-btn")?.addEventListener("click", () => {
       state.modal = "create";
@@ -4550,11 +5011,12 @@ function renderApp(connectIfRunning: boolean): void {
 
   topbarEl.innerHTML = `
     <div class="topbar-left">
-      <button class="btn btn-sm mobile-only" id="btn-open-sidebar" title="Switch instance">☰</button>
-      <span class="status-dot ${inst.status}"></span>
+      ${expandSidebarBtnHtml}
+      <button class="btn btn-sm mobile-only" id="btn-open-sidebar" title="Switch instance" aria-label="Switch instance">☰</button>
+      <span class="status-dot ${inst.status}" title="Status: ${statusLabel(inst.status)}"></span>
       <span class="active-title" title="${escapeHtml(inst.name)}">${escapeHtml(inst.name)}</span>
-      <span class="badge badge-${inst.distro}">${inst.distro}</span>
-      <span class="topbar-meta" title="OS ${formatBytes(inst.diskUsageBytes)} · /work ${formatBytes(inst.workUsageBytes)}${inst.stats ? ` · JIT ${inst.stats.jitCompiled}` : ""}">${escapeHtml(metaSummaryParts.join(" · "))}</span>
+      <span class="badge badge-${inst.distro}" title="Base distro: ${escapeHtml(inst.distro)}">${inst.distro}</span>
+      <span class="topbar-meta" title="OS ${formatBytes(inst.diskUsageBytes)} / ${inst.diskSizeGiB ?? 4} GiB · /work ${formatBytes(inst.workUsageBytes)}${inst.stats ? ` · JIT ${inst.stats.jitCompiled}` : ""}">${escapeHtml(metaSummaryParts.join(" · "))}</span>
       <div class="topbar-flags">
         ${
           inst.computeMode === "browser"
@@ -4605,8 +5067,8 @@ function renderApp(connectIfRunning: boolean): void {
     <div class="topbar-actions">
       ${
         isRunning
-          ? `<button class="btn btn-sm" id="act-stop" ${isBusy ? "disabled" : ""}>Stop</button>`
-          : `<button class="btn btn-primary btn-sm" id="act-start" ${isBusy ? "disabled" : ""}>Start</button>`
+          ? `<button class="btn btn-sm" id="act-stop" title="Stop instance cleanly (persists OS &amp; /work)" ${isBusy ? "disabled" : ""}>Stop</button>`
+          : `<button class="btn btn-primary btn-sm" id="act-start" title="Boot this instance" ${isBusy ? "disabled" : ""}>Start</button>`
       }
       ${
         inst.computeMode === "browser" && isRunning
@@ -4618,22 +5080,22 @@ function renderApp(connectIfRunning: boolean): void {
           ? `<button class="btn btn-sm desktop-only" id="act-hardware" title="Attach Serial, USB, or Bluetooth LE hardware">🔌 HW</button>`
           : ""
       }
-      <button class="btn btn-sm ${state.filesOpen ? "is-active" : ""}" id="act-files">/work</button>
+      <button class="btn btn-sm ${state.filesOpen ? "is-active" : ""}" id="act-files" title="Toggle /work file browser &amp; inline editor">/work</button>
       ${
         inst.computeMode !== "browser"
           ? `<button class="btn btn-sm desktop-only" id="act-preview" title="Preview or publicly share a guest HTTP/WebSocket port">Preview${inst.publicShareCount > 0 ? ` · ${inst.publicShareCount}` : ""}</button>`
           : ""
       }
-      <button class="btn btn-sm desktop-only" id="act-snippets" title="Quick Snippets">⚡</button>
+      <button class="btn btn-sm desktop-only" id="act-snippets" title="Quick Snippets" aria-label="Quick Snippets">⚡</button>
       <div class="more-menu-wrap desktop-only">
-        <button class="btn btn-sm ${state.moreMenuOpen ? "is-active" : ""}" id="act-desktop-more" title="Instance actions & settings">⋯</button>
+        <button class="btn btn-sm ${state.moreMenuOpen ? "is-active" : ""}" id="act-desktop-more" title="Instance actions &amp; settings" aria-label="More actions">⋯</button>
         ${
           state.moreMenuOpen
             ? `<div class="dropdown-menu" id="desktop-more-menu">
                  ${isRunning ? `<button class="dropdown-item" id="dm-restart" ${isBusy ? "disabled" : ""}><span>↻ Restart Instance</span></button>` : ""}
                  <button class="dropdown-item" id="dm-snapshots"><span>📸 ${inst.computeMode === "browser" ? "Local Checkpoint" : "Snapshots"}</span>${inst.computeMode === "browser" ? `<span class="dropdown-hint">${browserVms.getLocalSnapshotMeta(inst.id) ? "Saved" : "OPFS/IDB"}</span>` : inst.snapshotCount > 0 ? `<span class="dropdown-hint">${inst.snapshotCount}</span>` : `<span class="dropdown-hint">RAM+Disk</span>`}</button>
                  ${inst.computeMode === "browser" ? `<button class="dropdown-item" id="dm-hardware"><span>🔌 Hardware Devices</span><span class="dropdown-hint">Serial/USB/BLE</span></button>` : ""}
-                 <button class="dropdown-item" id="dm-settings" ${isBusy ? "disabled" : ""}><span>⚙ Settings</span><span class="dropdown-hint">RAM / Boot</span></button>
+                 <button class="dropdown-item" id="dm-settings" ${isBusy ? "disabled" : ""}><span>⚙ Settings</span><span class="dropdown-hint">RAM / Disk / Boot</span></button>
                  <button class="dropdown-item" id="dm-secrets"><span>🔑 Instance Secrets</span>${inst.secretCount > 0 ? `<span class="dropdown-hint">${inst.secretCount}</span>` : ""}</button>
                  <div class="dropdown-sep"></div>
                  <button class="dropdown-item" id="dm-save-template" ${isBusy ? "disabled" : ""}><span>📦 Save as Template</span><span class="dropdown-hint">Golden</span></button>
@@ -4646,10 +5108,11 @@ function renderApp(connectIfRunning: boolean): void {
             : ""
         }
       </div>
-      <button class="btn btn-sm mobile-only" id="act-mobile-more" title="More actions">⋯</button>
+      <button class="btn btn-sm mobile-only" id="act-mobile-more" title="More actions" aria-label="More actions">⋯</button>
     </div>
   `;
 
+  document.getElementById("btn-expand-sidebar")?.addEventListener("click", () => setSidebarCollapsed(false));
   document.getElementById("btn-open-sidebar")?.addEventListener("click", () => setSidebarOpen(true));
   document.getElementById("act-mobile-more")?.addEventListener("click", () => {
     state.modal = "mobile-actions";
@@ -5107,6 +5570,7 @@ function setupMobileViewportAndPwa(): void {
 
 async function init(): Promise<void> {
   setupMobileViewportAndPwa();
+  setupHoverTooltips();
   window.addEventListener("beforeunload", (e) => {
     if (browserVms.hasActiveOrDirtyVms()) {
       browserVms.flushAllDirtyWorkBestEffort();
@@ -5124,6 +5588,13 @@ async function init(): Promise<void> {
     }
   });
   document.addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.shiftKey && (e.key === "B" || e.key === "b")) {
+      if (!isMobileViewport() && state.auth?.authenticated && !state.modal) {
+        e.preventDefault();
+        setSidebarCollapsed(!state.sidebarCollapsed);
+        return;
+      }
+    }
     if (e.key !== "Escape") return;
     if (state.modal) {
       e.preventDefault();
