@@ -1547,6 +1547,59 @@
       "creationDate": "Mon, 14 Dec 2026 11:17:00 GMT",
       "ts": "Mon, 14 Dec 2026 11:17:00 GMT",
       "publishState": "published"
+    },
+    "0.17.0": {
+      "manifest": {
+        "id": "org.kernbox.cloudronapp",
+        "title": "Kernbox",
+        "author": "Kernbox Contributors",
+        "tagline": "Multi-user personal Linux playgrounds powered by unkernel",
+        "description": "**Kernbox** gives every Cloudron user their own personal Linux playgrounds — booting real Alpine Linux, Debian 13, or BusyBox environments in under a second inside an isolated WebAssembly Linux 7.x kernel powered by [unkernel](https://github.com/pithings/unkernel).\n\n### Highlights\n\n- **Custom Alias Domains & Automatic Wildcard Subdomain Routing (`multiDomain: true`)**: Attach Cloudron Alias domains (e.g. `zeronet.yourdomain.com`) or a wildcard alias (`*.apps.yourdomain.com`, auto-detected via `CLOUDRON_ALIAS_DOMAINS`) to route any guest TCP port directly at root `/` over HTTP + WebSockets **without** `CSP: sandbox` — ideal for **ZeroNetX + Tor**, Grafana, code-server, JupyterLab, Next.js & OpenTerminal with strict origin/cookie isolation.\n- **Built-In `🧅 ZeroNetX + Tor (Debian)` Blueprint Preset & P2P/Tor Stream Scaling**: One-click Debian 13 Blueprint Builder recipe for ZeroNetX + Tor hidden services with persistent `/work` storage and configurable `WISP_MAX_STREAMS` (default `256`).\n- **Configurable & Expandable Sparse OS Disks (`kwdata.img`) & Guest Swap (`zram`/`zswap`)**: Choose OS overlay disk sizes (`4–32 GiB` default, up to `256 GiB`) and expand stopped instances in-place without data loss.\n- **WebSocket Preview, Auto-Port Detection, In-Guest `kernbox` CLI & Inline `/work` Editor**: Tunnel HTTP & WebSockets over custom domains, `/preview/`, and `/share/`, control the host from inside VMs, and edit `/work` files inline (`Ctrl/Cmd+S`).\n- **Reusable Custom Templates, Hybrid Compute (☁️ Server + 💻 Browser-VM) & 25 MCP Tools**: Save or build golden images from recipes, run locally in the browser with WebGPU/WebSerial/WebUSB/WebBLE, and automate via OpenAPI 3.1 or `/mcp`.",
+        "version": "0.17.0",
+        "healthCheckPath": "/health",
+        "httpPort": 3000,
+        "multiDomain": true,
+        "manifestVersion": 2,
+        "memoryLimit": 2147483648,
+        "minBoxVersion": "10.0.0",
+        "addons": {
+          "localstorage": {},
+          "oidc": {
+            "loginRedirectUri": "/auth/callback",
+            "logoutRedirectUri": "/"
+          }
+        },
+        "tags": [
+          "linux",
+          "terminal",
+          "desktop",
+          "sandbox",
+          "playground",
+          "developer",
+          "wasm",
+          "pwa",
+          "mcp"
+        ],
+        "website": "https://github.com/patattzel/kernbox",
+        "documentationUrl": "https://github.com/patattzel/kernbox#readme",
+        "packageUrl": "https://github.com/patattzel/kernbox",
+        "packagerName": "patattzel",
+        "packagerUrl": "https://github.com/patattzel",
+        "contactEmail": "patattzel@users.noreply.github.com",
+        "iconUrl": "https://raw.githubusercontent.com/patattzel/kernbox/main/logo.png",
+        "mediaLinks": [
+          "https://raw.githubusercontent.com/patattzel/kernbox/main/docs/screenshot.png",
+          "https://raw.githubusercontent.com/patattzel/kernbox/main/docs/screenshot-templates.png",
+          "https://raw.githubusercontent.com/patattzel/kernbox/main/docs/screenshot-mobile.png",
+          "https://raw.githubusercontent.com/patattzel/kernbox/main/docs/screenshot-secrets.png"
+        ],
+        "changelog": "Cloudron `multiDomain: true` support with Custom Alias Domains & Zero-Config Wildcard Subdomain Port Routing (`CLOUDRON_ALIAS_DOMAINS` auto-discovery, 1-click UI alias chips, root `/` HTTP + WebSockets without `CSP: sandbox` for ZeroNetX, Grafana, code-server, Jupyter & Next.js), built-in `🧅 ZeroNetX + Tor (Debian)` Blueprint Builder preset, configurable `WISP_MAX_STREAMS` (default 256), 3 new MCP tools (`kernbox_list_domains`, `kernbox_create_domain`, `kernbox_delete_domain` — 25 tools total), and hardened multi-domain security (`__Host-` cookies, single-use handoff tickets, `/__kernbox_logout`, HSTS stripping, streaming responses, live WebSocket revocation & `CLOUDRON_PROXY_IP` trust-proxy tightening).",
+        "postInstallMessage": "### Welcome to Kernbox\n\n1. Open the app URL and sign in with your **Cloudron account** (OpenID Connect is pre-configured automatically).\n2. Open **📦 Templates** in the sidebar to build a reusable golden image from a `setup.sh` recipe (including the built-in **🧅 ZeroNetX + Tor (Debian)**, Agent Toolkit & Node/Python presets) — bootable on both **☁️ Server** and **💻 Browser-Compute**.\n3. **Custom Domains & Wildcard Previews**: Add custom alias domains (e.g. `zeronet.yourdomain.com`) or a wildcard alias (`*.apps.yourdomain.com`) under **Cloudron → Location → Aliases** to bind any guest port directly at root `/` over HTTP + WebSockets without `CSP: sandbox` (wildcard aliases are detected automatically via `CLOUDRON_ALIAS_DOMAINS`).\n4. Configure OS disk size and compressed RAM swap (`zram`/`zswap`) per instance, or expand existing stopped instances in-place via **Instance Settings → Expand OS Disk**.\n\n### Tuning Quotas & Limits\n\nYou can customize per-user quotas (`MAX_INSTANCES_PER_USER`, `MAX_DOMAINS_PER_USER`, `WISP_MAX_STREAMS`, `PREVIEW_WILDCARD_DOMAIN`, `ALLOWED_CUSTOM_DOMAINS`, `ALLOW_PUBLIC_DOMAIN_ROUTES`), guest RAM/CPU/disk limits, idle auto-stop timeouts, and private network rules by editing `/app/data/env.sh` via the Cloudron File Manager and restarting the app.",
+        "dockerImage": "ghcr.io/patattzel/kernbox:0.17.0"
+      },
+      "creationDate": "Thu, 17 Dec 2026 21:35:00 GMT",
+      "ts": "Thu, 17 Dec 2026 21:35:00 GMT",
+      "publishState": "published"
     }
   }
 }
