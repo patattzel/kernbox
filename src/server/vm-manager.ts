@@ -50,6 +50,7 @@ import {
   sanitizeDiskSizeGiB,
   type DistroManager
 } from "./distro-manager.js";
+import type { DomainRouteStore } from "./domains.js";
 import { sanitizeEgressPolicy } from "./egress-policy.js";
 import { parseProcNetTcpListeningPorts, registerKernboxGuestCli } from "./guest-cli.js";
 import { NetBirdBinaryManager } from "./netbird-binary.js";
@@ -344,6 +345,7 @@ export class VmManager {
   private readonly wisp: SafeWispServer;
   private readonly secrets: SecretVault;
   private readonly shares: PublicShareStore;
+  private readonly domains: DomainRouteStore | null;
   private readonly snapshots: SnapshotStore;
   private readonly templates: TemplateStore;
   private readonly tailscaleCreds: TailscaleCredentialStore;
@@ -369,7 +371,8 @@ export class VmManager {
     netbirdCreds?: NetBirdCredentialStore,
     netbirdBin?: NetBirdBinaryManager,
     snapshots?: SnapshotStore,
-    templates?: TemplateStore
+    templates?: TemplateStore,
+    domains?: DomainRouteStore
   ) {
     this.config = config;
     this.storage = storage;
@@ -377,6 +380,7 @@ export class VmManager {
     this.wisp = wisp;
     this.secrets = secrets;
     this.shares = shares;
+    this.domains = domains ?? null;
     this.snapshots = snapshots ?? new SnapshotStore();
     this.templates = templates ?? new TemplateStore(config.dataDir);
     this.tailscaleCreds = tailscaleCreds ?? new TailscaleCredentialStore(config.dataDir);
@@ -533,6 +537,7 @@ export class VmManager {
       workUsageBytes,
       secretCount,
       publicShareCount: this.shares.countForInstance(meta.userId, meta.id),
+      domainRouteCount: this.domains ? this.domains.countForInstance(meta.userId, meta.id) : 0,
       snapshotCount,
       incompatibleSnapshotCount,
       needsMigration: Boolean(meta.legacySwapDefault) || incompatibleSnapshotCount > 0,
@@ -2194,6 +2199,9 @@ export class VmManager {
     await this.stopInstance(userId, instanceId);
     this.egressPolicies.delete(this.key(userId, instanceId));
     await this.shares.revokeAllForInstance(userId, instanceId);
+    if (this.domains) {
+      await this.domains.deleteAllForInstance(userId, instanceId);
+    }
     await this.secrets.deleteAllInstanceSecrets(userId, instanceId);
     await this.tailscaleCreds.deleteAll(userId, instanceId);
     await this.netbirdCreds.deleteAll(userId, instanceId);

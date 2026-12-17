@@ -177,6 +177,7 @@ export interface InstanceView extends InstanceMeta {
   workUsageBytes: number;
   secretCount: number;
   publicShareCount: number;
+  domainRouteCount: number;
   snapshotCount: number;
   incompatibleSnapshotCount: number;
   needsMigration: boolean;
@@ -200,6 +201,21 @@ export interface PublicShare {
   label: string;
   createdAt: string;
   expiresAt: string | null;
+}
+
+export type DomainRouteAccess = "private" | "public";
+
+export interface DomainRoute {
+  id: string;
+  hostname: string;
+  userId: string;
+  instanceId: string;
+  port: number;
+  access: DomainRouteAccess;
+  preserveHost: boolean;
+  label: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface SecretSummary {

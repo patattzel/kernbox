@@ -58,16 +58,17 @@
 ## Use Cases
 
 - **Personal Dev & Ops Sandbox on Cloudron:** Standard Cloudron containers run unprivileged with a read-only root filesystem. Kernbox gives you full `root` / `sudo`, `apk add` / `apt-get install`, and real Linux 7.x kernel semantics inside a safe, unprivileged Cloudron app.
-- **Self-Hosted Code Sandbox for AI Agents & Automations (REST API + MCP):** Mint scoped Personal Access Tokens (`kbx_...`) and connect Claude, Antigravity, Cursor, n8n, or iOS Shortcuts via the built-in Streamable HTTP MCP server (`/mcp`, **21 tools**) or `POST /api/instances/:id/exec` to build golden images and spin up isolated Linux sandboxes on demand.
-- **Always-On Background Services & Interactive WebSocket Apps:** Enable **Keep running** (`∞`), **Auto-start after restart** (`↻`), and a **Startup Command** to host OpenTerminal, code-server, JupyterLab, Streamlit, Gradio, ttyd, or Vite/Next.js dev servers over full bidirectional WebSocket previews & public shares.
+- **Self-Hosted Code Sandbox for AI Agents & Automations (REST API + MCP):** Mint scoped Personal Access Tokens (`kbx_...`) and connect Claude, Antigravity, Cursor, n8n, or iOS Shortcuts via the built-in Streamable HTTP MCP server (`/mcp`, **25 tools**) or `POST /api/instances/:id/exec` to build golden images and spin up isolated Linux sandboxes on demand.
+- **Always-On Background Services & Interactive WebSocket Apps:** Enable **Keep running** (`∞`), **Auto-start after restart** (`↻`), and a **Startup Command** to host ZeroNetX + Tor, OpenTerminal, code-server, JupyterLab, Streamlit, Gradio, ttyd, or Vite/Next.js dev servers over full bidirectional WebSocket previews, custom root-path domains, or public shares.
 - **Multi-Distro Experimentation & Portable Snapshots:** Keep separate persistent instances side-by-side (`alpine-lab`, `debian-tools`, `scratch-box`), share datasets across your own VMs via `/shared`, capture live Server or Browser checkpoints, or export/import entire environments as compact sparse `.kernbox.tar.gz` archives (excluding secrets).
-- **Web App Prototyping with Auto-Detected Ports & Public Share Links:** Spin up any HTTP or WebSocket server on `127.0.0.1:<port>` inside your VM — Kernbox automatically detects listening ports (`🌐 :PORT`) for 1-click private preview (`/preview/<id>/<port>/`) or revocable, time-limited public URLs (`/share/<token>/`) isolated in a strict `CSP: sandbox`.
+- **Web App Prototyping with Auto-Detected Ports, Custom Domains & Public Share Links:** Spin up any HTTP or WebSocket server on `127.0.0.1:<port>` inside your VM — Kernbox automatically detects listening ports (`🌐 :PORT`) for 1-click private preview (`/preview/<id>/<port>/`), isolated root-path Cloudron Alias domains / wildcard subdomains (`https://<port>-<id>.apps.yourdomain.com/`, no `CSP: sandbox`), or revocable, time-limited public URLs (`/share/<token>/`).
 - **Browser-Local Linux & Hardware Lab (Web Serial, WebUSB, Web Bluetooth LE):** Run custom golden-image templates locally in your browser with instant OPFS/IDB snapshots and pass through real Arduino/ESP32 serial ports (`/dev/ttyACM0`), USB devices, or Bluetooth LE peripherals (`hci0`).
 
 ---
 
 ## Key Features
 
+- **Custom Alias Domains & Automatic Wildcard Subdomain Routing (`multiDomain: true`)**: Attach Cloudron Alias domains (e.g. `zeronet.yourdomain.com`) or a wildcard alias (`*.apps.yourdomain.com` via `PREVIEW_WILDCARD_DOMAIN`) to route any guest TCP port directly at root `/` over HTTP + WebSockets **without** `CSP: sandbox` — enabling root-path apps with iframes and cookies (ZeroNetX + Tor, Grafana, code-server, JupyterLab, Next.js) while strictly isolating them from Kernbox's own origin and OIDC session.
 - **Full WebSocket Upgrade Passthrough on `/preview/` & `/share/`**: Bidirectional raw HTTP Upgrade / WebSocket proxying over vsock (`vm.connect(port)`) lets interactive apps like **OpenTerminal, Vite/Next.js HMR, code-server, JupyterLab, Streamlit, Gradio, and ttyd** work seamlessly through both private previews and public share links — with cookie/auth header stripping and strict origin/sandbox enforcement.
 - **Built-in In-Guest Host CLI (`kernbox`)**: Every Server-VM includes `/run/kw/bin/kernbox` (via `vm.addCommand`) so scripts and AI agents inside the sandbox can interact directly with Kernbox:
   - `kernbox info` — show instance metadata, CPUs, RAM, mesh DNS & `/shared` status
@@ -80,7 +81,7 @@
   - Live `/proc/net/tcp` + `tcp6` scanning (`GET /api/instances/:id/ports`) surfaces active guest servers as 1-click **`🌐 :PORT`** preview & share chips in the top bar and Preview modal.
   - Edit or create scripts, YAML, JSON, Markdown, and `.sh` files directly in `/work` via the built-in modal Code/Text Editor (`GET`/`PUT /api/instances/:id/files/content`) with `Tab` 2-space indent, `Ctrl/Cmd+S` save, unsaved-change protection, and automatic binary-file detection.
 - **Per-User Shared Folder (`/shared`) Across Server-VMs**: Opt-in per instance (`Off`, `Read-Only`, `Read-Write`) to mount a strictly per-user host directory (`/app/data/users/<user>/shared/`) at `/shared` across multiple Server-VMs for sharing caches, datasets, or agent artifacts without exposing files to other Cloudron users.
-- **Reusable Custom Templates & Blueprint Builder (Server + Browser-VM)**: Save any configured instance (`git`, `uv`, Go CLI tools, OpenTerminal, etc.) via **⋯ → 📦 Save as Template** (private or shared across Cloudron users, secrets excluded) or build golden images declaratively from a `setup.sh` recipe with live streaming logs, in-place recipe editing (`✎ Edit`), automatic package-cache cleanup & 1-click rebuilds. Templates also stream cleanly to **💻 Browser-VMs** as cached gzipped `kwsparse` images (`GET /api/templates/:id/disk.kwsparse`).
+- **Reusable Custom Templates & Blueprint Builder (Server + Browser-VM)**: Save any configured instance (`git`, `uv`, Go CLI tools, OpenTerminal, etc.) via **⋯ → 📦 Save as Template** (private or shared across Cloudron users, secrets excluded) or build golden images declaratively from a `setup.sh` recipe with live streaming logs, in-place recipe editing (`✎ Edit`), automatic package-cache cleanup & 1-click rebuilds (including starter presets for Agent Toolkits, Node+Python, and **🧅 ZeroNetX + Tor**). Templates also stream cleanly to **💻 Browser-VMs** as cached gzipped `kwsparse` images (`GET /api/templates/:id/disk.kwsparse`).
 - **Hybrid Compute (☁️ Server + 💻 Browser-VM) with Local Snapshots & Hardware Passthrough**:
   - Run on your Cloudron server (always-on, MCP, REST `/exec`, live VM snapshots, public shares, NetBird, `/shared`) **or** offload 100% of CPU & RAM locally to the user's browser via `unkernel/web`.
   - **Local Browser Live Checkpoints**: Capture & instantly restore Browser-VM RAM + disk state in local OPFS/IndexedDB with detachable PTY survival.
@@ -88,10 +89,10 @@
 - **Live VM Snapshots with Seamless Terminal Survival**: Capture gzip-compressed live RAM + sparse timestamp-preserved `ext4` disk checkpoints (`POST /api/instances/:id/snapshots`) and roll back in ~1–2s — with `detachable` PTY sessions automatically re-attached (`vm.attach()`) so running shells, editors, and dev servers continue seamlessly after restore.
 - **Native Graphical Linux Desktop (`🖥️ Desktop` via `/dev/fb0`)**: Enable a native framebuffer display (`800×600`, `1024×640`, `1280×720`) and 1:1 mouse/keyboard input per instance — rendering at 60 FPS directly from local `SharedArrayBuffer` in Browser-VMs or streaming compressed deflate-raw deltas over WebSocket (`WS /ws/instances/:id/display`) from Server-VMs, with a built-in 1-click Alpine/Debian Xorg + Openbox installer.
 - **Cloudron SSO & Strict Multi-User Isolation**: Uses Cloudron's native `oidc` addon (OpenID Connect with PKCE + RS256 JWKS verification). Every user has their own isolated directory under `/app/data/users/<user>/`.
-- **REST API, `/exec`, OpenAPI 3.1 & Built-in MCP Server (`/mcp`, 21 Tools)**:
+- **REST API, `/exec`, OpenAPI 3.1 & Built-in MCP Server (`/mcp`, 25 Tools)**:
   - Scoped Personal Access Tokens (`kbx_...` with `read`, `exec`, or `full` scopes, stored SHA-256 hashed in `/app/data/tokens.json`, unable to read/modify secrets or mint new tokens).
   - Synchronous `POST /api/instances/:id/exec` with `shell`, `cwd`, `autoStart`, configurable `timeoutMs`, and output truncation caps.
-  - Built-in JSON-RPC 2.0 Streamable HTTP MCP server at `POST /mcp` exposing **21 scope-filtered tools** (including declarative template builds/rebuilds, listening port discovery, `/shared` mounts, snapshots, clones & exec), plus OpenAPI 3.1 spec at `GET /api/openapi.json`.
+  - Built-in JSON-RPC 2.0 Streamable HTTP MCP server at `POST /mcp` exposing **25 scope-filtered tools** (including custom domain routing, declarative template builds/rebuilds, listening port discovery, `/shared` mounts, snapshots, clones & exec), plus OpenAPI 3.1 spec at `GET /api/openapi.json`.
   - Address instances by either their copyable full ID (`devbox-1a2b3c4d`, shown directly in the sidebar & Settings) or their unique box name (`devbox`) across REST API, `/preview`, and MCP.
 - **Always-On, Auto-Boot & Startup Commands**: Per-instance **Keep running** (exempt from idle auto-stop), **Auto-start after Cloudron/app restart**, and an optional **Startup Command** (with 1-click `/work/boot.sh`, **Gitea Runner**, and **☸️ k3s** presets) executed in `/work` inside a dedicated `⚡ Startup` tab.
 - **Sparse Instance Export & Chunked Import (`.kernbox.tar.gz`)**: Stream any instance (`manifest.json`, sparse-encoded `kwdata.img` OS overlay, and `/work`, intentionally excluding secrets & Tailscale credentials) as a compact `.kernbox.tar.gz` archive and re-import it via 4 MiB chunked uploads (Cloudflare 100 MB proxy-safe) with Zip-Slip and symlink escape protection.
@@ -112,17 +113,18 @@
 
 ```
 Browser / Mobile PWA (xterm.js + Inline /work Editor + Local Browser-VM + Hardware Passthrough)
-   OR AI Agents / n8n / curl (Authorization: Bearer kbx_... -> REST API & /mcp [21 tools])
+   OR AI Agents / n8n / curl (Authorization: Bearer kbx_... -> REST API & /mcp [25 tools])
         │  HTTPS + WebSocket (Cloudron OIDC Cookie or Scoped Bearer Token)
         ▼
 Kernbox Node.js >= 24 Server (unprivileged cloudron:cloudron)
-  ├── AuthService         → Cloudron OIDC (PKCE + RS256 JWKS) + Scoped API Tokens
+  ├── Domain Host Router  → Isolated Cloudron Alias & Wildcard Subdomain proxy at / (HTTP + WS, no CSP sandbox)
+  ├── AuthService         → Cloudron OIDC (PKCE + RS256 JWKS, __Host- cookies) + Scoped API Tokens
   ├── SecretVault         → AES-256-GCM + HKDF-SHA256 per-user vault
   ├── Tailscale & NetBird → AES-256-GCM encrypted credentials/identities (tailscale.enc.json / netbird.enc.json)
   ├── Preview & Share     → Full HTTP + WebSocket Upgrade vsock proxy (/preview/ & /share/ CSP sandbox)
   ├── Template Engine     → Declarative Blueprint Builder + cached gzipped kwsparse export for Browser-VMs
   ├── Archive Engine      → Streaming sparse .kernbox.tar.gz export + 4 MiB chunked import
-  ├── MCP & OpenAPI       → Streamable HTTP JSON-RPC 2.0 (/mcp, 21 tools) + /api/openapi.json
+  ├── MCP & OpenAPI       → Streamable HTTP JSON-RPC 2.0 (/mcp, 25 tools) + /api/openapi.json
   ├── VmManager           → 1 SMP WorkerKernel thread per running VM + auto-boot + Tailscale/NetBird
   │     ├── Base distro   → Read-only /app/code/distros/alpine.erofs (shared)
   │     ├── OS overlay    → /app/data/users/<uid>/instances/<id>/kwdata.img
@@ -179,7 +181,7 @@ cloudron install --location kernbox.yourdomain.com
 > **Optional: Pre-bundle Debian too**
 > By default, the Docker build pre-bundles Alpine (~4 MB) into `/app/code/distros` so Alpine boots instantly offline, while Debian (~78 MB) downloads on first use into `/app/data/cache/distros`. To bake both into the image:
 > ```bash
-> docker build --build-arg PREFETCH_DISTROS="alpine debian" -t ghcr.io/<your-user>/kernbox:0.16.0 .
+> docker build --build-arg PREFETCH_DISTROS="alpine debian" -t ghcr.io/<your-user>/kernbox:0.17.0 .
 > ```
 
 ### Configuration on Cloudron
@@ -200,6 +202,11 @@ On first boot, `start.sh` creates `/app/data/env.sh`. Edit it via the Cloudron F
 | `MAX_IMPORT_MB` | `500` | Maximum `.kernbox.tar.gz` instance archive import size (MiB) |
 | `MAX_SNAPSHOTS_PER_INSTANCE` | `8` | Maximum saved live RAM+disk snapshots (checkpoints) per instance |
 | `ALLOW_PRIVATE_NETWORK` | `false` | Allow guests to connect to RFC1918/loopback IPs (keep `false` on multi-user servers!) |
+| `WISP_MAX_STREAMS` | `256` | Maximum concurrent outbound TCP/UDP streams per VM through the Wisp relay (increase for P2P/Tor) |
+| `PREVIEW_WILDCARD_DOMAIN` | *(auto)* | Base domain for automatic private root-path URLs (`https://<port>-<id>.<wildcard>/`). Auto-detected from Cloudron's `CLOUDRON_ALIAS_DOMAINS` when a `*.apps.yourdomain.com` alias is added; set explicitly to override or set to `off` to disable |
+| `ALLOWED_CUSTOM_DOMAINS` | *(empty)* | Optional comma-separated allowlist of exact domains or wildcards (e.g. `zeronet.yourdomain.com,*.apps.yourdomain.com`) |
+| `MAX_DOMAINS_PER_USER` | `5` | Maximum explicit custom domain routes per user (`0` disables custom domain binding) |
+| `ALLOW_PUBLIC_DOMAIN_ROUTES` | `true` | Allow users to set `public` (no-login) access on custom domain routes (`false` enforces private owner-only auth) |
 | `SECRETS_MASTER_KEY` | *(auto)* | Optional 64-char hex master key for AES-256-GCM Secret Vault (defaults to `/app/data/.secrets-master-key`) |
 
 ---
@@ -334,8 +341,8 @@ npm test
 - **Read-Only Root Filesystem**: All runtime writes go strictly to `DATA_DIR` (`/app/data`) and `/tmp`.
 - **Non-Root Container Process**: `start.sh` drops privileges via `gosu cloudron:cloudron` before launching Node.js.
 - **Per-User Isolation, Scoped Tokens & Encrypted Credentials**: Every API route, file operation, secret vault entry, inter-VM mesh route (`*.kernbox.local`), port preview, MCP call, and WebSocket upgrade enforces authentication and strict per-user scoping with symlink-aware path traversal checks. API tokens are stored SHA-256 hashed and cannot read/modify secrets or mint new tokens; secrets, Tailscale credentials (`tailscale.enc.json`), and NetBird credentials/state (`netbird.enc.json`) are AES-256-GCM encrypted and excluded from clones and `.kernbox.tar.gz` exports.
-- **CSWSH, CSRF & Preview/Share Sandbox Protection**: Strict `Origin` validation on cookie-authenticated mutating HTTP requests and WebSocket upgrades; guest `/preview/:id/:port/*` and public `/share/:token/*` responses run in a `Content-Security-Policy: sandbox` opaque origin (without `allow-same-origin`) with cookies stripped.
-- **SSRF Protection**: Guest networking uses an internal loopback Wisp v1 relay (TCP + UDP) protected by a per-process 256-bit secret token, numerically blocking IPv4 & IPv6 private, loopback, metadata (`169.254.169.254`), NAT64, 6to4, and Cloudron-internal IP ranges before opening sockets — and applies the same SSRF checks to custom Tailscale/Headscale `controlURL` and NetBird `managementURL` endpoints.
+- **CSWSH, CSRF & Preview/Share/Domain Isolation**: Strict `Origin` validation on cookie-authenticated mutating HTTP requests and WebSocket upgrades; primary session cookies use `__Host-kernbox_session` on HTTPS origins to block sibling/child subdomain cookie tossing. Subpath `/preview/:id/:port/*` and public `/share/:token/*` responses run in a `Content-Security-Policy: sandbox` opaque origin with cookies stripped. Custom alias domains and wildcard preview subdomains (`multiDomain: true`) are strictly isolated at the top-level Host Router (never reaching Kernbox `/api/*`, `/auth/*`, `/mcp`, or `/ws/*`), authenticate private routes via single-use 60s HMAC handoff tickets exchanged for host-only `__Host-kernbox_dom_auth` cookies, strip `Domain=` and `kernbox_*` names from guest `Set-Cookie` headers, strip Kernbox auth cookies before forwarding to guests, stream guest responses without heap buffering, and enforce HTTPS-only same-domain `Origin` checks on private mutating requests and WebSockets.
+- **SSRF Protection**: Guest networking uses an internal loopback Wisp v1 relay (TCP + UDP, configurable `WISP_MAX_STREAMS`, default 256) protected by a per-process 256-bit secret token, numerically blocking IPv4 & IPv6 private, loopback, metadata (`169.254.169.254`), NAT64, 6to4, and Cloudron-internal IP ranges before opening sockets — and applies the same SSRF checks to custom Tailscale/Headscale `controlURL` and NetBird `managementURL` endpoints.
 - **Clean Shutdowns**: Stopping an instance or receiving `SIGTERM` (e.g. before a Cloudron backup) calls `vm.sync()` followed by guest `poweroff` so `ext4` overlays flush cleanly.
 
 ---

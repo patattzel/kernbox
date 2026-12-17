@@ -45,6 +45,12 @@ export interface UserLimits {
   idleTimeoutMinutes: number;
   maxSnapshotsPerInstance: number;
   maxTemplatesPerUser?: number;
+  maxDomainsPerUser?: number;
+  previewWildcardDomain?: string;
+  cloudronAliasDomains?: string[];
+  allowedCustomDomains?: string[];
+  allowPublicDomainRoutes?: boolean;
+  wispMaxStreams?: number;
 }
 
 export type EgressPolicyMode = "allow-all" | "allowlist" | "denylist";
@@ -192,6 +198,7 @@ export interface InstanceView {
   workUsageBytes: number;
   secretCount: number;
   publicShareCount: number;
+  domainRouteCount?: number;
   snapshotCount: number;
   incompatibleSnapshotCount?: number;
   needsMigration?: boolean;
@@ -215,6 +222,21 @@ export interface PublicShare {
   label: string;
   createdAt: string;
   expiresAt: string | null;
+}
+
+export type DomainRouteAccess = "private" | "public";
+
+export interface DomainRoute {
+  id: string;
+  hostname: string;
+  userId: string;
+  instanceId: string;
+  port: number;
+  access: DomainRouteAccess;
+  preserveHost: boolean;
+  label: string;
+  createdAt: string;
+  updatedAt: string;
 }
 
 export interface SecretSummary {
@@ -618,6 +640,53 @@ export const api = {
     requestJson<{ ok: boolean }>(`/api/instances/${encodeURIComponent(id)}/shares/${encodeURIComponent(token)}`, {
       method: "DELETE"
     }),
+  listDomains: () =>
+    requestJson<{
+      domains: DomainRoute[];
+      previewWildcardDomain: string;
+      cloudronAliasDomains: string[];
+      allowedCustomDomains: string[];
+      allowPublicDomainRoutes: boolean;
+      maxDomainsPerUser: number;
+    }>("/api/domains"),
+  listInstanceDomains: (id: string) =>
+    requestJson<{ domains: DomainRoute[] }>(`/api/instances/${encodeURIComponent(id)}/domains`),
+  createDomain: (
+    id: string,
+    payload: {
+      hostname: string;
+      port: number;
+      access?: DomainRouteAccess;
+      preserveHost?: boolean;
+      label?: string;
+    }
+  ) =>
+    requestJson<{ domain: DomainRoute }>(`/api/instances/${encodeURIComponent(id)}/domains`, {
+      method: "POST",
+      body: JSON.stringify(payload)
+    }),
+  updateDomain: (
+    id: string,
+    routeId: string,
+    payload: {
+      port?: number;
+      access?: DomainRouteAccess;
+      preserveHost?: boolean;
+      label?: string;
+    }
+  ) =>
+    requestJson<{ domain: DomainRoute }>(
+      `/api/instances/${encodeURIComponent(id)}/domains/${encodeURIComponent(routeId)}`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload)
+      }
+    ),
+  deleteDomain: (id: string, routeId: string) =>
+    requestJson<{ ok: boolean }>(
+      `/api/instances/${encodeURIComponent(id)}/domains/${encodeURIComponent(routeId)}`,
+      { method: "DELETE" }
+    ),
   spawnTerminal: (id: string, cols: number, rows: number) =>
     requestJson<{ terminal: TerminalTabSummary }>(`/api/instances/${encodeURIComponent(id)}/terminals`, {
       method: "POST",

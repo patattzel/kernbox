@@ -14,6 +14,8 @@ import {
   type DesktopSizePreset,
   type DistroId,
   type DistroOption,
+  type DomainRoute,
+  type DomainRouteAccess,
   type EffectiveSecretSummary,
   type EgressPolicyMode,
   type InstanceSnapshotSummary,
@@ -95,6 +97,39 @@ const BLUEPRINT_PRESETS: BlueprintPreset[] = [
       "kernbox-compat /usr/local/bin/uv >/dev/null 2>&1 || true",
       "node -v && uv --version"
     ].join("\n")
+  },
+  {
+    id: "zeronetx-tor",
+    label: "🧅 ZeroNetX + Tor (Debian)",
+    name: "zeronetx-tor",
+    distro: "debian",
+    description: "Debian 13 with Tor hidden services + ZeroNetX on :43110 (pair with a Custom Domain or Wildcard Subdomain)",
+    recipe: [
+      "apt-get update -q",
+      "apt-get install -y --no-install-recommends git tor ca-certificates python3 python3-venv python3-pip python3-dev build-essential libffi-dev libssl-dev libsecp256k1-dev python3-gevent python3-msgpack python3-socks python3-rsa python3-pyasn1 python3-websocket",
+      "rm -rf /opt/zeronetx && git clone --depth 1 https://github.com/ZeroNetX/ZeroNet.git /opt/zeronetx",
+      "python3 -m venv --system-site-packages /opt/zeronetx-venv",
+      "/opt/zeronetx-venv/bin/pip install --no-cache-dir -r /opt/zeronetx/requirements.txt",
+      "cat <<'TORCFG' > /etc/tor/torrc.kernbox",
+      "SocksPort 127.0.0.1:9050",
+      "ControlPort 127.0.0.1:9051",
+      "CookieAuthentication 1",
+      "DataDirectory /work/tor-data",
+      "TORCFG",
+      "cat <<'LAUNCHER' > /usr/local/bin/start-zeronetx",
+      "#!/bin/sh",
+      "set -eu",
+      "mkdir -p /work/tor-data /work/zeronet-data",
+      "chmod 700 /work/tor-data",
+      "tor -f /etc/tor/torrc.kernbox --RunAsDaemon 1",
+      "for _ in 1 2 3 4 5 6 7 8 9 10; do [ -f /work/tor-data/control_auth_cookie ] && break; sleep 1; done",
+      "exec /opt/zeronetx-venv/bin/python3 /opt/zeronetx/zeronet.py --data_dir /work/zeronet-data --ui_ip 127.0.0.1 --ui_port 43110 --tor always --tor_controller 127.0.0.1:9051 --tor_proxy 127.0.0.1:9050 --connected_limit 32",
+      "LAUNCHER",
+      "chmod +x /usr/local/bin/start-zeronetx",
+      "apt-get clean && rm -rf /var/lib/apt/lists/*",
+      "tor --version && /opt/zeronetx-venv/bin/python3 --version"
+    ].join("\n"),
+    startupCommand: "exec /usr/local/bin/start-zeronetx"
   }
 ];
 
@@ -251,6 +286,7 @@ interface AppState {
   userSecrets: SecretSummary[];
   instanceSecrets: EffectiveSecretSummary[];
   instanceShares: PublicShare[];
+  instanceDomains: DomainRoute[];
   instanceSnapshots: InstanceSnapshotSummary[];
   apiTokens: ApiTokenSummary[];
   newlyCreatedToken: string | null;
@@ -299,6 +335,7 @@ const state: AppState = {
   userSecrets: [],
   instanceSecrets: [],
   instanceShares: [],
+  instanceDomains: [],
   instanceSnapshots: [],
   apiTokens: [],
   newlyCreatedToken: null,
@@ -1248,6 +1285,12 @@ function renderLogin(): void {
 async function doDevLogin(username: string): Promise<void> {
   try {
     await api.devLogin(username);
+    const params = new URLSearchParams(window.location.search);
+    const returnTo = params.get("returnTo");
+    if (returnTo && returnTo.startsWith("/") && !returnTo.startsWith("//") && !returnTo.includes("\\")) {
+      window.location.assign(returnTo);
+      return;
+    }
     await bootstrapAuthenticated();
   } catch (err) {
     toast(err instanceof Error ? err.message : String(err), "error");
@@ -2119,22 +2162,97 @@ function renderModal(): void {
   } else if (state.modal === "preview" && inst) {
     const detectedPorts = state.instancePorts;
     const defaultPort = detectedPorts.length > 0 ? detectedPorts[0] : 8000;
+    const wildcardDomain = state.limits?.previewWildcardDomain || "";
+    const maxDomains = state.limits?.maxDomainsPerUser ?? 5;
+    const allowPublicDomains = state.limits?.allowPublicDomainRoutes !== false;
+    const allowedDomainPatterns = state.limits?.allowedCustomDomains ?? [];
+    const cloudronAliases = state.limits?.cloudronAliasDomains ?? [];
+    const exactCloudronAliases = cloudronAliases.filter((a) => !a.startsWith("*."));
+    const boundOnInstance = new Set(state.instanceDomains.map((d) => d.hostname.toLowerCase()));
+    const aliasChipsHtml =
+      exactCloudronAliases.length > 0
+        ? `<div class="alias-chip-box">
+             <span class="alias-chip-label">Cloudron Aliases:</span>
+             <div class="alias-chip-list">
+               ${exactCloudronAliases
+                 .map((host) => {
+                   const isBound = boundOnInstance.has(host.toLowerCase());
+                   return `<button type="button" class="alias-chip${isBound ? " bound" : ""}" data-alias-pick="${escapeHtml(host)}" ${isBound ? "disabled title=\"Already bound to this instance\"" : `title="Click to fill ${escapeHtml(host)}"`}>${isBound ? "✓ " : "+ "}${escapeHtml(host)}</button>`;
+                 })
+                 .join("")}
+             </div>
+           </div>`
+        : "";
+    const buildDomainUrl = (host: string) =>
+      `${window.location.protocol}//${host}${window.location.port ? `:${window.location.port}` : ""}/`;
+    const previewUrlForPort = (p: number) =>
+      wildcardDomain ? buildDomainUrl(`${p}-${inst.id}.${wildcardDomain}`) : `/preview/${encodeURIComponent(inst.id)}/${p}/`;
+
     const portsStripHtml =
       inst.status !== "running"
         ? `<span style="color:var(--text-muted);font-size:12px;">Start the instance to auto-detect listening TCP ports.</span>`
         : state.portsLoading
           ? `<span style="color:var(--text-muted);font-size:12px;">Scanning <code>/proc/net/tcp</code>…</span>`
           : detectedPorts.length === 0
-            ? `<span style="color:var(--text-muted);font-size:12px;">No listening TCP ports detected yet — start a dev server or OpenTerminal inside the VM and click <strong>↻ Scan</strong>.</span>`
+            ? `<span style="color:var(--text-muted);font-size:12px;">No listening TCP ports detected yet — start a dev server, ZeroNetX, or OpenTerminal inside the VM and click <strong>↻ Scan</strong>.</span>`
             : detectedPorts
                 .map(
                   (p) => `
                   <div class="port-chip-group">
-                    <button type="button" class="port-chip-open" data-port-open="${p}" title="Open Private Preview for port ${p} (HTTP + WebSocket)">🌐 :${p} ↗</button>
+                    <button type="button" class="port-chip-open" data-port-open="${p}" title="${wildcardDomain ? `Open Root-Path Subdomain Preview for port ${p}` : `Open Private Preview for port ${p} (HTTP + WebSocket)`}">🌐 :${p} ↗</button>
                     <button type="button" class="port-chip-select" data-port-pick="${p}" title="Use port ${p} below">Use</button>
                   </div>`
                 )
                 .join("");
+
+    const domainsHtml =
+      state.instanceDomains.length === 0
+        ? `<div style="padding:10px;color:var(--text-muted);font-size:12.5px;text-align:center;border:1px dashed var(--border);border-radius:8px;">
+             No custom domains mapped. Bind a Cloudron Alias domain below for root <code>/</code> access (no CSP sandbox — ideal for ZeroNetX, Grafana, code-server, Jupyter &amp; Next.js).
+           </div>`
+        : state.instanceDomains
+            .map((d) => {
+              const domUrl = buildDomainUrl(d.hostname);
+              const accessBadge =
+                d.access === "public"
+                  ? `<span class="badge badge-base" title="Public: anyone can visit without login">🌍 Public</span>`
+                  : `<span class="badge badge-debian" title="Private: owner-only authenticated access">🔒 Private</span>`;
+              const hostBadge = d.preserveHost
+                ? `<span class="badge" title="Forwards external Host header instead of 127.0.0.1:${d.port}">Host</span>`
+                : "";
+              const toggleTarget = d.access === "public" ? "private" : "public";
+              const toggleBtn =
+                allowPublicDomains || d.access === "public"
+                  ? `<button type="button" class="btn btn-sm domain-toggle-btn" data-route-id="${escapeHtml(d.id)}" data-next-access="${toggleTarget}" title="Switch to ${toggleTarget}">${d.access === "public" ? "Make Private" : "Make Public"}</button>`
+                  : "";
+              return `
+                <div class="secret-row" style="flex-wrap:wrap;gap:8px;">
+                  <div style="min-width:0;flex:1;">
+                    <div class="secret-key" style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                      <span class="badge badge-alpine">:${d.port}</span>
+                      ${accessBadge}
+                      ${hostBadge}
+                      <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${escapeHtml(d.hostname)}</span>
+                    </div>
+                    ${d.label ? `<div class="secret-meta" style="margin-top:2px;">${escapeHtml(d.label)}</div>` : ""}
+                  </div>
+                  <div style="display:flex;gap:6px;flex-shrink:0;flex-wrap:wrap;">
+                    <button type="button" class="btn btn-sm share-copy-btn" data-url="${escapeHtml(domUrl)}">Copy</button>
+                    <a class="btn btn-sm" href="${escapeHtml(domUrl)}" target="_blank" rel="noopener" style="text-decoration:none;">Open ↗</a>
+                    ${toggleBtn}
+                    <button type="button" class="btn btn-danger btn-sm domain-delete-btn" data-route-id="${escapeHtml(d.id)}">Remove</button>
+                  </div>
+                </div>
+              `;
+            })
+            .join("");
+
+    const domainHint =
+      allowedDomainPatterns.length > 0
+        ? `Allowed patterns: <code>${escapeHtml(allowedDomainPatterns.join(", "))}</code>. Add as an Alias under <strong>Cloudron → Location → Aliases</strong>.`
+        : wildcardDomain
+          ? `Wildcard <code>*.${escapeHtml(wildcardDomain)}</code> active — use <strong>⚡ Subdomain Preview</strong> above, or bind any named alias (e.g. <code>zeronet.${escapeHtml(wildcardDomain)}</code>) below.`
+          : `Add the domain (or <code>*.apps.yourdomain.com</code>) under <strong>Cloudron → Kernbox → Location → Aliases</strong> first. Runs on its own origin at <code>/</code> (full iframes, cookies &amp; WebSockets).`;
 
     const sharesHtml =
       state.instanceShares.length === 0
@@ -2168,12 +2286,12 @@ function renderModal(): void {
 
     layer.innerHTML = `
       <div class="modal-backdrop" id="modal-backdrop">
-        <div class="modal modal-wide">
+        <div class="modal modal-wide" style="max-height:90dvh;overflow-y:auto;">
           <div class="modal-header-row">
             <div>
-              <h3>🌐 Preview &amp; Public Share Port</h3>
+              <h3>🌐 Preview, Custom Domains &amp; Public Share</h3>
               <p class="modal-subtitle">
-                HTTP &amp; WebSocket passthrough to <code>127.0.0.1:&lt;port&gt;</code> inside <strong>${escapeHtml(inst.name)}</strong> (Vite HMR, OpenTerminal, code-server, Jupyter, ttyd).
+                HTTP &amp; WebSocket passthrough to <code>127.0.0.1:&lt;port&gt;</code> inside <strong>${escapeHtml(inst.name)}</strong> (ZeroNetX, Vite HMR, OpenTerminal, code-server, Jupyter, Grafana).
                 ${inst.status !== "running" ? `<strong style="color:var(--warning);">Instance is currently stopped.</strong>` : ""}
               </p>
             </div>
@@ -2186,16 +2304,54 @@ function renderModal(): void {
             </div>
             <div class="port-chip-list">${portsStripHtml}</div>
           </div>
-          <form id="preview-form" style="display:flex;gap:8px;align-items:flex-end;margin-bottom:14px;">
-            <div class="field" style="flex:1;margin:0;">
+          <form id="preview-form" style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;margin-bottom:14px;">
+            <div class="field" style="flex:1;min-width:120px;margin:0;">
               <label for="preview-port">Guest Port</label>
               <input id="preview-port" class="input" type="number" min="1" max="65535" value="${defaultPort}" required />
             </div>
-            <button type="submit" class="btn btn-primary" ${inst.status !== "running" ? "disabled" : ""}>Private Preview ↗</button>
+            ${
+              wildcardDomain
+                ? `<button type="button" class="btn btn-primary" id="btn-wildcard-preview" ${inst.status !== "running" ? "disabled" : ""} title="Private root-path subdomain on *.${escapeHtml(wildcardDomain)} (no CSP sandbox)">⚡ Subdomain Preview ↗</button>
+                   <button type="submit" class="btn" ${inst.status !== "running" ? "disabled" : ""} title="Sandboxed subpath /preview/ fallback">Subpath ↗</button>`
+                : `<button type="submit" class="btn btn-primary" ${inst.status !== "running" ? "disabled" : ""}>Private Preview ↗</button>`
+            }
           </form>
 
+          ${
+            maxDomains > 0
+              ? `<div style="border-top:1px solid var(--border);padding-top:14px;margin-bottom:14px;">
+                  <div style="font-size:13px;font-weight:600;margin-bottom:4px;">🌐 Custom Domains (Root <code>/</code> · No Sandbox · HTTP + WebSocket)</div>
+                  <p style="color:var(--text-muted);font-size:12px;margin:0 0 10px;">${domainHint}</p>
+                  <div class="secret-list" style="margin:0 0 10px;">${domainsHtml}</div>
+                  ${aliasChipsHtml}
+                  <form id="domain-create-form">
+                    <div class="domain-create-grid">
+                      <div class="field" style="margin:0;">
+                        <label for="domain-hostname">Cloudron Alias Domain</label>
+                        <input id="domain-hostname" class="input" type="text" maxlength="253" placeholder="${wildcardDomain ? `e.g. zeronet.${escapeHtml(wildcardDomain)}` : "e.g. zeronet.yourdomain.com"}" required />
+                      </div>
+                      <div class="field" style="margin:0;">
+                        <label for="domain-access">Access</label>
+                        <select id="domain-access" class="input">
+                          <option value="private" selected>🔒 Private (Owner only)</option>
+                          ${allowPublicDomains ? `<option value="public">🌍 Public (No login)</option>` : ""}
+                        </select>
+                      </div>
+                      <button type="submit" class="btn btn-primary">Bind Domain</button>
+                    </div>
+                    <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-top:8px;">
+                      <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-secondary);cursor:pointer;">
+                        <input type="checkbox" id="domain-preserve-host" />
+                        <span>Preserve external <code>Host</code> header (leave off for ZeroNetX / dev servers)</span>
+                      </label>
+                    </div>
+                  </form>
+                </div>`
+              : ""
+          }
+
           <div style="border-top:1px solid var(--border);padding-top:14px;">
-            <div style="font-size:13px;font-weight:600;margin-bottom:4px;">🔗 Public Share Links (No Login · HTTP + WebSocket)</div>
+            <div style="font-size:13px;font-weight:600;margin-bottom:4px;">🔗 Public Share Links (Subpath · Sandboxed · No Login)</div>
             <p style="color:var(--text-muted);font-size:12px;margin:0 0 10px;">
               Anyone with the link can access the sandboxed web app while this VM is running. Revoke anytime.
             </p>
@@ -2242,7 +2398,7 @@ function renderModal(): void {
       btn.addEventListener("click", () => {
         const p = Number(btn.dataset.portOpen);
         if (p >= 1 && p <= 65535) {
-          window.open(`/preview/${encodeURIComponent(inst.id)}/${p}/`, "_blank", "noopener");
+          window.open(previewUrlForPort(p), "_blank", "noopener");
         }
       });
     });
@@ -2256,6 +2412,14 @@ function renderModal(): void {
         }
       });
     });
+    layer.querySelector("#btn-wildcard-preview")?.addEventListener("click", () => {
+      const port = Number((document.getElementById("preview-port") as HTMLInputElement).value);
+      if (wildcardDomain && port >= 1 && port <= 65535) {
+        window.open(buildDomainUrl(`${port}-${inst.id}.${wildcardDomain}`), "_blank", "noopener");
+        state.modal = null;
+        renderModal();
+      }
+    });
     layer.querySelector("#preview-form")?.addEventListener("submit", (e) => {
       e.preventDefault();
       const port = Number((document.getElementById("preview-port") as HTMLInputElement).value);
@@ -2264,6 +2428,63 @@ function renderModal(): void {
         state.modal = null;
         renderModal();
       }
+    });
+    layer.querySelectorAll<HTMLButtonElement>("[data-alias-pick]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const host = btn.dataset.aliasPick || "";
+        const inp = document.getElementById("domain-hostname") as HTMLInputElement | null;
+        if (inp && host) {
+          inp.value = host;
+          inp.focus();
+        }
+      });
+    });
+    layer.querySelector("#domain-create-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const port = Number((document.getElementById("preview-port") as HTMLInputElement).value);
+      const hostname = (document.getElementById("domain-hostname") as HTMLInputElement).value.trim();
+      const access = (document.getElementById("domain-access") as HTMLSelectElement).value as DomainRouteAccess;
+      const preserveHost = (document.getElementById("domain-preserve-host") as HTMLInputElement).checked;
+      if (!hostname || !port || port < 1 || port > 65535) return;
+      try {
+        const { domain } = await api.createDomain(inst.id, { hostname, port, access, preserveHost });
+        state.instanceDomains = (await api.listInstanceDomains(inst.id)).domains;
+        await refreshInstances(false);
+        renderModal();
+        const fullUrl = buildDomainUrl(domain.hostname);
+        navigator.clipboard?.writeText(fullUrl).catch(() => {});
+        toast(`Bound ${domain.hostname} → :${port} (URL copied!)`, "success");
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), "error");
+      }
+    });
+    layer.querySelectorAll<HTMLButtonElement>(".domain-toggle-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const routeId = btn.dataset.routeId || "";
+        const nextAccess = btn.dataset.nextAccess as DomainRouteAccess;
+        try {
+          await api.updateDomain(inst.id, routeId, { access: nextAccess });
+          state.instanceDomains = (await api.listInstanceDomains(inst.id)).domains;
+          renderModal();
+          toast(`Domain access set to ${nextAccess}`, "success");
+        } catch (err) {
+          toast(err instanceof Error ? err.message : String(err), "error");
+        }
+      });
+    });
+    layer.querySelectorAll<HTMLButtonElement>(".domain-delete-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const routeId = btn.dataset.routeId || "";
+        try {
+          await api.deleteDomain(inst.id, routeId);
+          state.instanceDomains = (await api.listInstanceDomains(inst.id)).domains;
+          await refreshInstances(false);
+          renderModal();
+          toast("Custom domain removed", "success");
+        } catch (err) {
+          toast(err instanceof Error ? err.message : String(err), "error");
+        }
+      });
     });
     layer.querySelector("#share-create-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
@@ -2292,9 +2513,9 @@ function renderModal(): void {
         const url = btn.dataset.url || "";
         try {
           await navigator.clipboard.writeText(url);
-          toast("Share URL copied", "success");
+          toast("URL copied", "success");
         } catch {
-          window.prompt("Copy public share URL:", url);
+          window.prompt("Copy URL:", url);
         }
       });
     });
@@ -4301,7 +4522,7 @@ function renderModal(): void {
             ${isRunning ? `<button class="action-sheet-btn" id="ma-restart"><span>Restart Instance</span><span>↻</span></button>` : ""}
             <button class="action-sheet-btn" id="ma-snapshots"><span>${inst.computeMode === "browser" ? "Local Browser Checkpoint" : `VM Snapshots${inst.snapshotCount > 0 ? ` (${inst.snapshotCount})` : ""}`}</span><span>📸</span></button>
             ${inst.computeMode === "browser" ? `<button class="action-sheet-btn" id="ma-hardware"><span>Hardware (Serial / USB / BLE)</span><span>🔌</span></button>` : ""}
-            ${inst.computeMode !== "browser" ? `<button class="action-sheet-btn" id="ma-preview"><span>Preview &amp; Public Share${inst.publicShareCount > 0 ? ` (${inst.publicShareCount})` : ""}</span><span>🌐</span></button>` : ""}
+            ${inst.computeMode !== "browser" ? `<button class="action-sheet-btn" id="ma-preview"><span>Preview, Domains &amp; Share${inst.publicShareCount + (inst.domainRouteCount ?? 0) > 0 ? ` (${inst.publicShareCount + (inst.domainRouteCount ?? 0)})` : ""}</span><span>🌐</span></button>` : ""}
             <button class="action-sheet-btn" id="ma-secrets"><span>Secrets Vault${inst.secretCount > 0 ? ` (${inst.secretCount})` : ""}</span><span>🔑</span></button>
             <button class="action-sheet-btn" id="ma-snippets"><span>Quick Snippets</span><span>⚡</span></button>
             <button class="action-sheet-btn" id="ma-save-template"><span>Save as Custom Template</span><span>📦</span></button>
@@ -4348,9 +4569,15 @@ function renderModal(): void {
       state.portsLoading = inst.status === "running";
       state.instancePorts = inst.listeningPorts ?? [];
       try {
-        state.instanceShares = (await api.listShares(inst.id)).shares;
+        const [sharesRes, domainsRes] = await Promise.all([
+          api.listShares(inst.id),
+          api.listInstanceDomains(inst.id)
+        ]);
+        state.instanceShares = sharesRes.shares;
+        state.instanceDomains = domainsRes.domains;
       } catch {
         state.instanceShares = [];
+        state.instanceDomains = [];
       }
       state.modal = "preview";
       renderModal();
@@ -5223,13 +5450,17 @@ function renderApp(connectIfRunning: boolean): void {
           inst.computeMode !== "browser" && isRunning && inst.listeningPorts && inst.listeningPorts.length > 0
             ? inst.listeningPorts
                 .slice(0, 2)
-                .map(
-                  (p) =>
-                    `<a class="flag-chip accent" href="/preview/${encodeURIComponent(inst.id)}/${p}/" target="_blank" rel="noopener" style="text-decoration:none;" title="Open live HTTP/WS preview on port ${p}">🌐 :${p}</a>`
-                )
+                .map((p) => {
+                  const wc = state.limits?.previewWildcardDomain || "";
+                  const href = wc
+                    ? `${window.location.protocol}//${p}-${inst.id}.${wc}${window.location.port ? `:${window.location.port}` : ""}/`
+                    : `/preview/${encodeURIComponent(inst.id)}/${p}/`;
+                  return `<a class="flag-chip accent" href="${escapeHtml(href)}" target="_blank" rel="noopener" style="text-decoration:none;" title="${wc ? `Open root-path subdomain preview on port ${p}` : `Open live HTTP/WS preview on port ${p}`}">🌐 :${p}</a>`;
+                })
                 .join("")
             : ""
         }
+        ${(inst.domainRouteCount ?? 0) > 0 ? `<span class="flag-chip green" title="${inst.domainRouteCount} custom domain route(s) mapped">🌍 ${inst.domainRouteCount}</span>` : ""}
         ${inst.publicShareCount > 0 ? `<span class="flag-chip accent" title="${inst.publicShareCount} active public share link(s)">🔗 ${inst.publicShareCount}</span>` : ""}
         ${
           inst.tailscaleStatus?.authURL && inst.tailscaleStatus.state === "needs-login"
@@ -5270,7 +5501,7 @@ function renderApp(connectIfRunning: boolean): void {
       <button class="btn btn-sm ${state.filesOpen ? "is-active" : ""}" id="act-files" title="Toggle /work file browser &amp; inline editor">/work</button>
       ${
         inst.computeMode !== "browser"
-          ? `<button class="btn btn-sm desktop-only" id="act-preview" title="Preview or publicly share a guest HTTP/WebSocket port">Preview${inst.publicShareCount > 0 ? ` · ${inst.publicShareCount}` : ""}</button>`
+          ? `<button class="btn btn-sm desktop-only" id="act-preview" title="Preview, map custom domains, or publicly share a guest HTTP/WebSocket port">Preview${inst.publicShareCount + (inst.domainRouteCount ?? 0) > 0 ? ` · ${inst.publicShareCount + (inst.domainRouteCount ?? 0)}` : ""}</button>`
           : ""
       }
       <button class="btn btn-sm desktop-only" id="act-snippets" title="Quick Snippets" aria-label="Quick Snippets">⚡</button>
@@ -5385,9 +5616,15 @@ function renderApp(connectIfRunning: boolean): void {
     state.portsLoading = inst.status === "running";
     state.instancePorts = inst.listeningPorts ?? [];
     try {
-      state.instanceShares = (await api.listShares(inst.id)).shares;
+      const [sharesRes, domainsRes] = await Promise.all([
+        api.listShares(inst.id),
+        api.listInstanceDomains(inst.id)
+      ]);
+      state.instanceShares = sharesRes.shares;
+      state.instanceDomains = domainsRes.domains;
     } catch {
       state.instanceShares = [];
+      state.instanceDomains = [];
     }
     state.modal = "preview";
     renderModal();

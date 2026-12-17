@@ -33,6 +33,21 @@ export MAX_SNAPSHOTS_PER_INSTANCE=8
 # Block private/loopback/Cloudron-internal IPs from guest outbound networking (recommended: false)
 export ALLOW_PRIVATE_NETWORK=false
 
+# Maximum concurrent outbound TCP/UDP streams per VM through the Wisp relay (increase for P2P/Tor)
+export WISP_MAX_STREAMS=256
+
+# Optional custom domain & wildcard subdomain routing (requires Cloudron Location -> Aliases):
+# - PREVIEW_WILDCARD_DOMAIN: auto-detected from Cloudron's CLOUDRON_ALIAS_DOMAINS when a wildcard alias
+#   like "*.apps.example.com" is added in Cloudron -> Location -> Aliases. Set explicitly to override,
+#   or set to "off" to disable automatic https://<port>-<instanceId>.<wildcard>/ previews.
+# - ALLOWED_CUSTOM_DOMAINS: optional comma-separated allowlist (e.g. "zeronet.example.com,*.apps.example.com")
+# - MAX_DOMAINS_PER_USER: max explicit custom domain routes per user (0 disables)
+# - ALLOW_PUBLIC_DOMAIN_ROUTES: allow users to set public (no-login) access on custom domains
+export PREVIEW_WILDCARD_DOMAIN=""
+export ALLOWED_CUSTOM_DOMAINS=""
+export MAX_DOMAINS_PER_USER=5
+export ALLOW_PUBLIC_DOMAIN_ROUTES=true
+
 # Optional 64-char hex master key for the AES-256-GCM per-user secret vault.
 # If unset, Kernbox generates and persists /app/data/.secrets-master-key (mode 0600).
 # export SECRETS_MASTER_KEY=""

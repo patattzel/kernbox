@@ -3,19 +3,36 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import http from "node:http";
 import * as nodeModule from "node:module";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
-import type { Duplex } from "node:stream";
+import { Readable, type Duplex } from "node:stream";
+import type { ReadableStream as NodeWebReadableStream } from "node:stream/web";
 import express from "express";
 import { checkSupport, type GuestSocket } from "unkernel/node";
 import { WebSocket, WebSocketServer } from "ws";
 
 nodeModule.enableCompileCache?.();
 import { createUnkernelAssetHandler, getInstalledUnkernelVersion } from "./asset-compression.js";
-import { AuthService, type AuthenticatedRequest } from "./auth.js";
+import { AuthService, isSafeRelativeRedirect, parseCookies, type AuthenticatedRequest } from "./auth.js";
 import { loadConfig, type AppConfig } from "./config.js";
 import { DISPLAY_PKT_IDLE, encodeDisplayFramePacket } from "./display-stream.js";
 import { DistroManager, isValidDistroId } from "./distro-manager.js";
+import {
+  DOMAIN_AUTH_TTL_SECONDS,
+  DOMAIN_TICKET_TTL_SECONDS,
+  DomainRouteStore,
+  domainAuthCookieName,
+  extractRequestHostname,
+  filterGuestCookieHeader,
+  parseWildcardPreviewHost,
+  rewriteGuestLoopbackLocation,
+  sanitizeGuestSetCookie,
+  signDomainAuthCookie,
+  signDomainHandoffTicket,
+  verifyDomainAuthCookie,
+  verifyDomainHandoffTicket
+} from "./domains.js";
 import { createMcpHandler } from "./mcp.js";
 import { buildOpenApiSpec } from "./openapi.js";
 import { SafeWispServer } from "./safe-wisp.js";
@@ -33,6 +50,7 @@ export interface KernboxServerHandle {
   storage: InstanceStorage;
   secrets: SecretVault;
   shares: PublicShareStore;
+  domains: DomainRouteStore;
   tokens: ApiTokenStore;
   auth: AuthService;
   vmManager: VmManager;
@@ -124,23 +142,62 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
   }
 
   const config: AppConfig = { ...loadConfig(), ...overrideConfig };
+  const primaryOriginUrl = (() => {
+    try {
+      return new URL(config.appOrigin);
+    } catch {
+      return new URL(`http://localhost:${config.port}`);
+    }
+  })();
+  const primaryHostname = primaryOriginUrl.hostname.toLowerCase();
+  const isHttpsPrimary = primaryOriginUrl.protocol === "https:";
+  const isPrimaryOrInternalHost = (hostname: string | null): boolean => {
+    if (!hostname) return true;
+    if (hostname === primaryHostname || hostname === "localhost") return true;
+    if (net.isIP(hostname) !== 0) return true;
+    return false;
+  };
+
   const storage = new InstanceStorage(config.dataDir);
   const secrets = new SecretVault(config.dataDir);
   const shares = new PublicShareStore(config.dataDir);
+  const domains = new DomainRouteStore(config.dataDir, {
+    primaryHostname,
+    previewWildcardDomain: config.previewWildcardDomain,
+    allowedCustomDomains: config.allowedCustomDomains,
+    maxDomainsPerUser: config.maxDomainsPerUser,
+    allowPublicDomainRoutes: config.allowPublicDomainRoutes,
+    allowLocalhostSubdomains: config.allowDevAuth
+  });
   const tokens = new ApiTokenStore(config.dataDir);
   const auth = new AuthService(config, tokens);
   const distros = new DistroManager(config);
   const wisp = new SafeWispServer({
     allowPrivateNetwork: config.allowPrivateNetwork,
+    maxStreamsPerClient: config.wispMaxStreams,
     log: (m) => console.log(m)
   });
   await wisp.start();
 
-  const vmManager = new VmManager(config, storage, distros, wisp, secrets, shares);
+  const vmManager = new VmManager(
+    config,
+    storage,
+    distros,
+    wisp,
+    secrets,
+    shares,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    undefined,
+    domains
+  );
 
-  // Track active raw HTTP-Upgrade/WebSocket guest tunnels for connection limits, share revocation, and clean shutdown
+  // Track active raw HTTP-Upgrade/WebSocket guest tunnels for connection limits, revocation, and clean shutdown
   const activeProxySocketsByInstance = new Map<string, Set<() => void>>();
   const activeProxySocketsByShare = new Map<string, Set<() => void>>();
+  const activeProxySocketsByDomain = new Map<string, Set<() => void>>();
   const disconnectShareProxies = (shareToken: string) => {
     const set = activeProxySocketsByShare.get(shareToken);
     if (!set) return;
@@ -153,10 +210,247 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
     activeProxySocketsByShare.delete(shareToken);
   };
+  const disconnectDomainProxies = (hostname: string) => {
+    const key = hostname.toLowerCase();
+    const set = activeProxySocketsByDomain.get(key);
+    if (!set) return;
+    for (const closeFn of [...set]) {
+      try {
+        closeFn();
+      } catch {
+        // ignore
+      }
+    }
+    activeProxySocketsByDomain.delete(key);
+  };
+  const disconnectInstanceProxies = (userId: string, instanceId: string) => {
+    const instKey = `${userId}:${instanceId}`;
+    const set = activeProxySocketsByInstance.get(instKey);
+    if (!set) return;
+    for (const closeFn of [...set]) {
+      try {
+        closeFn();
+      } catch {
+        // ignore
+      }
+    }
+    activeProxySocketsByInstance.delete(instKey);
+  };
+
+  // Single-use short-lived tickets for primary -> custom-domain auth handoff (jti -> expiresAtMs)
+  const MAX_PENDING_DOMAIN_TICKETS = 2048;
+  const pendingDomainTickets = new Map<string, number>();
+  const pruneExpiredDomainTickets = () => {
+    const now = Date.now();
+    for (const [jti, expMs] of pendingDomainTickets) {
+      if (expMs <= now) pendingDomainTickets.delete(jti);
+    }
+  };
+
+  const resolveCustomDomainTarget = (hostname: string): {
+    kind: "explicit" | "wildcard";
+    hostname: string;
+    scopeKey: string;
+    access: "private" | "public";
+    preserveHost: boolean;
+    userId: string | null;
+    instanceId: string;
+    port: number;
+  } | null => {
+    const explicit = domains.getByHostname(hostname);
+    if (explicit) {
+      return {
+        kind: "explicit",
+        hostname: explicit.hostname,
+        scopeKey: explicit.id,
+        access: explicit.access,
+        preserveHost: explicit.preserveHost,
+        userId: explicit.userId,
+        instanceId: explicit.instanceId,
+        port: explicit.port
+      };
+    }
+    if (config.previewWildcardDomain) {
+      const wc = parseWildcardPreviewHost(hostname, config.previewWildcardDomain);
+      if (wc) {
+        return {
+          kind: "wildcard",
+          hostname,
+          scopeKey: `wc:${wc.instanceId}:${wc.port}`,
+          access: "private",
+          preserveHost: false,
+          userId: null,
+          instanceId: wc.instanceId,
+          port: wc.port
+        };
+      }
+    }
+    return null;
+  };
+
+  const domainAuthCookieAttrs = (maxAgeSeconds: number): string => {
+    const parts = [`Path=/`, `Max-Age=${maxAgeSeconds}`, "HttpOnly", "SameSite=Lax"];
+    if (isHttpsPrimary) parts.push("Secure");
+    return parts.join("; ");
+  };
 
   const app = express();
   app.disable("x-powered-by");
-  app.set("trust proxy", true);
+  app.set("trust proxy", config.cloudronProxyIps.length > 0 ? [...config.cloudronProxyIps, "loopback"] : true);
+
+  // Top-level Host Router: strictly isolates non-primary (alias / custom / wildcard) domains
+  // from Kernbox's own UI, /api/*, /auth/*, /mcp, and /ws/* endpoints.
+  app.use(async (req, res, next) => {
+    const rawHost = req.headers.host;
+    const reqHostname = extractRequestHostname(rawHost);
+    if (rawHost !== undefined && !reqHostname) {
+      res.status(400).send("Invalid Host header");
+      return;
+    }
+    if (isPrimaryOrInternalHost(reqHostname)) {
+      next();
+      return;
+    }
+
+    const hostname = reqHostname!;
+    const target = resolveCustomDomainTarget(hostname);
+    if (!target) {
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      res.setHeader("X-Robots-Tag", "noindex, nofollow");
+      res.setHeader("Cache-Control", "no-store");
+      res.status(404).type("html").send(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>Domain Not Configured — Kernbox</title>
+  <style>
+    body { margin:0; min-height:100dvh; display:flex; align-items:center; justify-content:center; padding:24px; background:#0a0e14; color:#e6edf6; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
+    .card { max-width:440px; width:100%; background:#111722; border:1px solid #222e42; border-radius:14px; padding:24px; }
+    h1 { margin:0 0 8px; font-size:18px; }
+    p { margin:0; color:#94a3b8; font-size:14px; line-height:1.5; }
+    code { color:#38bdf8; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Domain not mapped</h1>
+    <p><code>${escapeHtmlServer(hostname)}</code> is not bound to any Kernbox instance port. Map it from your instance's <strong>Preview → Custom Domains</strong> modal.</p>
+  </div>
+</body>
+</html>`);
+      return;
+    }
+
+    const domCookieName = domainAuthCookieName(isHttpsPrimary);
+
+    // One-time auth ticket redemption endpoint on the custom domain itself
+    if (req.path === "/__kernbox_auth" && req.method.toUpperCase() === "GET") {
+      res.setHeader("Cache-Control", "no-store");
+      res.setHeader("Referrer-Policy", "no-referrer");
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      const rawTicket = typeof req.query.ticket === "string" ? req.query.ticket : "";
+      const nextPath = isSafeRelativeRedirect(req.query.next) ?? "/";
+      const ticket = verifyDomainHandoffTicket(config.sessionSecret, rawTicket);
+      pruneExpiredDomainTickets();
+      if (!ticket || !pendingDomainTickets.has(ticket.jti)) {
+        res.status(403).type("html").send(`<!doctype html><meta charset="utf-8"><title>Auth Ticket Expired</title><body style="font-family:sans-serif;background:#0a0e14;color:#e6edf6;padding:32px"><h1>Sign-in ticket expired or already used</h1><p>Please reload the page to sign in again.</p></body>`);
+        return;
+      }
+      // Consume strictly once before issuing cookie
+      pendingDomainTickets.delete(ticket.jti);
+
+      const hostMatches = ticket.h === hostname && ticket.r === target.scopeKey;
+      const ownerMatches = target.kind === "explicit" ? ticket.u === target.userId : true;
+      if (!hostMatches || !ownerMatches) {
+        res.status(403).send("Invalid domain auth ticket");
+        return;
+      }
+      const cookieVal = signDomainAuthCookie(config.sessionSecret, {
+        u: ticket.u,
+        h: hostname,
+        r: target.scopeKey
+      });
+      res.append("Set-Cookie", `${domCookieName}=${encodeURIComponent(cookieVal)}; ${domainAuthCookieAttrs(DOMAIN_AUTH_TTL_SECONDS)}`);
+      res.redirect(302, nextPath);
+      return;
+    }
+
+    // Explicit logout endpoint on custom domain clears the host-only domain-auth cookie
+    if (req.path === "/__kernbox_logout" && (req.method.toUpperCase() === "GET" || req.method.toUpperCase() === "POST")) {
+      res.setHeader("Cache-Control", "no-store");
+      res.setHeader("Referrer-Policy", "no-referrer");
+      res.append("Set-Cookie", `${domCookieName}=; ${domainAuthCookieAttrs(0)}`);
+      res.redirect(302, `${config.appOrigin}/`);
+      return;
+    }
+
+    let resolvedUserId = target.userId;
+
+    if (target.access === "private") {
+      const cookies = parseCookies(req.headers.cookie);
+      const rawDomCookie = cookies[domCookieName];
+      const verified = rawDomCookie ? verifyDomainAuthCookie(config.sessionSecret, rawDomCookie) : null;
+      const cookieValid =
+        verified !== null &&
+        verified.h === hostname &&
+        verified.r === target.scopeKey &&
+        (target.kind === "explicit" ? verified.u === target.userId : true);
+
+      if (!cookieValid) {
+        res.setHeader("Cache-Control", "no-store");
+        res.setHeader("X-Robots-Tag", "noindex, nofollow");
+        const accept = typeof req.headers.accept === "string" ? req.headers.accept : "";
+        const fetchMode = String(req.headers["sec-fetch-mode"] || "").toLowerCase();
+        if (req.method.toUpperCase() === "GET" && (fetchMode === "navigate" || accept.includes("text/html"))) {
+          const safeNext = isSafeRelativeRedirect(req.originalUrl) ?? "/";
+          const handoffUrl = `${config.appOrigin}/auth/domain-handoff?host=${encodeURIComponent(hostname)}&next=${encodeURIComponent(safeNext)}`;
+          res.redirect(302, handoffUrl);
+          return;
+        }
+        res.status(401).json({ error: "Authentication required for private domain" });
+        return;
+      }
+
+      resolvedUserId = verified.u;
+
+      // CSRF protection on mutating requests for private custom domains
+      const method = req.method.toUpperCase();
+      if (method !== "GET" && method !== "HEAD" && method !== "OPTIONS") {
+        const origin = req.headers.origin;
+        const fetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
+        if (fetchSite === "cross-site") {
+          res.status(403).json({ error: "Cross-site request rejected" });
+          return;
+        }
+        if (origin && !isSameDomainOrigin(origin, hostname, isHttpsPrimary)) {
+          res.status(403).json({ error: "Cross-origin request rejected" });
+          return;
+        }
+      }
+    }
+
+    if (!resolvedUserId) {
+      res.status(403).send("Forbidden");
+      return;
+    }
+
+    const meta = await storage.readMeta(resolvedUserId, target.instanceId);
+    if (!meta) {
+      res.setHeader("X-Robots-Tag", "noindex, nofollow");
+      res.status(404).send("Instance not found");
+      return;
+    }
+
+    await proxyGuestDomainHttp(req, res, {
+      userId: resolvedUserId,
+      meta,
+      port: target.port,
+      hostname,
+      isPrivate: target.access === "private",
+      preserveHost: target.preserveHost
+    });
+  });
 
   app.use((req, res, next) => {
     res.setHeader("X-Content-Type-Options", "nosniff");
@@ -214,8 +508,87 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     "/mcp",
     auth.requireAuth,
     express.json({ limit: "2mb" }),
-    createMcpHandler({ vmManager, storage, shares, appOrigin: config.appOrigin })
+    createMcpHandler({
+      vmManager,
+      storage,
+      shares,
+      domains,
+      config,
+      appOrigin: config.appOrigin,
+      onDomainRemoved: disconnectDomainProxies
+    })
   );
+
+  // Primary-origin -> Custom-domain authenticated handoff (issues single-use 60s ticket)
+  app.get("/auth/domain-handoff", async (req, res) => {
+    res.setHeader("Cache-Control", "no-store");
+    res.setHeader("Referrer-Policy", "no-referrer");
+    const rawHost = typeof req.query.host === "string" ? req.query.host : "";
+    const targetHostname = extractRequestHostname(rawHost);
+    if (!targetHostname || isPrimaryOrInternalHost(targetHostname)) {
+      res.status(400).send("Invalid target domain");
+      return;
+    }
+
+    // Only ever redirect to an active registered domain route or valid wildcard preview subdomain (no open redirect)
+    const target = resolveCustomDomainTarget(targetHostname);
+    if (!target) {
+      res.status(404).send("Domain route not found");
+      return;
+    }
+
+    const ctx = await auth.authenticateRequestContext(req);
+    if (!ctx || ctx.authKind !== "session") {
+      const returnTo = isSafeRelativeRedirect(req.originalUrl) ?? "/";
+      res.redirect(302, `/auth/login?returnTo=${encodeURIComponent(returnTo)}`);
+      return;
+    }
+
+    if (target.kind === "explicit") {
+      if (target.userId !== ctx.user.id) {
+        res.status(403).type("html").send(`<!doctype html><meta charset="utf-8"><title>Access Denied — Kernbox</title><body style="font-family:sans-serif;background:#0a0e14;color:#e6edf6;padding:32px"><h1>Access denied</h1><p>This private domain belongs to another Kernbox user.</p></body>`);
+        return;
+      }
+    } else {
+      const meta = await storage.readMeta(ctx.user.id, target.instanceId);
+      if (!meta) {
+        res.status(404).type("html").send(`<!doctype html><meta charset="utf-8"><title>Instance Not Found — Kernbox</title><body style="font-family:sans-serif;background:#0a0e14;color:#e6edf6;padding:32px"><h1>Instance not found</h1><p>You do not own an instance matching this preview subdomain.</p></body>`);
+        return;
+      }
+    }
+
+    pruneExpiredDomainTickets();
+    if (pendingDomainTickets.size >= MAX_PENDING_DOMAIN_TICKETS) {
+      // Evict oldest entry to stay bounded
+      const oldest = pendingDomainTickets.keys().next().value;
+      if (oldest) pendingDomainTickets.delete(oldest);
+    }
+
+    const jti = crypto.randomBytes(16).toString("base64url");
+    pendingDomainTickets.set(jti, Date.now() + DOMAIN_TICKET_TTL_SECONDS * 1000);
+
+    const ticket = signDomainHandoffTicket(config.sessionSecret, {
+      jti,
+      u: ctx.user.id,
+      h: targetHostname,
+      r: target.scopeKey
+    });
+    const safeNext = isSafeRelativeRedirect(req.query.next) ?? "/";
+
+    // Preserve non-standard HTTP port in local dev / tests while using clean HTTPS on Cloudron
+    let portSuffix = "";
+    if (primaryOriginUrl.port) {
+      portSuffix = `:${primaryOriginUrl.port}`;
+    } else if (!isHttpsPrimary && typeof req.headers.host === "string") {
+      const colonIdx = req.headers.host.lastIndexOf(":");
+      if (colonIdx > 0 && /^\d+$/.test(req.headers.host.slice(colonIdx + 1))) {
+        portSuffix = req.headers.host.slice(colonIdx);
+      }
+    }
+
+    const dest = `${primaryOriginUrl.protocol}//${targetHostname}${portSuffix}/__kernbox_auth?ticket=${encodeURIComponent(ticket)}&next=${encodeURIComponent(safeNext)}`;
+    res.redirect(302, dest);
+  });
 
   // Auth routes
   app.use("/auth", express.json({ limit: "2mb" }), auth.createRouter());
@@ -256,7 +629,13 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         maxDiskGiB: config.maxDiskGiB,
         idleTimeoutMinutes: Math.round(config.idleTimeoutMs / 60_000),
         maxSnapshotsPerInstance: config.maxSnapshotsPerInstance,
-        maxTemplatesPerUser: config.maxTemplatesPerUser
+        maxTemplatesPerUser: config.maxTemplatesPerUser,
+        maxDomainsPerUser: config.maxDomainsPerUser,
+        previewWildcardDomain: config.previewWildcardDomain,
+        cloudronAliasDomains: config.cloudronAliasDomains,
+        allowedCustomDomains: config.allowedCustomDomains,
+        allowPublicDomainRoutes: config.allowPublicDomainRoutes,
+        wispMaxStreams: config.wispMaxStreams
       }
     });
   });
@@ -1037,6 +1416,11 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       return;
     }
     try {
+      const boundDomains = domains.listForInstance(req.user!.id, id);
+      disconnectInstanceProxies(req.user!.id, id);
+      for (const route of boundDomains) {
+        disconnectDomainProxies(route.hostname);
+      }
       await vmManager.deleteInstance(req.user!.id, id);
       res.json({ ok: true });
     } catch (err) {
@@ -1277,6 +1661,114 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       return;
     }
     disconnectShareProxies(token);
+    res.json({ ok: true });
+  });
+
+  // ---- Custom Domain & Wildcard Subdomain Port Routing ----
+
+  api.get("/domains", auth.requireScope("read"), (req: AuthenticatedRequest, res) => {
+    res.json({
+      domains: domains.listForUser(req.user!.id),
+      previewWildcardDomain: config.previewWildcardDomain,
+      cloudronAliasDomains: config.cloudronAliasDomains,
+      allowedCustomDomains: config.allowedCustomDomains,
+      allowPublicDomainRoutes: config.allowPublicDomainRoutes,
+      maxDomainsPerUser: config.maxDomainsPerUser
+    });
+  });
+
+  api.get("/instances/:id/domains", auth.requireScope("read"), async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    if (!isValidInstanceId(id)) {
+      res.status(400).json({ error: "Invalid instance ID" });
+      return;
+    }
+    const meta = await storage.readMeta(req.user!.id, id);
+    if (!meta) {
+      res.status(404).json({ error: "Instance not found" });
+      return;
+    }
+    res.json({ domains: domains.listForInstance(req.user!.id, id) });
+  });
+
+  api.post("/instances/:id/domains", auth.requireScope("exec"), async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    if (!isValidInstanceId(id)) {
+      res.status(400).json({ error: "Invalid instance ID" });
+      return;
+    }
+    const meta = await storage.readMeta(req.user!.id, id);
+    if (!meta) {
+      res.status(404).json({ error: "Instance not found" });
+      return;
+    }
+    if (meta.computeMode === "browser") {
+      res.status(400).json({ error: "Custom domain routing is only available for Server-Compute instances" });
+      return;
+    }
+    try {
+      const hostname = typeof req.body?.hostname === "string" ? req.body.hostname : "";
+      const port = Number(req.body?.port);
+      const access = req.body?.access === "public" ? "public" : "private";
+      const preserveHost = req.body?.preserveHost === true;
+      const label = typeof req.body?.label === "string" ? req.body.label : "";
+      const domain = await domains.createRoute({
+        userId: req.user!.id,
+        instanceId: id,
+        hostname,
+        port,
+        access,
+        preserveHost,
+        label
+      });
+      res.status(201).json({ domain });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.patch("/instances/:id/domains/:routeId", auth.requireScope("exec"), async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    const routeId = paramStr(req.params.routeId);
+    if (!isValidInstanceId(id) || !routeId) {
+      res.status(400).json({ error: "Invalid instance ID or domain route ID" });
+      return;
+    }
+    try {
+      const before = domains.getById(routeId);
+      const patch: { port?: number; access?: "private" | "public"; preserveHost?: boolean; label?: string } = {};
+      if (req.body?.port !== undefined) patch.port = Number(req.body.port);
+      if (req.body?.access !== undefined) patch.access = req.body.access;
+      if (req.body?.preserveHost !== undefined) patch.preserveHost = Boolean(req.body.preserveHost);
+      if (req.body?.label !== undefined) patch.label = typeof req.body.label === "string" ? req.body.label : "";
+
+      const updated = await domains.updateRoute(req.user!.id, id, routeId, patch);
+      if (!updated) {
+        res.status(404).json({ error: "Domain route not found" });
+        return;
+      }
+      if (before && (before.port !== updated.port || before.access !== updated.access || before.preserveHost !== updated.preserveHost)) {
+        disconnectDomainProxies(updated.hostname);
+      }
+      res.json({ domain: updated });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.delete("/instances/:id/domains/:routeId", auth.requireScope("exec"), async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    const routeId = paramStr(req.params.routeId);
+    if (!isValidInstanceId(id) || !routeId) {
+      res.status(400).json({ error: "Invalid instance ID or domain route ID" });
+      return;
+    }
+    const removed = await domains.deleteRoute(req.user!.id, id, routeId);
+    if (!removed) {
+      res.status(404).json({ error: "Domain route not found" });
+      return;
+    }
+    disconnectDomainProxies(removed.hostname);
     res.json({ ok: true });
   });
 
@@ -1557,6 +2049,186 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
 
   app.use("/api", api);
 
+  const readRequestBodyWithLimit = async (
+    req: express.Request,
+    maxBytes: number
+  ): Promise<{ ok: true; body?: Uint8Array } | { ok: false }> => {
+    const method = req.method.toUpperCase();
+    if (method === "GET" || method === "HEAD") {
+      return { ok: true };
+    }
+    const contentLength = Number.parseInt(String(req.headers["content-length"] || ""), 10);
+    if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+      return { ok: false };
+    }
+    const chunks: Buffer[] = [];
+    let total = 0;
+    for await (const chunk of req) {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      total += buf.byteLength;
+      if (total > maxBytes) {
+        return { ok: false };
+      }
+      chunks.push(buf);
+    }
+    return chunks.length > 0 ? { ok: true, body: Buffer.concat(chunks) } : { ok: true };
+  };
+
+  /**
+   * Root-path (`/`) HTTP proxy for custom alias domains and wildcard preview subdomains.
+   * Runs on an isolated origin (separate from `config.appOrigin`), so `CSP: sandbox` is not
+   * required — enabling full root-relative apps (ZeroNetX, Grafana, code-server, Jupyter, Next.js)
+   * with iframes, localStorage, guest cookies (forced host-only), and WebSockets.
+   */
+  const proxyGuestDomainHttp = async (
+    req: express.Request,
+    res: express.Response,
+    opts: {
+      userId: string;
+      meta: { id: string; name: string };
+      port: number;
+      hostname: string;
+      isPrivate: boolean;
+      preserveHost: boolean;
+    }
+  ) => {
+    try {
+      const subPath = req.originalUrl || "/";
+      const forwardHeaders = new Headers();
+      for (const [k, v] of Object.entries(req.headers)) {
+        const lower = k.toLowerCase();
+        if (
+          lower === "host" ||
+          lower === "cookie" ||
+          lower === "content-length" ||
+          lower === "connection" ||
+          lower === "keep-alive" ||
+          lower === "transfer-encoding" ||
+          lower === "upgrade" ||
+          lower === "te" ||
+          lower === "trailer" ||
+          lower === "proxy-connection" ||
+          lower === "proxy-authorization"
+        ) {
+          continue;
+        }
+        const val = Array.isArray(v) ? v.join(", ") : v;
+        if (typeof val === "string" && !/[\r\n\0]/.test(k) && !/[\r\n\0]/.test(val)) {
+          forwardHeaders.set(k, val);
+        }
+      }
+      // Forward guest app's own cookies while stripping Kernbox session/domain-auth cookies
+      const guestCookies = filterGuestCookieHeader(req.headers.cookie);
+      if (guestCookies) {
+        forwardHeaders.set("cookie", guestCookies);
+      }
+      if (opts.preserveHost) {
+        forwardHeaders.set("host", opts.hostname);
+      }
+      forwardHeaders.set("x-forwarded-host", typeof req.headers.host === "string" && !/[\r\n\0]/.test(req.headers.host) ? req.headers.host : opts.hostname);
+      forwardHeaders.set("x-forwarded-proto", isHttpsPrimary ? "https" : req.protocol || "http");
+
+      const method = req.method.toUpperCase();
+      const bodyResult = await readRequestBodyWithLimit(req, config.maxUploadBytes);
+      if (!bodyResult.ok) {
+        res.status(413).send("Request body too large");
+        return;
+      }
+
+      const guestRes = await vmManager.fetchFromGuest(opts.userId, opts.meta.id, opts.port, subPath, {
+        method,
+        headers: forwardHeaders,
+        body: bodyResult.body as BodyInit | undefined
+      });
+      res.status(guestRes.status);
+      res.setHeader("X-Content-Type-Options", "nosniff");
+      res.setHeader("Referrer-Policy", "same-origin");
+      if (opts.isPrivate) {
+        res.setHeader("X-Robots-Tag", "noindex, nofollow");
+      }
+
+      let hasFrameOptions = false;
+      guestRes.headers.forEach((v, k) => {
+        const lower = k.toLowerCase();
+        if (
+          lower === "transfer-encoding" ||
+          lower === "connection" ||
+          lower === "keep-alive" ||
+          lower === "set-cookie" ||
+          lower === "strict-transport-security"
+        ) {
+          return;
+        }
+        if (lower === "x-frame-options") hasFrameOptions = true;
+        if (lower === "location") {
+          res.setHeader(k, rewriteGuestLoopbackLocation(v, opts.port));
+          return;
+        }
+        res.setHeader(k, v);
+      });
+      if (!hasFrameOptions && opts.isPrivate) {
+        res.setHeader("X-Frame-Options", "SAMEORIGIN");
+      }
+
+      // Forward guest Set-Cookie headers individually, stripping Domain= and blocking kernbox_* names
+      const rawSetCookies = typeof guestRes.headers.getSetCookie === "function" ? guestRes.headers.getSetCookie() : [];
+      for (const rawCookie of rawSetCookies) {
+        const sanitized = sanitizeGuestSetCookie(rawCookie);
+        if (sanitized) {
+          res.append("Set-Cookie", sanitized);
+        }
+      }
+
+      // Stream guest response directly to prevent heap OOM on large ZeroNet / media downloads
+      if (guestRes.body && method !== "HEAD" && guestRes.status !== 204 && guestRes.status !== 304) {
+        const nodeStream = Readable.fromWeb(guestRes.body as unknown as NodeWebReadableStream);
+        res.on("close", () => {
+          if (!nodeStream.destroyed) nodeStream.destroy();
+        });
+        await new Promise<void>((resolve) => {
+          nodeStream.on("error", () => {
+            if (!res.writableEnded) res.end();
+            resolve();
+          });
+          res.on("finish", resolve);
+          res.on("close", resolve);
+          nodeStream.pipe(res);
+        });
+      } else {
+        res.end();
+      }
+    } catch (err) {
+      const detail = escapeHtmlServer(errorMessage(err));
+      const safeName = escapeHtmlServer(opts.meta.name);
+      res.setHeader("X-Robots-Tag", "noindex, nofollow");
+      res.setHeader("Cache-Control", "no-store");
+      res.status(502).type("html").send(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>App Offline — ${escapeHtmlServer(opts.hostname)}</title>
+  <style>
+    body { margin:0; min-height:100dvh; display:flex; align-items:center; justify-content:center; padding:24px; background:#0a0e14; color:#e6edf6; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; }
+    .card { max-width:440px; width:100%; background:#111722; border:1px solid #222e42; border-radius:14px; padding:24px; }
+    h1 { margin:0 0 8px; font-size:18px; }
+    p { margin:0 0 12px; color:#94a3b8; font-size:14px; line-height:1.5; }
+    .err { font-size:12px; color:#64748b; font-family:ui-monospace,monospace; margin-bottom:16px; }
+    button { width:100%; padding:10px 12px; border-radius:8px; font-size:13.5px; font-weight:600; cursor:pointer; border:1px solid #0ea5e9; background:#0ea5e9; color:#04131c; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h1>Service offline</h1>
+    <p>${opts.isPrivate ? `Instance <strong>${safeName}</strong> is not accepting HTTP connections on <code>127.0.0.1:${opts.port}</code> yet.` : "The application behind this domain is currently offline. Try again in a moment."}</p>
+    ${opts.isPrivate ? `<div class="err">${detail}</div>` : ""}
+    <button onclick="location.reload()">↻ Retry</button>
+  </div>
+</body>
+</html>`);
+    }
+  };
+
   const proxyGuestPreviewHttp = async (
     req: express.Request,
     res: express.Response,
@@ -1594,21 +2266,18 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         ) {
           continue;
         }
-        if (typeof v === "string") forwardHeaders.set(k, v);
+        if (typeof v === "string" && !/[\r\n\0]/.test(k) && !/[\r\n\0]/.test(v)) forwardHeaders.set(k, v);
       }
       const method = req.method.toUpperCase();
-      let body: Uint8Array | undefined;
-      if (method !== "GET" && method !== "HEAD") {
-        const chunks: Buffer[] = [];
-        for await (const chunk of req) {
-          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-        }
-        if (chunks.length > 0) body = Buffer.concat(chunks);
+      const bodyResult = await readRequestBodyWithLimit(req, config.maxUploadBytes);
+      if (!bodyResult.ok) {
+        res.status(413).send("Request body too large");
+        return;
       }
       const guestRes = await vmManager.fetchFromGuest(userId, meta.id, port, subPath, {
         method,
         headers: forwardHeaders,
-        body: body as BodyInit | undefined
+        body: bodyResult.body as BodyInit | undefined
       });
       res.status(guestRes.status);
       // Isolate guest-served pages in an opaque origin so they cannot call Kernbox's own /api or /ws endpoints
@@ -1826,18 +2495,15 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         if (typeof v === "string") forwardHeaders.set(k, v);
       }
       const method = req.method.toUpperCase();
-      let body: Uint8Array | undefined;
-      if (method !== "GET" && method !== "HEAD") {
-        const chunks: Buffer[] = [];
-        for await (const chunk of req) {
-          chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
-        }
-        if (chunks.length > 0) body = Buffer.concat(chunks);
+      const bodyResult = await readRequestBodyWithLimit(req, config.maxUploadBytes);
+      if (!bodyResult.ok) {
+        res.status(413).send("Request body too large");
+        return;
       }
       const guestRes = await vmManager.fetchFromGuest(share.userId, share.instanceId, share.port, subPath, {
         method,
         headers: forwardHeaders,
-        body: body as BodyInit | undefined
+        body: bodyResult.body as BodyInit | undefined
       });
       res.status(guestRes.status);
       res.setHeader("Content-Security-Policy", "sandbox allow-scripts allow-forms allow-popups allow-downloads");
@@ -1956,6 +2622,12 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         port: number;
         targetPath: string;
         shareToken?: string;
+        domainHostname?: string;
+        hostHeader?: string;
+        forwardedHost?: string;
+        forwardedProto?: string;
+        forwardGuestCookies?: boolean;
+        forwardAuthHeaders?: boolean;
         expiresAtMs?: number | null;
       }): Promise<void> => {
         const instKey = `${opts.userId}:${opts.instanceId}`;
@@ -1981,6 +2653,12 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
           shareSet = activeProxySocketsByShare.get(opts.shareToken) || new Set<() => void>();
           activeProxySocketsByShare.set(opts.shareToken, shareSet);
         }
+        let domainSet: Set<() => void> | null = null;
+        const domainKey = opts.domainHostname ? opts.domainHostname.toLowerCase() : null;
+        if (domainKey) {
+          domainSet = activeProxySocketsByDomain.get(domainKey) || new Set<() => void>();
+          activeProxySocketsByDomain.set(domainKey, domainSet);
+        }
 
         let lastTouchMs = 0;
         let expiryTimer: NodeJS.Timeout | null = null;
@@ -1998,10 +2676,19 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
               shareSet.delete(closeTunnel);
               if (shareSet.size === 0) activeProxySocketsByShare.delete(opts.shareToken);
             }
+            if (domainSet && domainKey) {
+              domainSet.delete(closeTunnel);
+              if (domainSet.size === 0) activeProxySocketsByDomain.delete(domainKey);
+            }
           }
         };
 
         closeTunnel = bridgeHttpUpgradeToGuest(req, socket, head, guestSock, opts.port, opts.targetPath, {
+          hostHeader: opts.hostHeader,
+          forwardedHost: opts.forwardedHost,
+          forwardedProto: opts.forwardedProto,
+          forwardGuestCookies: opts.forwardGuestCookies,
+          forwardAuthHeaders: opts.forwardAuthHeaders,
           onActivity: () => {
             const now = Date.now();
             if (now - lastTouchMs >= 10_000) {
@@ -2015,6 +2702,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         if (closeTunnel) {
           instSet.add(closeTunnel);
           shareSet?.add(closeTunnel);
+          domainSet?.add(closeTunnel);
           if (opts.expiresAtMs && Number.isFinite(opts.expiresAtMs)) {
             const delayMs = opts.expiresAtMs - Date.now();
             if (delayMs <= 0) {
@@ -2035,6 +2723,89 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
           }
         }
       };
+
+      // 0. Top-level Host Router for non-primary custom alias & wildcard preview domains
+      // Never allows non-primary domains to reach Kernbox's /ws/*, /preview/*, or /share/* handlers.
+      const rawHost = req.headers.host;
+      const reqHostname = extractRequestHostname(rawHost);
+      if (rawHost !== undefined && !reqHostname) {
+        socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
+        socket.destroy();
+        return;
+      }
+      if (!isPrimaryOrInternalHost(reqHostname)) {
+        const hostname = reqHostname!;
+        const target = resolveCustomDomainTarget(hostname);
+        if (!target) {
+          socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+
+        let resolvedUserId = target.userId;
+        let expiresAtMs: number | null = null;
+
+        if (target.access === "private") {
+          // Strict CSWSH protection for private custom domains
+          const origin = req.headers.origin;
+          const fetchSite = String(req.headers["sec-fetch-site"] || "").toLowerCase();
+          if (fetchSite === "cross-site") {
+            socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+            socket.destroy();
+            return;
+          }
+          if (origin && !isSameDomainOrigin(origin, hostname, isHttpsPrimary)) {
+            socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+            socket.destroy();
+            return;
+          }
+
+          const domCookieName = domainAuthCookieName(isHttpsPrimary);
+          const cookies = parseCookies(req.headers.cookie);
+          const rawDomCookie = cookies[domCookieName];
+          const verified = rawDomCookie ? verifyDomainAuthCookie(config.sessionSecret, rawDomCookie) : null;
+          const cookieValid =
+            verified !== null &&
+            verified.h === hostname &&
+            verified.r === target.scopeKey &&
+            (target.kind === "explicit" ? verified.u === target.userId : true);
+          if (!cookieValid) {
+            socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+            socket.destroy();
+            return;
+          }
+          resolvedUserId = verified.u;
+          expiresAtMs = verified.exp * 1000;
+        }
+
+        if (!resolvedUserId) {
+          socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+        const meta = await storage.readMeta(resolvedUserId, target.instanceId);
+        if (!meta) {
+          socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+
+        const targetPath = `${url.pathname || "/"}${url.search}`;
+        await attachTrackedGuestUpgrade({
+          userId: resolvedUserId,
+          instanceId: meta.id,
+          port: target.port,
+          targetPath,
+          domainHostname: hostname,
+          hostHeader: target.preserveHost ? hostname : undefined,
+          forwardedHost: typeof rawHost === "string" ? rawHost : hostname,
+          forwardedProto: isHttpsPrimary ? "https" : "http",
+          forwardGuestCookies: true,
+          forwardAuthHeaders: true,
+          expiresAtMs
+        });
+        return;
+      }
 
       // 0a. Public share WebSocket passthrough (/share/:token/* -> guest 127.0.0.1:<port> via vsock)
       const shareWsMatch = WS_SHARE_PATH_RE.exec(url.pathname);
@@ -2502,6 +3273,8 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
     activeProxySocketsByInstance.clear();
     activeProxySocketsByShare.clear();
+    activeProxySocketsByDomain.clear();
+    pendingDomainTickets.clear();
     for (const sess of chunkedImports.values()) {
       await fsp.rm(sess.tmpPath, { force: true }).catch(() => {});
     }
@@ -2518,13 +3291,13 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     });
   };
 
-  return { server, port: actualPort, config, storage, secrets, shares, tokens, auth, vmManager, wisp, close };
+  return { server, port: actualPort, config, storage, secrets, shares, domains, tokens, auth, vmManager, wisp, close };
 }
 
 /**
- * Bridges an HTTP Upgrade (WebSocket, HMR, OpenTerminal, ttyd, code-server, Jupyter, etc.)
+ * Bridges an HTTP Upgrade (WebSocket, HMR, OpenTerminal, ttyd, code-server, Jupyter, ZeroNetX, etc.)
  * directly to a guest loopback port over `GuestSocket`, stripping Kernbox credentials
- * (`Cookie`/`Authorization`/`Proxy-Authorization`) and guarding against request smuggling.
+ * and guarding against request smuggling.
  */
 function bridgeHttpUpgradeToGuest(
   req: http.IncomingMessage,
@@ -2533,7 +3306,15 @@ function bridgeHttpUpgradeToGuest(
   guestSocket: GuestSocket,
   port: number,
   targetPath: string,
-  hooks?: { onActivity?: () => void; onClose?: () => void }
+  hooks?: {
+    hostHeader?: string;
+    forwardedHost?: string;
+    forwardedProto?: string;
+    forwardGuestCookies?: boolean;
+    forwardAuthHeaders?: boolean;
+    onActivity?: () => void;
+    onClose?: () => void;
+  }
 ): (() => void) | null {
   const method = (req.method || "GET").toUpperCase();
   const safeTarget = targetPath.startsWith("/") ? targetPath : `/${targetPath}`;
@@ -2547,17 +3328,42 @@ function bridgeHttpUpgradeToGuest(
     return null;
   }
 
-  const lines: string[] = [`${method} ${safeTarget} HTTP/1.1`, `Host: 127.0.0.1:${port}`];
+  const resolvedHost =
+    hooks?.hostHeader && !/[\r\n\0]/.test(hooks.hostHeader) ? hooks.hostHeader : `127.0.0.1:${port}`;
+  const lines: string[] = [`${method} ${safeTarget} HTTP/1.1`, `Host: ${resolvedHost}`];
+  const mergedGuestCookies: string[] = [];
   for (let i = 0; i < req.rawHeaders.length; i += 2) {
     const name = req.rawHeaders[i];
     const value = req.rawHeaders[i + 1];
     if (/[\r\n\0]/.test(name) || /[\r\n\0]/.test(value)) continue;
     const lower = name.toLowerCase();
-    // Never forward Kernbox session cookies or API/proxy credentials into guest VMs
-    if (lower === "host" || lower === "cookie" || lower === "authorization" || lower === "proxy-authorization") continue;
+    if (lower === "host" || lower === "proxy-authorization") continue;
+    if (lower === "cookie") {
+      if (hooks?.forwardGuestCookies) {
+        const filtered = filterGuestCookieHeader(value);
+        if (filtered) mergedGuestCookies.push(filtered);
+      }
+      continue;
+    }
+    if (lower === "authorization") {
+      if (hooks?.forwardAuthHeaders) {
+        lines.push(`${name}: ${value}`);
+      }
+      continue;
+    }
+    if (lower === "x-forwarded-host" || lower === "x-forwarded-proto") continue;
     // Sandboxed CSP preview pages send Origin: null; omit it so strict guest WS servers accept the upgrade
     if (lower === "origin" && value === "null") continue;
     lines.push(`${name}: ${value}`);
+  }
+  if (mergedGuestCookies.length > 0) {
+    lines.push(`Cookie: ${mergedGuestCookies.join("; ")}`);
+  }
+  if (hooks?.forwardedHost && !/[\r\n\0]/.test(hooks.forwardedHost)) {
+    lines.push(`X-Forwarded-Host: ${hooks.forwardedHost}`);
+  }
+  if (hooks?.forwardedProto && !/[\r\n\0]/.test(hooks.forwardedProto)) {
+    lines.push(`X-Forwarded-Proto: ${hooks.forwardedProto}`);
   }
   const upgradeHeader = Buffer.from(lines.join("\r\n") + "\r\n\r\n", "latin1");
 
@@ -2653,6 +3459,17 @@ function escapeHtmlServer(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
+function isSameDomainOrigin(origin: string, expectedHostname: string, requireHttps = false): boolean {
+  if (!origin || origin === "null") return false;
+  try {
+    const parsed = new URL(origin);
+    const protoOk = requireHttps ? parsed.protocol === "https:" : parsed.protocol === "http:" || parsed.protocol === "https:";
+    return protoOk && parsed.hostname.toLowerCase() === expectedHostname.toLowerCase();
+  } catch {
+    return false;
+  }
+}
+
 function isAllowedOrigin(origin: string, hostHeader: string | undefined, appOrigin: string): boolean {
   try {
     const parsedOrigin = new URL(origin);
@@ -2675,7 +3492,8 @@ function errorMessage(err: unknown): string {
 
 function statusForError(err: unknown): number {
   const msg = errorMessage(err).toLowerCase();
-  if (msg.includes("ambiguous") || msg.includes("stop the instance before")) return 409;
+  if (msg.includes("ambiguous") || msg.includes("stop the instance before") || msg.includes("already in use")) return 409;
+  if (msg.includes("disabled by administrator") || msg.includes("not permitted")) return 403;
   if (msg.includes("not found")) return 404;
   if (msg.includes("limit reached")) return 429;
   return 400;

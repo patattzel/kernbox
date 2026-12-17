@@ -30,7 +30,7 @@ const CLOSE_REASON_BLOCKED = 0x48;
 
 const INITIAL_BUFFER_PACKETS = 128;
 const CONNECT_TIMEOUT_MS = 15_000;
-const MAX_STREAMS_PER_CLIENT = 128;
+const DEFAULT_MAX_STREAMS_PER_CLIENT = 256;
 
 function parseIpv6Groups(ip: string): number[] | null {
   const zoneIdx = ip.indexOf("%");
@@ -164,6 +164,7 @@ export type EgressPolicyLookupFn = (userId: string, instanceId: string) => Insta
 
 export interface SafeWispServerOptions {
   allowPrivateNetwork: boolean;
+  maxStreamsPerClient?: number;
   log?: (msg: string) => void;
   meshConnect?: MeshConnectFn;
   egressPolicyLookup?: EgressPolicyLookupFn;
@@ -195,6 +196,7 @@ export function parseMeshTarget(hostname: string): string | null {
  */
 export class SafeWispServer {
   private readonly allowPrivateNetwork: boolean;
+  private readonly maxStreamsPerClient: number;
   private readonly log: (msg: string) => void;
   private readonly token: string;
   private meshConnect: MeshConnectFn | null;
@@ -205,6 +207,10 @@ export class SafeWispServer {
 
   constructor(opts: SafeWispServerOptions) {
     this.allowPrivateNetwork = opts.allowPrivateNetwork;
+    this.maxStreamsPerClient = Math.max(
+      16,
+      Math.min(2048, Math.floor(opts.maxStreamsPerClient ?? DEFAULT_MAX_STREAMS_PER_CLIENT))
+    );
     this.log = opts.log ?? (() => {});
     this.meshConnect = opts.meshConnect ?? null;
     this.egressPolicyLookup = opts.egressPolicyLookup ?? null;
@@ -361,7 +367,7 @@ export class SafeWispServer {
       const payload = msg.subarray(5);
 
       if (type === PACKET_CONNECT) {
-        if (streams.size >= MAX_STREAMS_PER_CLIENT || streams.has(streamId)) {
+        if (streams.size >= this.maxStreamsPerClient || streams.has(streamId)) {
           sendSafe(makeClosePacket(streamId, CLOSE_REASON_INVALID_INFO));
           return;
         }

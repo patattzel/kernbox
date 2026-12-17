@@ -3,7 +3,7 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
     openapi: "3.1.0",
     info: {
       title: "Kernbox API",
-      version: "0.16.0",
+      version: "0.17.0",
       description:
         "Self-hosted Linux playground & code-execution sandbox API powered by unkernel on Cloudron. Authenticate using `Authorization: Bearer kbx_...` Personal Access Tokens. Path parameter `{id}` accepts either the full instance ID (e.g. `devbox-1a2b3c4d`) or a unique instance name (e.g. `devbox`)."
     },
@@ -441,6 +441,60 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
           summary: "Create a public preview share link for a guest port (scope: exec)",
           parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
           responses: { "201": { description: "Created share link" } }
+        }
+      },
+      "/api/domains": {
+        get: {
+          summary: "List custom domain routes owned by the authenticated user and server domain settings (scope: read)",
+          responses: { "200": { description: "Custom domain routes and wildcard preview config" } }
+        }
+      },
+      "/api/instances/{id}/domains": {
+        get: {
+          summary: "List custom domain routes mapped to an instance (scope: read)",
+          parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+          responses: { "200": { description: "Instance custom domain routes" } }
+        },
+        post: {
+          summary: "Map a Cloudron alias domain to a guest TCP port at root / without CSP sandbox (scope: exec)",
+          parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["hostname", "port"],
+                  properties: {
+                    hostname: { type: "string", description: "Cloudron alias domain (e.g. zeronet.example.com)" },
+                    port: { type: "integer", minimum: 1, maximum: 65535 },
+                    access: { type: "string", enum: ["private", "public"], default: "private" },
+                    preserveHost: { type: "boolean", default: false },
+                    label: { type: "string" }
+                  }
+                }
+              }
+            }
+          },
+          responses: { "201": { description: "Created custom domain route" } }
+        }
+      },
+      "/api/instances/{id}/domains/{routeId}": {
+        patch: {
+          summary: "Update a custom domain route's port, access mode, host-forwarding, or label (scope: exec)",
+          parameters: [
+            { name: "id", in: "path", required: true, schema: { type: "string" } },
+            { name: "routeId", in: "path", required: true, schema: { type: "string" } }
+          ],
+          responses: { "200": { description: "Updated custom domain route" } }
+        },
+        delete: {
+          summary: "Remove a custom domain route and sever active WebSocket tunnels (scope: exec)",
+          parameters: [
+            { name: "id", in: "path", required: true, schema: { type: "string" } },
+            { name: "routeId", in: "path", required: true, schema: { type: "string" } }
+          ],
+          responses: { "200": { description: "Deleted" } }
         }
       },
       "/mcp": {

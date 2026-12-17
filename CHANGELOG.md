@@ -2,6 +2,26 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.17.0] - 2026-12-17
+
+### Added
+- **Cloudron `multiDomain: true`, Custom Alias Domains & Automatic Wildcard Subdomain Port Routing**:
+  - Enabled `"multiDomain": true` in `CloudronManifest.json` so Cloudron admins can attach custom alias domains (e.g. `zeronet.yourdomain.com`) or wildcard aliases (`*.apps.yourdomain.com`) under **Cloudron → Location → Aliases**.
+  - Added top-level HTTP & WebSocket Host routing to proxy any guest TCP port directly at root `/` **without** `CSP: sandbox` — enabling root-path apps with iframes, cookies, and WebSockets (**ZeroNetX + Tor**, Grafana, code-server, JupyterLab, Next.js, OpenTerminal) on their own origin.
+  - Added **Zero-Config `CLOUDRON_ALIAS_DOMAINS` auto-discovery**: automatically detects wildcard aliases (`*.apps.yourdomain.com`) for instant private root-path previews (`https://<port>-<instanceId>.apps.yourdomain.com/`, overrideable via `PREVIEW_WILDCARD_DOMAIN` or disabled with `off`) and surfaces exact Cloudron aliases as 1-click chips in the **Preview & Custom Domains** modal.
+  - Added full Custom Domain management UI (Private owner-only / Public access toggle, optional `Preserve Host` header toggle, Copy/Open/Remove, topbar badges), REST API (`/api/domains`, `/api/instances/:id/domains`, `/api/instances/:id/domains/:routeId`), OpenAPI 3.1 docs, and 3 new MCP tools (`kernbox_list_domains`, `kernbox_create_domain`, `kernbox_delete_domain` — now **25 MCP tools** total).
+  - Added configurable `WISP_MAX_STREAMS` (default raised from `128` → `256`, clamped `32..1024`) for P2P/Tor workloads, plus `ALLOWED_CUSTOM_DOMAINS`, `MAX_DOMAINS_PER_USER` (default `5`), and `ALLOW_PUBLIC_DOMAIN_ROUTES`.
+- **Built-In `🧅 ZeroNetX + Tor (Debian)` Blueprint Builder Preset**:
+  - One-click Debian 13 Blueprint Builder recipe that installs Tor and `ZeroNetX/ZeroNet` (using prebuilt ARM64 `apt` Python wheels + venv), configures a Tor hidden service with persistent `/work/tor-data` & `/work/zeronet-data`, and launches ZeroNetX on `127.0.0.1:43110` (`--tor always`).
+
+### Security
+- **Strict Origin & Cookie Isolation for Multi-Domain Routing**:
+  - Hardened primary HTTPS cookies to `__Host-kernbox_session` and `__Host-kernbox_oidc_tx` (host-only, `Secure`, `HttpOnly`, `SameSite=Lax`, no `Domain`) to defeat sibling/child subdomain cookie tossing.
+  - Added single-use 60s HMAC handoff tickets (`/auth/domain-handoff` → `/__kernbox_auth`) issuing scoped `__Host-kernbox_dom_auth` cookies and explicit `/__kernbox_logout` cleanup, with strict open-redirect protection on `returnTo` and handoff targets.
+  - Stripped Kernbox cookies from forwarded HTTP & WebSocket `Cookie` headers, sanitized guest `Set-Cookie` headers (stripping `Domain=` and blocking `kernbox_*` shadowing), stripped guest `Strict-Transport-Security`, enforced HTTPS-aware CSRF & WebSocket CSWSH checks, streamed guest HTTP responses via `Readable.fromWeb` (preventing heap OOM), and actively terminated live WebSocket tunnels upon route deletion/modification.
+  - Restricted Express `trust proxy` to `CLOUDRON_PROXY_IP` (+ `loopback`) when running on Cloudron.
+  - Bumped Service Worker cache to `kernbox-shell-v31` and updated OpenAPI / MCP server versions to `0.17.0`.
+
 ## [0.16.0] - 2026-12-14
 
 ### Added

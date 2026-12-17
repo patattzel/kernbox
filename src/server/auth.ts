@@ -8,7 +8,9 @@ import type { ApiTokenStore } from "./tokens.js";
 import type { AuthUser, TokenScope } from "./types.js";
 
 const SESSION_COOKIE = "kernbox_session";
+const HOST_SESSION_COOKIE = "__Host-kernbox_session";
 const OIDC_TX_COOKIE = "kernbox_oidc_tx";
+const HOST_OIDC_TX_COOKIE = "__Host-kernbox_oidc_tx";
 const SESSION_TTL_SECONDS = 60 * 60 * 24 * 7; // 7 days
 const OIDC_TX_TTL_SECONDS = 60 * 10; // 10 minutes
 
@@ -17,6 +19,19 @@ const SCOPE_RANK: Record<TokenScope, number> = {
   exec: 2,
   full: 3
 };
+
+/**
+ * Validates that a redirect target is a strictly relative path on the same origin
+ * (starts with single `/`, no `//`, no `\`, no control characters).
+ */
+export function isSafeRelativeRedirect(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048) return null;
+  if (!trimmed.startsWith("/") || trimmed.startsWith("//") || trimmed.startsWith("/\\")) return null;
+  if (/[\r\n\0\\]/.test(trimmed)) return null;
+  return trimmed;
+}
 
 interface OidcDiscoveryDoc {
   issuer: string;
@@ -87,6 +102,18 @@ export class AuthService {
     return this.config.appOrigin.startsWith("https://");
   }
 
+  /**
+   * On HTTPS origins, uses `__Host-` prefix (Path=/, Secure, no Domain) to prevent
+   * cookie tossing / session fixation from sibling or child alias subdomains.
+   */
+  get sessionCookieName(): string {
+    return this.isHttpsOrigin ? HOST_SESSION_COOKIE : SESSION_COOKIE;
+  }
+
+  get oidcTxCookieName(): string {
+    return this.isHttpsOrigin ? HOST_OIDC_TX_COOKIE : OIDC_TX_COOKIE;
+  }
+
   private cookieAttrs(maxAgeSeconds: number, path = "/"): string {
     const parts = [
       `Path=${path}`,
@@ -151,7 +178,7 @@ export class AuthService {
     }
 
     const cookies = parseCookies(req.headers.cookie);
-    const token = cookies[SESSION_COOKIE];
+    const token = cookies[this.sessionCookieName];
     if (!token) return null;
     const user = await this.verifySessionToken(token);
     if (!user) return null;
@@ -195,11 +222,14 @@ export class AuthService {
   };
 
   setSessionCookie(res: Response, token: string): void {
-    res.append("Set-Cookie", `${SESSION_COOKIE}=${encodeURIComponent(token)}; ${this.cookieAttrs(SESSION_TTL_SECONDS)}`);
+    res.append("Set-Cookie", `${this.sessionCookieName}=${encodeURIComponent(token)}; ${this.cookieAttrs(SESSION_TTL_SECONDS)}`);
   }
 
   clearSessionCookie(res: Response): void {
-    res.append("Set-Cookie", `${SESSION_COOKIE}=; ${this.cookieAttrs(0)}`);
+    res.append("Set-Cookie", `${this.sessionCookieName}=; ${this.cookieAttrs(0)}`);
+    if (this.sessionCookieName !== SESSION_COOKIE) {
+      res.append("Set-Cookie", `${SESSION_COOKIE}=; ${this.cookieAttrs(0)}`);
+    }
   }
 
   private async getOidcDiscovery(oidc: OidcConfig): Promise<OidcDiscoveryDoc> {
@@ -255,9 +285,11 @@ export class AuthService {
       });
     });
 
-    router.get("/login", async (_req, res) => {
+    router.get("/login", async (req, res) => {
+      const returnTo = isSafeRelativeRedirect(req.query.returnTo) ?? "/";
       if (!this.config.oidc) {
-        res.redirect("/?login=1");
+        const target = returnTo !== "/" ? `/?login=1&returnTo=${encodeURIComponent(returnTo)}` : "/?login=1";
+        res.redirect(target);
         return;
       }
       try {
@@ -269,14 +301,17 @@ export class AuthService {
         const txToken = await new SignJWT({
           state,
           nonce,
-          verifier: pkce.verifier
+          verifier: pkce.verifier,
+          returnTo
         })
           .setProtectedHeader({ alg: "HS256" })
           .setIssuedAt()
           .setExpirationTime(`${OIDC_TX_TTL_SECONDS}s`)
           .sign(this.config.sessionSecret);
 
-        res.append("Set-Cookie", `${OIDC_TX_COOKIE}=${encodeURIComponent(txToken)}; ${this.cookieAttrs(OIDC_TX_TTL_SECONDS, "/auth")}`);
+        // RFC 6265bis: __Host- cookies require Path=/; HTTP dev cookies stay scoped to /auth
+        const txCookiePath = this.isHttpsOrigin ? "/" : "/auth";
+        res.append("Set-Cookie", `${this.oidcTxCookieName}=${encodeURIComponent(txToken)}; ${this.cookieAttrs(OIDC_TX_TTL_SECONDS, txCookiePath)}`);
 
         const redirectUri = `${this.config.appOrigin}/auth/callback`;
         const authUrl = new URL(discovery.authorization_endpoint);
@@ -315,8 +350,9 @@ export class AuthService {
       }
 
       const cookies = parseCookies(req.headers.cookie);
-      const txToken = cookies[OIDC_TX_COOKIE];
-      res.append("Set-Cookie", `${OIDC_TX_COOKIE}=; ${this.cookieAttrs(0, "/auth")}`);
+      const txToken = cookies[this.oidcTxCookieName];
+      const txCookiePath = this.isHttpsOrigin ? "/" : "/auth";
+      res.append("Set-Cookie", `${this.oidcTxCookieName}=; ${this.cookieAttrs(0, txCookiePath)}`);
 
       if (!txToken) {
         res.status(400).send("Missing OIDC transaction cookie");
@@ -329,6 +365,7 @@ export class AuthService {
           res.status(400).send("OIDC state mismatch");
           return;
         }
+        const returnTo = isSafeRelativeRedirect(tx.returnTo) ?? "/";
 
         const discovery = await this.getOidcDiscovery(this.config.oidc);
         const redirectUri = `${this.config.appOrigin}/auth/callback`;
@@ -414,7 +451,7 @@ export class AuthService {
 
         const sessionToken = await this.signSession(user);
         this.setSessionCookie(res, sessionToken);
-        res.redirect("/");
+        res.redirect(returnTo);
       } catch (err) {
         console.error("[auth] OIDC callback error:", err);
         res.status(401).send("OIDC authentication failed. Please try logging in again.");

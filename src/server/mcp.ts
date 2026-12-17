@@ -2,7 +2,9 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import type { Response } from "express";
 import type { AuthenticatedRequest } from "./auth.js";
+import type { AppConfig } from "./config.js";
 import { isValidDistroId } from "./distro-manager.js";
+import type { DomainRouteStore } from "./domains.js";
 import type { PublicShareStore } from "./shares.js";
 import type { InstanceStorage } from "./storage.js";
 import type { TokenScope } from "./types.js";
@@ -350,6 +352,53 @@ const MCP_TOOLS: McpToolDef[] = [
         templateId: { type: "string", description: "Template ID or unique owned template name" }
       }
     }
+  },
+  {
+    name: "kernbox_list_domains",
+    description:
+      "List custom domain routes mapped to your Server-Compute instances (root-path / without CSP sandbox) plus wildcard preview configuration.",
+    requiredScope: "read",
+    inputSchema: {
+      type: "object",
+      properties: {
+        instanceId: { type: "string", description: "Optional instance ID or unique name to filter routes" }
+      }
+    }
+  },
+  {
+    name: "kernbox_create_domain",
+    description:
+      "Map a Cloudron alias domain (e.g. zeronet.example.com) to a guest TCP port at root / (full HTTP + WebSocket, no CSP sandbox; defaults to private owner-only auth).",
+    requiredScope: "exec",
+    inputSchema: {
+      type: "object",
+      required: ["instanceId", "hostname", "port"],
+      properties: {
+        instanceId: { type: "string", description: "Target instance ID or unique name" },
+        hostname: { type: "string", description: "Cloudron alias domain (e.g. zeronet.example.com)" },
+        port: { type: "integer", minimum: 1, maximum: 65535, description: "Guest TCP port on 127.0.0.1" },
+        access: { type: "string", enum: ["private", "public"], default: "private" },
+        preserveHost: {
+          type: "boolean",
+          default: false,
+          description: "Forward external Host header instead of 127.0.0.1:<port> (leave false for ZeroNetX/dev servers)"
+        },
+        label: { type: "string", description: "Optional short label" }
+      }
+    }
+  },
+  {
+    name: "kernbox_delete_domain",
+    description: "Remove a custom domain route and immediately disconnect active WebSocket tunnels.",
+    requiredScope: "exec",
+    inputSchema: {
+      type: "object",
+      required: ["instanceId", "routeId"],
+      properties: {
+        instanceId: { type: "string", description: "Target instance ID or unique name" },
+        routeId: { type: "string", description: "Domain route ID from kernbox_list_domains" }
+      }
+    }
   }
 ];
 
@@ -367,12 +416,17 @@ function rpcError(res: Response, id: string | number | null | undefined, code: n
   res.json({ jsonrpc: "2.0", id: id ?? null, error: { code, message } });
 }
 
-export function createMcpHandler(deps: {
+interface McpDeps {
   vmManager: VmManager;
   storage: InstanceStorage;
   shares: PublicShareStore;
+  domains: DomainRouteStore;
+  config: AppConfig;
   appOrigin: string;
-}) {
+  onDomainRemoved?: (hostname: string) => void;
+}
+
+export function createMcpHandler(deps: McpDeps) {
   return async (req: AuthenticatedRequest, res: Response): Promise<void> => {
     const body = req.body as JsonRpcRequest | undefined;
     if (!body || typeof body !== "object" || body.jsonrpc !== "2.0" || typeof body.method !== "string") {
@@ -401,10 +455,10 @@ export function createMcpHandler(deps: {
         },
         serverInfo: {
           name: "kernbox",
-          version: "0.16.0"
+          version: "0.17.0"
         },
         instructions:
-          "Kernbox provides isolated personal Linux 7.x sandboxes (Alpine/Debian/BusyBox). Use kernbox_list_instances or kernbox_create_instance, then kernbox_exec, kernbox_list_ports, kernbox_build_template, and kernbox_read_file/kernbox_write_file."
+          "Kernbox provides isolated personal Linux 7.x sandboxes (Alpine/Debian/BusyBox). Use kernbox_list_instances or kernbox_create_instance, then kernbox_exec, kernbox_list_ports, kernbox_create_domain, kernbox_build_template, and kernbox_read_file/kernbox_write_file."
       });
       return;
     }
@@ -459,9 +513,9 @@ async function executeMcpTool(
   args: Record<string, unknown>,
   userId: string,
   req: AuthenticatedRequest,
-  deps: { vmManager: VmManager; storage: InstanceStorage; shares: PublicShareStore; appOrigin: string }
+  deps: McpDeps
 ): Promise<string> {
-  const { vmManager, storage, shares } = deps;
+  const { vmManager, storage, shares, domains, config } = deps;
 
   if (toolName === "kernbox_list_instances") {
     const instances = await vmManager.listViews(userId);
@@ -517,6 +571,29 @@ async function executeMcpTool(
     if (!templateId) throw new Error("templateId is required");
     await vmManager.deleteTemplate(userId, templateId);
     return JSON.stringify({ deleted: true, templateId });
+  }
+
+  if (toolName === "kernbox_list_domains") {
+    const rawRef = typeof args.instanceId === "string" ? args.instanceId.trim() : "";
+    let list = domains.listForUser(userId);
+    if (rawRef) {
+      const targetMeta = await storage.resolveInstanceMeta(userId, rawRef);
+      if (!targetMeta) throw new Error(`Instance not found: "${rawRef}"`);
+      list = domains.listForInstance(userId, targetMeta.id);
+    }
+    const proto = deps.appOrigin.startsWith("https://") ? "https" : "http";
+    return JSON.stringify(
+      {
+        domains: list.map((d) => ({ ...d, url: `${proto}://${d.hostname}/` })),
+        previewWildcardDomain: config.previewWildcardDomain,
+        cloudronAliasDomains: config.cloudronAliasDomains,
+        allowedCustomDomains: config.allowedCustomDomains,
+        allowPublicDomainRoutes: config.allowPublicDomainRoutes,
+        maxDomainsPerUser: config.maxDomainsPerUser
+      },
+      null,
+      2
+    );
   }
 
   if (toolName === "kernbox_create_instance") {
@@ -578,9 +655,15 @@ async function executeMcpTool(
   if (toolName === "kernbox_list_ports") {
     const ports = await vmManager.listListeningPorts(userId, instanceId, { fresh: true });
     const origin = (req.headers.host ? `${req.protocol}://${req.headers.host}` : deps.appOrigin).replace(/\/+$/, "");
+    const proto = deps.appOrigin.startsWith("https://") ? "https" : "http";
+    const boundDomains = domains.listForInstance(userId, instanceId);
     const previews = ports.map((port) => ({
       port,
-      previewUrl: `${origin}/preview/${encodeURIComponent(instanceId)}/${port}/`
+      previewUrl: `${origin}/preview/${encodeURIComponent(instanceId)}/${port}/`,
+      ...(config.previewWildcardDomain
+        ? { wildcardUrl: `${proto}://${port}-${instanceId}.${config.previewWildcardDomain}/` }
+        : {}),
+      customDomains: boundDomains.filter((d) => d.port === port).map((d) => `${proto}://${d.hostname}/`)
     }));
     return JSON.stringify({ instanceId, ports, previews }, null, 2);
   }
@@ -702,6 +785,29 @@ async function executeMcpTool(
     if (!snapshotId) throw new Error("snapshotId is required");
     const deleted = await vmManager.deleteSnapshot(userId, instanceId, snapshotId);
     return JSON.stringify({ deleted, snapshotId });
+  }
+
+  if (toolName === "kernbox_create_domain") {
+    if (meta.computeMode === "browser") {
+      throw new Error("Custom domain routing is only available for Server-Compute instances");
+    }
+    const hostname = typeof args.hostname === "string" ? args.hostname : "";
+    const port = Number(args.port);
+    const access = args.access === "public" ? "public" : "private";
+    const preserveHost = args.preserveHost === true;
+    const label = typeof args.label === "string" ? args.label : "";
+    const domain = await domains.createRoute({ userId, instanceId, hostname, port, access, preserveHost, label });
+    const proto = deps.appOrigin.startsWith("https://") ? "https" : "http";
+    return JSON.stringify({ domain, url: `${proto}://${domain.hostname}/` }, null, 2);
+  }
+
+  if (toolName === "kernbox_delete_domain") {
+    const routeId = typeof args.routeId === "string" ? args.routeId.trim() : "";
+    if (!routeId) throw new Error("routeId is required");
+    const removed = await domains.deleteRoute(userId, instanceId, routeId);
+    if (!removed) throw new Error("Domain route not found");
+    deps.onDomainRemoved?.(removed.hostname);
+    return JSON.stringify({ deleted: true, routeId, hostname: removed.hostname });
   }
 
   throw new Error(`Unhandled tool: ${toolName}`);
