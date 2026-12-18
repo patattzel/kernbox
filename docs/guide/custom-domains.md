@@ -1,0 +1,100 @@
+<script setup>
+import domainsVideo from '../showcase-domains.mp4'
+</script>
+
+# Custom Domains, Wildcard Subdomains & Port Previews
+
+Kernbox gives you **four ways** to open web apps running on `127.0.0.1:<port>` inside a Server-Compute VM — from quick sandboxed previews to dedicated Cloudron alias domains at root `/`.
+
+## Which Preview Mode Should I Use?
+
+| Mode | URL | Path & Isolation | Best for |
+| --- | --- | --- | --- |
+| **Custom Alias Domain** *(v0.17.0)* | `https://zeronet.example.com/` | Root `/` · own origin (no sandbox) | ZeroNetX + Tor, Grafana, code-server, JupyterLab, Next.js |
+| **Wildcard Subdomain** *(v0.17.0)* | `https://<port>-<id>.apps.example.com/` | Root `/` · own origin (no sandbox) | Instant private root-path previews for *any* port without manual setup |
+| **Private Subpath Preview** | `/preview/<id>/<port>/` | Subpath · strict `CSP: sandbox` | Zero-setup previews of static sites, APIs, Vite, OpenTerminal |
+| **Public Share Link** | `/share/<token>/` | Subpath · strict `CSP: sandbox` | Sharing a demo outside Cloudron (revocable, optional expiry) |
+
+All four modes tunnel **both HTTP and WebSockets** over vsock directly into `127.0.0.1:<port>` inside your VM.
+
+---
+
+## Setting Up Custom Alias Domains on Cloudron
+
+Because Kernbox enables `"multiDomain": true` in `CloudronManifest.json`, Cloudron handles TLS certificates, DNS, and reverse proxying automatically:
+
+1. Open your **Cloudron Dashboard → Kernbox → Location → Aliases**.
+2. Add either:
+   - **Specific alias domains** — e.g. `zeronet.yourdomain.com`, `grafana.yourdomain.com`
+   - **A wildcard alias** — e.g. `*.apps.yourdomain.com` (requires a DNS provider with wildcard cert support on Cloudron)
+3. Cloudron injects your aliases into Kernbox via `CLOUDRON_ALIAS_DOMAINS`:
+   - Any exact alias shows up automatically as a **1-click chip** in Kernbox's **Preview** modal (`+ grafana.yourdomain.com`).
+   - Any wildcard alias (`*.apps.yourdomain.com`) **automatically activates** the **`⚡ Subdomain Preview ↗`** button — zero manual editing of `/app/data/env.sh` needed!
+4. Inside Kernbox, click **`Preview`** in the topbar, pick a listening port, click an alias chip (or type a subdomain under your wildcard), choose **🔒 Private (Owner only)** or **🌍 Public (No login)**, and click **`Bind Domain`**.
+
+![Preview and Custom Domains modal](../screenshot-domains.png)
+<p class="kb-caption">The Preview & Custom Domains modal with auto-detected Cloudron aliases, bound domain zeronet.yourdomain.com, and automatic *.apps.yourdomain.com wildcard previews.</p>
+
+<DemoVideo
+  :src="domainsVideo"
+  caption="Binding a Cloudron alias domain in one click and selecting the built-in ZeroNetX + Tor (Debian) Blueprint preset."
+/>
+
+::: tip What does "Preserve external Host header" do?
+Leave this **unchecked** (default) for **ZeroNetX**, Vite, Webpack, Jupyter, and most dev servers — Kernbox rewrites `Host` to `127.0.0.1:<port>` so apps that enforce loopback `Host` checks work right away. Turn it **on** only for apps that specifically inspect their public external hostname (for example, reverse-proxy-aware OAuth callbacks or multi-tenant web frameworks).
+:::
+
+---
+
+## Real-World Walkthrough: Running ZeroNetX + Tor
+
+ZeroNetX is a decentralized P2P web platform whose UI expects root `/`, sandboxed site iframes, and WebSockets on port `43110`. Here is how to get it running cleanly in under 5 minutes:
+
+1. **Add an alias in Cloudron**: Go to **Cloudron → Kernbox → Location → Aliases** and add `zeronet.yourdomain.com` (or `*.apps.yourdomain.com`).
+2. **Build the built-in template**:
+   - In Kernbox, open **📦 Templates & Blueprints** in the sidebar.
+   - Click the **`🧅 ZeroNetX + Tor (Debian)`** preset pill and hit **Build Template**.
+   - Kernbox boots an ephemeral Debian 13 VM, installs Tor + `ZeroNetX/ZeroNet` (using prebuilt ARM64 Python wheels), configures `/etc/tor/torrc.kernbox` and `/usr/local/bin/start-zeronetx`, and saves a reusable golden image.
+3. **Create & start an instance from `zeronetx-tor`**:
+   - Click **`+ New` → 📦 Custom Templates → `zeronetx-tor`**.
+   - Give it `1024 MiB` RAM (recommended), enable **Keep running** and **Auto-start after restart** if you want it always online, and boot it.
+   - Its `⚡ Startup` tab automatically starts Tor (storing keys in `/work/tor-data`) and ZeroNetX (`--tor always`, storing sites in `/work/zeronet-data`) on `127.0.0.1:43110`.
+4. **Bind your domain**:
+   - Click **`Preview`** in the topbar. You'll see `:43110` auto-detected under Active Listening Ports.
+   - Click the **`+ zeronet.yourdomain.com`** chip, keep **Private (Owner only)** selected and **Preserve Host** unchecked, and click **`Bind Domain`**.
+   - Click **`Open ↗`** — ZeroNetX loads cleanly at `https://zeronet.yourdomain.com/`!
+
+::: info Why `--tor always`?
+Because Kernbox VMs run inside an unprivileged Wasm sandbox without inbound clearnet TCP port forwarding, ZeroNetX uses a Tor hidden service inside the VM (`--tor always`) for inbound & outbound P2P connections. Kernbox also defaults `WISP_MAX_STREAMS=256` (configurable up to `1024` in `/app/data/env.sh`) so Tor circuits and P2P peers have plenty of headroom.
+:::
+
+---
+
+## Real-World Example: Grafana or code-server on a Wildcard Subdomain
+
+If you added `*.apps.yourdomain.com` as a Cloudron alias:
+
+```sh
+# Inside any Alpine or Debian VM, start your app on localhost:
+# Example: code-server on :8080 or a Vite/Next.js dev server on :3000
+npx create-next-app@latest demo && cd demo && npm run dev -- -p 3000
+```
+
+Within a couple of seconds, **`🌐 :3000`** pops up in your Kernbox topbar. Click it and Kernbox opens:
+
+```text
+https://3000-<instanceId>.apps.yourdomain.com/
+```
+
+No manual domain mapping required — it authenticates you silently via a one-time handoff ticket from Kernbox and isolates the app on its own origin.
+
+---
+
+## How Multi-Domain Security Works
+
+Removing `CSP: sandbox` on a custom domain is only safe when the guest app **cannot touch Kernbox's own session or APIs**. Kernbox enforces this at every layer:
+
+- **Top-level Host Isolation**: Requests arriving on any non-primary hostname are routed exclusively to the domain proxy and can **never** reach `/api/*`, `/auth/*`, `/mcp`, `/ws/*`, or Kernbox's SPA. Unmapped domains always return `404`.
+- **`__Host-` Cookie Isolation**: On HTTPS deployments, Kernbox's primary session cookie is `__Host-kernbox_session` (strictly host-only, `Secure`, `HttpOnly`, `SameSite=Lax`, no `Domain` attribute). A guest app on `app.example.com` or `sub.kernbox.example.com` can neither read nor overwrite Kernbox's session cookie.
+- **Single-Use Auth Handoff**: Private custom domains redirect to `/auth/domain-handoff` on your primary Kernbox origin, mint a 60-second single-use HMAC ticket, and redeem it at `/__kernbox_auth` for a scoped `__Host-kernbox_dom_auth` cookie. Visit `/__kernbox_logout` on any custom domain to clear it immediately.
+- **Cookie & Header Hygiene**: Kernbox strips all `kernbox_*` cookies before forwarding requests to your VM, strips `Domain=` attributes and blocks `kernbox_*` names in guest `Set-Cookie` headers, strips guest `Strict-Transport-Security`, enforces same-origin CSRF & WebSocket CSWSH checks, streams large responses without heap buffering, and immediately disconnects active WebSocket tunnels when you delete or change a route.

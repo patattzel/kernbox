@@ -7,3 +7,6 @@ data/
 .DS_Store
 coverage/
 distros-cache/
+docs/node_modules/
+docs/.vitepress/cache/
+docs/.vitepress/dist/

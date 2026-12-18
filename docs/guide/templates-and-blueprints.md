@@ -1,0 +1,60 @@
+# Templates & Blueprint Builder
+
+Instead of re-running `apk add` or `apt-get install` every time you create a new box, Kernbox lets you build **reusable golden images** — either by writing a short shell recipe (**Blueprint Builder**) or by saving an existing VM you already configured.
+
+Golden images work on **both** **☁️ Server-Compute** (instant sparse `ext4` copy) and **💻 Browser-Compute** (automatically exported & cached as gzipped `kwsparse`).
+
+::: info Zero Secret Leakage
+Saving or building a template **never** copies your Secret Vault entries, Tailscale/Headscale auth keys, or NetBird node identities. Every instance stamped from a template starts cleanly isolated.
+:::
+
+---
+
+## Built-In Blueprint Presets
+
+Open **📦 Templates & Blueprints** in the sidebar footer and expand **🔨 Build New Template from Setup Recipe**. Four ready-to-use presets are one click away:
+
+| Preset | Distro | What it installs |
+| --- | --- | --- |
+| **🤖 Agent Toolkit (Alpine)** | Alpine | `git`, `uv` (auto-patched with `kernbox-compat`), `go`, `python3`, `ripgrep`, `jq`, `curl`, `bash`, `openssh-client` |
+| **🤖 Agent Toolkit (Debian)** | Debian 13 | Same full agent toolchain on Debian 13 `glibc` with `python3-venv` & `golang-go` |
+| **🌐 Node + Python (Alpine)** | Alpine | `nodejs`, `npm`, `python3`, `uv`, `git`, `ripgrep`, `jq`, `bash` |
+| **🧅 ZeroNetX + Tor (Debian)** | Debian 13 | Tor hidden service + `ZeroNetX/ZeroNet` venv + persistent `/work` launcher on `:43110` (`--tor always`) |
+
+![Templates & Blueprint Builder modal](../screenshot-templates.png)
+<p class="kb-caption">Saved templates (with Use, Edit, Rebuild, and Shared/Private toggles) alongside the declarative Blueprint Builder.</p>
+
+![ZeroNetX + Tor Blueprint preset](../screenshot-zeronet.png)
+<p class="kb-caption">Selecting the built-in ZeroNetX + Tor (Debian) preset fills in the Debian 13 setup recipe and default startup command automatically.</p>
+
+---
+
+## Example 1: Build a Custom Multi-Agent Golden Image
+
+Suppose you want to spin up three isolated AI agent sandboxes (`VpTechops`, `VpLegal`, `VpSecurity`) that all start with the exact same CLI tools and boot script:
+
+1. Open **📦 Templates & Blueprints** → click **🤖 Agent Toolkit (Alpine)**.
+2. Customize the recipe if you want extra packages:
+   ```sh
+   grep -q "/community" /etc/apk/repositories || sed -n "s#/main#/community#p" /etc/apk/repositories >> /etc/apk/repositories
+   apk add --no-cache git curl bash jq ripgrep python3 py3-pip go openssh-client ca-certificates sqlite
+   curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
+   kernbox-compat /usr/local/bin/uv >/dev/null 2>&1 || true
+   ```
+3. Optional: Set a **Default Startup Command** (e.g. `sh /work/boot.sh`) and toggle **Share with all Cloudron users** if your team should be able to launch from it too (read-only for non-owners).
+4. Click **Build Template** — Kernbox boots a temporary build VM, streams the build logs live, cleans package caches, and saves the sparse golden image.
+5. Click **`🚀 Use`** (or **`+ New` → 📦 Custom Templates**) to stamp out `VpTechops`, `VpLegal`, and `VpSecurity` in under a second each!
+
+## Example 2: Save an Existing Configured VM
+
+Prefer configuring things interactively in the terminal first?
+
+1. Boot any Alpine or Debian VM, install your packages, tweak `/etc` configs, and verify everything works.
+2. Click **⋯ → 📦 Save as Template**.
+3. Give it a name (e.g. `rust-dev-box`), optionally check **Include `/work` skeleton** if you want starter files bundled into new instances, and save.
+
+## Updating Templates with 1-Click Rebuild
+
+Whenever a recipe-based template needs fresh upstream packages or a tweak to its setup script:
+- Click **`✎ Edit`** on the template card to update the recipe, description, OS disk size, or default startup command.
+- Click **`🔨 Rebuild`** (or call `kernbox_rebuild_template` via MCP) to rebuild the golden image cleanly from scratch in an ephemeral VM without disturbing any existing running instances.

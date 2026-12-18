@@ -12,11 +12,16 @@
   Boot isolated Alpine Linux, Debian 13, or BusyBox sandboxes in under a second — with Cloudron SSO login, multi-core SMP, AES-256-GCM encrypted secrets, persistent server-side storage in <code>/app/data</code>, instant instance switching, and automatic Cloudron backups.
 </p>
 
+<p align="center">
+  <strong>📖 Full Documentation, Guides &amp; Examples:</strong> <a href="https://patattzel.github.io/kernbox/">https://patattzel.github.io/kernbox/</a>
+</p>
+
 ---
 
 ## Screenshots & Video Showcases
 
 - **Desktop Video Showcase (22s, 1280×800 MP4):** [`docs/showcase.mp4`](docs/showcase.mp4)
+- **Custom Domains & ZeroNetX Blueprint Showcase (12s, 1280×760 MP4):** [`docs/showcase-domains.mp4`](docs/showcase-domains.mp4)
 - **Mobile PWA Video Showcase (14s, Termius-Style Portrait MP4):** [`docs/showcase-mobile.mp4`](docs/showcase-mobile.mp4)
 
 ### Multi-Instance Linux Playground, Live Terminal, `/shared` & `/work` Files
