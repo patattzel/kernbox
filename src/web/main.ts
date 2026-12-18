@@ -140,6 +140,8 @@ const BRAND_SVG = `<svg class="brand-icon" xmlns="http://www.w3.org/2000/svg" vi
   <line x1="33" y1="41" x2="46" y2="41" stroke="#34d399" stroke-width="4.5" stroke-linecap="round"/>
 </svg>`;
 
+const DOCS_URL = "https://patattzel.github.io/kernbox";
+
 interface SnippetItem {
   id: string;
   title: string;
@@ -1264,6 +1266,10 @@ function renderLogin(): void {
                </form>`
             : ""
         }
+        <div class="login-footer-links">
+          <span>Powered by unkernel</span>
+          <a href="${DOCS_URL}/" target="_blank" rel="noopener">📖 Documentation &amp; Guides ↗</a>
+        </div>
       </div>
     </div>
   `;
@@ -2215,8 +2221,8 @@ function renderModal(): void {
               const domUrl = buildDomainUrl(d.hostname);
               const accessBadge =
                 d.access === "public"
-                  ? `<span class="badge badge-base" title="Public: anyone can visit without login">🌍 Public</span>`
-                  : `<span class="badge badge-debian" title="Private: owner-only authenticated access">🔒 Private</span>`;
+                  ? `<span class="badge badge-amber" title="Public: anyone can visit without login">🌍 Public</span>`
+                  : `<span class="badge badge-teal" title="Private: owner-only authenticated access">🔒 Private</span>`;
               const hostBadge = d.preserveHost
                 ? `<span class="badge" title="Forwards external Host header instead of 127.0.0.1:${d.port}">Host</span>`
                 : "";
@@ -2286,92 +2292,103 @@ function renderModal(): void {
 
     layer.innerHTML = `
       <div class="modal-backdrop" id="modal-backdrop">
-        <div class="modal modal-wide" style="max-height:90dvh;overflow-y:auto;">
-          <div class="modal-header-row">
-            <div>
-              <h3>🌐 Preview, Custom Domains &amp; Public Share</h3>
-              <p class="modal-subtitle">
-                HTTP &amp; WebSocket passthrough to <code>127.0.0.1:&lt;port&gt;</code> inside <strong>${escapeHtml(inst.name)}</strong> (ZeroNetX, Vite HMR, OpenTerminal, code-server, Jupyter, Grafana).
-                ${inst.status !== "running" ? `<strong style="color:var(--warning);">Instance is currently stopped.</strong>` : ""}
-              </p>
-            </div>
-            <button type="button" class="modal-close-x" id="modal-close-x" aria-label="Close">✕</button>
-          </div>
-          <div class="detected-ports-box">
-            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
-              <span style="font-size:12px;font-weight:600;color:var(--text-secondary);">🔎 Active Listening Ports</span>
-              <button type="button" class="btn btn-sm" id="btn-scan-ports" ${inst.status !== "running" || state.portsLoading ? "disabled" : ""}>↻ Scan</button>
-            </div>
-            <div class="port-chip-list">${portsStripHtml}</div>
-          </div>
-          <form id="preview-form" style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;margin-bottom:14px;">
-            <div class="field" style="flex:1;min-width:120px;margin:0;">
-              <label for="preview-port">Guest Port</label>
-              <input id="preview-port" class="input" type="number" min="1" max="65535" value="${defaultPort}" required />
-            </div>
-            ${
-              wildcardDomain
-                ? `<button type="button" class="btn btn-primary" id="btn-wildcard-preview" ${inst.status !== "running" ? "disabled" : ""} title="Private root-path subdomain on *.${escapeHtml(wildcardDomain)} (no CSP sandbox)">⚡ Subdomain Preview ↗</button>
-                   <button type="submit" class="btn" ${inst.status !== "running" ? "disabled" : ""} title="Sandboxed subpath /preview/ fallback">Subpath ↗</button>`
-                : `<button type="submit" class="btn btn-primary" ${inst.status !== "running" ? "disabled" : ""}>Private Preview ↗</button>`
-            }
-          </form>
-
-          ${
-            maxDomains > 0
-              ? `<div style="border-top:1px solid var(--border);padding-top:14px;margin-bottom:14px;">
-                  <div style="font-size:13px;font-weight:600;margin-bottom:4px;">🌐 Custom Domains (Root <code>/</code> · No Sandbox · HTTP + WebSocket)</div>
-                  <p style="color:var(--text-muted);font-size:12px;margin:0 0 10px;">${domainHint}</p>
-                  <div class="secret-list" style="margin:0 0 10px;">${domainsHtml}</div>
-                  ${aliasChipsHtml}
-                  <form id="domain-create-form">
-                    <div class="domain-create-grid">
-                      <div class="field" style="margin:0;">
-                        <label for="domain-hostname">Cloudron Alias Domain</label>
-                        <input id="domain-hostname" class="input" type="text" maxlength="253" placeholder="${wildcardDomain ? `e.g. zeronet.${escapeHtml(wildcardDomain)}` : "e.g. zeronet.yourdomain.com"}" required />
-                      </div>
-                      <div class="field" style="margin:0;">
-                        <label for="domain-access">Access</label>
-                        <select id="domain-access" class="input">
-                          <option value="private" selected>🔒 Private (Owner only)</option>
-                          ${allowPublicDomains ? `<option value="public">🌍 Public (No login)</option>` : ""}
-                        </select>
-                      </div>
-                      <button type="submit" class="btn btn-primary">Bind Domain</button>
-                    </div>
-                    <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-top:8px;">
-                      <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-secondary);cursor:pointer;">
-                        <input type="checkbox" id="domain-preserve-host" />
-                        <span>Preserve external <code>Host</code> header (leave off for ZeroNetX / dev servers)</span>
-                      </label>
-                    </div>
-                  </form>
-                </div>`
-              : ""
-          }
-
-          <div style="border-top:1px solid var(--border);padding-top:14px;">
-            <div style="font-size:13px;font-weight:600;margin-bottom:4px;">🔗 Public Share Links (Subpath · Sandboxed · No Login)</div>
-            <p style="color:var(--text-muted);font-size:12px;margin:0 0 10px;">
-              Anyone with the link can access the sandboxed web app while this VM is running. Revoke anytime.
-            </p>
-            <div class="secret-list" style="margin:0 0 12px;">${sharesHtml}</div>
-            <form id="share-create-form" class="share-create-grid">
-              <div class="field" style="margin:0;">
-                <label for="share-label">Label (optional)</label>
-                <input id="share-label" class="input" type="text" maxlength="64" placeholder="e.g. Demo App" />
+        <div class="modal modal-wide modal-flex">
+          <div class="modal-head">
+            <div class="modal-header-row" style="margin:0;">
+              <div>
+                <h3>🌐 Preview, Custom Domains &amp; Public Share</h3>
+                <p class="modal-subtitle">
+                  HTTP &amp; WebSocket passthrough to <code>127.0.0.1:&lt;port&gt;</code> inside <strong>${escapeHtml(inst.name)}</strong>.
+                  ${inst.status !== "running" ? `<strong style="color:var(--warning);">Instance is currently stopped.</strong>` : ""}
+                </p>
               </div>
-              <div class="field" style="margin:0;">
-                <label for="share-ttl">Expires</label>
-                <select id="share-ttl" class="input">
-                  <option value="1">1 hour</option>
-                  <option value="24" selected>24 hours</option>
-                  <option value="168">7 days</option>
-                  <option value="0">Never</option>
-                </select>
+              <div class="modal-head-actions">
+                <a class="docs-link-btn" href="${DOCS_URL}/guide/custom-domains" target="_blank" rel="noopener" title="Open Custom Domains &amp; Preview Guide">📖 Guide ↗</a>
+                <button type="button" class="modal-close-x" id="modal-close-x" aria-label="Close">✕</button>
               </div>
-              <button type="submit" class="btn btn-primary">Create Link</button>
+            </div>
+          </div>
+          <div class="modal-scroll">
+            <div class="detected-ports-box">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
+                <span style="font-size:12px;font-weight:600;color:var(--text-secondary);">🔎 Active Listening Ports</span>
+                <button type="button" class="btn btn-sm" id="btn-scan-ports" ${inst.status !== "running" || state.portsLoading ? "disabled" : ""}>↻ Scan</button>
+              </div>
+              <div class="port-chip-list">${portsStripHtml}</div>
+            </div>
+            <form id="preview-form" style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;margin-bottom:14px;">
+              <div class="field" style="flex:1;min-width:120px;margin:0;">
+                <label for="preview-port">Guest Port</label>
+                <input id="preview-port" class="input" type="number" min="1" max="65535" value="${defaultPort}" required />
+              </div>
+              ${
+                wildcardDomain
+                  ? `<button type="button" class="btn btn-primary" id="btn-wildcard-preview" ${inst.status !== "running" ? "disabled" : ""} title="Private root-path subdomain on *.${escapeHtml(wildcardDomain)} (no CSP sandbox)">⚡ Subdomain Preview ↗</button>
+                     <button type="submit" class="btn" ${inst.status !== "running" ? "disabled" : ""} title="Sandboxed subpath /preview/ fallback">Subpath ↗</button>`
+                  : `<button type="submit" class="btn btn-primary" ${inst.status !== "running" ? "disabled" : ""}>Private Preview ↗</button>`
+              }
             </form>
+
+            ${
+              maxDomains > 0
+                ? `<div class="modal-section-card">
+                    <div class="modal-section-title">
+                      <span>🌐 Custom Domains (Root <code>/</code> · No Sandbox · HTTP + WebSocket)</span>
+                    </div>
+                    <p style="color:var(--text-muted);font-size:12px;margin:0 0 10px;">${domainHint}</p>
+                    <div class="secret-list" style="margin:0 0 10px;">${domainsHtml}</div>
+                    ${aliasChipsHtml}
+                    <form id="domain-create-form">
+                      <div class="domain-create-grid">
+                        <div class="field" style="margin:0;">
+                          <label for="domain-hostname">Cloudron Alias Domain</label>
+                          <input id="domain-hostname" class="input" type="text" maxlength="253" placeholder="${wildcardDomain ? `e.g. zeronet.${escapeHtml(wildcardDomain)}` : "e.g. zeronet.yourdomain.com"}" required />
+                        </div>
+                        <div class="field" style="margin:0;">
+                          <label for="domain-access">Access</label>
+                          <select id="domain-access" class="input">
+                            <option value="private" selected>🔒 Private (Owner only)</option>
+                            ${allowPublicDomains ? `<option value="public">🌍 Public (No login)</option>` : ""}
+                          </select>
+                        </div>
+                        <button type="submit" class="btn btn-primary">Bind Domain</button>
+                      </div>
+                      <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-top:8px;">
+                        <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-secondary);cursor:pointer;">
+                          <input type="checkbox" id="domain-preserve-host" />
+                          <span>Preserve external <code>Host</code> header (leave off for ZeroNetX / dev servers)</span>
+                        </label>
+                      </div>
+                    </form>
+                  </div>`
+                : ""
+            }
+
+            <div class="modal-section-card">
+              <div class="modal-section-title">
+                <span>🔗 Public Share Links (Subpath · Sandboxed · No Login)</span>
+              </div>
+              <p style="color:var(--text-muted);font-size:12px;margin:0 0 10px;">
+                Anyone with the link can access the sandboxed web app while this VM is running. Revoke anytime.
+              </p>
+              <div class="secret-list" style="margin:0 0 12px;">${sharesHtml}</div>
+              <form id="share-create-form" class="share-create-grid">
+                <div class="field" style="margin:0;">
+                  <label for="share-label">Label (optional)</label>
+                  <input id="share-label" class="input" type="text" maxlength="64" placeholder="e.g. Demo App" />
+                </div>
+                <div class="field" style="margin:0;">
+                  <label for="share-ttl">Expires</label>
+                  <select id="share-ttl" class="input">
+                    <option value="1">1 hour</option>
+                    <option value="24" selected>24 hours</option>
+                    <option value="168">7 days</option>
+                    <option value="0">Never</option>
+                  </select>
+                </div>
+                <button type="submit" class="btn btn-primary">Create Link</button>
+              </form>
+            </div>
           </div>
 
           <div class="modal-actions">
@@ -4290,9 +4307,12 @@ function renderModal(): void {
     layer.innerHTML = `
       <div class="modal-backdrop" id="modal-backdrop">
         <div class="modal modal-wide">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:8px;flex-wrap:wrap;">
             <h3 style="margin:0;">REST API &amp; MCP Access</h3>
-            <a class="btn btn-sm" href="/api/openapi.json" target="_blank" rel="noopener" style="text-decoration:none;">OpenAPI JSON ↗</a>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <a class="docs-link-btn" href="${DOCS_URL}/guide/api-and-mcp" target="_blank" rel="noopener">📖 MCP Guide ↗</a>
+              <a class="btn btn-sm" href="/api/openapi.json" target="_blank" rel="noopener" style="text-decoration:none;">OpenAPI JSON ↗</a>
+            </div>
           </div>
           <p style="color:var(--text-secondary);font-size:12.5px;margin:0 0 12px;">
             Personal Access Tokens (<code>kbx_…</code>) authenticate REST API calls, <code>/exec</code>, and the built-in MCP server at <code>${escapeHtml(origin)}/mcp</code>. Tokens are stored SHA-256 hashed and cannot read or modify Secrets or mint new tokens.
@@ -5188,7 +5208,6 @@ function renderApp(connectIfRunning: boolean): void {
               ${canDragReorder ? `<span class="instance-drag-handle" title="Drag to reorder" aria-hidden="true">⋮⋮</span>` : ""}
               <span class="status-dot ${inst.status}" title="Status: ${statusLabel(inst.status)}"></span>
               <span class="instance-name">${escapeHtml(inst.name)}</span>
-              ${computeBadge}
               <span class="badge badge-${inst.distro}" title="Base distro: ${escapeHtml(inst.distro)}">${inst.distro}</span>
             </div>
             <div class="instance-id-row">
@@ -5196,6 +5215,7 @@ function renderApp(connectIfRunning: boolean): void {
               <button type="button" class="instance-id-copy" data-copy-id="${escapeHtml(inst.id)}" title="Copy instance ID">Copy</button>
             </div>
             <div class="instance-meta-row">
+              ${computeBadge}
               <span title="Allocated RAM">${inst.memoryMiB} MiB</span>
               <span>·</span>
               <span title="${inst.computeMode === "browser" ? "Stored locally in browser OPFS/IndexedDB" : `OS ${formatBytes(inst.diskUsageBytes)} / ${inst.diskSizeGiB ?? 4} GiB · /work ${formatBytes(inst.workUsageBytes)}`}">${inst.computeMode === "browser" ? "OPFS/IDB" : totalDisk}</span>
@@ -5203,7 +5223,8 @@ function renderApp(connectIfRunning: boolean): void {
               ${inst.desktop ? `<span title="Graphical Desktop enabled (/dev/fb0)">🖥️</span>` : ""}
               ${inst.keepAlive ? `<span title="Keep running (idle auto-stop disabled)" style="color:var(--accent);">∞</span>` : ""}
               ${inst.autoStartOnBoot ? `<span title="Auto-starts on app restart" style="color:var(--green);">↻</span>` : ""}
-              ${inst.publicShareCount > 0 ? `<span title="${inst.publicShareCount} public share link(s)">🌐</span>` : ""}
+              ${(inst.domainRouteCount ?? 0) > 0 ? `<span title="${inst.domainRouteCount} custom domain route(s)">🌍</span>` : ""}
+              ${inst.publicShareCount > 0 ? `<span title="${inst.publicShareCount} public share link(s)">🔗</span>` : ""}
             </div>
           </div>
         `;
@@ -5318,6 +5339,7 @@ function renderApp(connectIfRunning: boolean): void {
         <div class="user-name">${escapeHtml(user.name)}</div>
         <div class="user-sub">${escapeHtml(user.authMode === "oidc" ? state.auth.providerName : "Local Dev")} · @${escapeHtml(user.username)}</div>
       </div>
+      <a class="btn-ghost btn-sm" href="${DOCS_URL}/" target="_blank" rel="noopener" style="text-decoration:none;" title="Open Kernbox Documentation &amp; Guides">📖</a>
       <button class="btn-ghost btn-sm" id="btn-logout" title="Sign out">Out</button>
     </div>
   `;
@@ -5370,6 +5392,7 @@ function renderApp(connectIfRunning: boolean): void {
         <span class="active-title">Welcome to Kernbox</span>
       </div>
       <div class="topbar-actions">
+        <a class="btn btn-ghost btn-sm desktop-only" href="${DOCS_URL}/" target="_blank" rel="noopener" style="text-decoration:none;" title="Open Kernbox Documentation">📖 Docs ↗</a>
         <button class="btn btn-primary btn-sm" id="empty-create-btn" title="Create a new Linux instance">+ Create Playground</button>
       </div>
     `;
@@ -5389,12 +5412,13 @@ function renderApp(connectIfRunning: boolean): void {
           <h2>Spin up a personal Linux playground</h2>
           <p>
             Boot isolated Alpine, Debian 13, or BusyBox Linux instances in under a second — with persistent
-            <code>/work</code> storage, reusable custom templates, and optional Browser-Compute.
+            <code>/work</code> storage, custom alias domains, reusable templates, and optional Browser-Compute.
           </p>
           <div class="stage-card-actions">
             <button class="btn btn-primary" id="hero-create-btn">+ New Linux Instance</button>
             <button class="btn" id="hero-templates-btn">📦 Templates${state.templates.length > 0 ? ` (${state.templates.length})` : ""}</button>
             <button class="btn btn-ghost" id="hero-import-btn">⬆ Import</button>
+            <a class="btn btn-ghost" href="${DOCS_URL}/guide/what-is-kernbox" target="_blank" rel="noopener" style="text-decoration:none;">📖 Docs ↗</a>
           </div>
         </div>
       </div>
@@ -5460,8 +5484,8 @@ function renderApp(connectIfRunning: boolean): void {
                 .join("")
             : ""
         }
-        ${(inst.domainRouteCount ?? 0) > 0 ? `<span class="flag-chip green" title="${inst.domainRouteCount} custom domain route(s) mapped">🌍 ${inst.domainRouteCount}</span>` : ""}
-        ${inst.publicShareCount > 0 ? `<span class="flag-chip accent" title="${inst.publicShareCount} active public share link(s)">🔗 ${inst.publicShareCount}</span>` : ""}
+        ${(inst.domainRouteCount ?? 0) > 0 ? `<button type="button" class="flag-chip green flag-chip-btn" id="chip-domains" title="${inst.domainRouteCount} custom domain route(s) mapped — click to manage">🌍 ${inst.domainRouteCount}</button>` : ""}
+        ${inst.publicShareCount > 0 ? `<button type="button" class="flag-chip accent flag-chip-btn" id="chip-shares" title="${inst.publicShareCount} active public share link(s) — click to manage">🔗 ${inst.publicShareCount}</button>` : ""}
         ${
           inst.tailscaleStatus?.authURL && inst.tailscaleStatus.state === "needs-login"
             ? `<a class="flag-chip accent" href="${escapeHtml(inst.tailscaleStatus.authURL)}" target="_blank" rel="noopener" style="text-decoration:none;" title="Complete Tailscale login">TS Login ↗</a>`
@@ -5611,7 +5635,7 @@ function renderApp(connectIfRunning: boolean): void {
     state.moreMenuOpen = false;
     void handleDelete(inst);
   });
-  document.getElementById("act-preview")?.addEventListener("click", async () => {
+  const openPreviewModal = async () => {
     state.moreMenuOpen = false;
     state.portsLoading = inst.status === "running";
     state.instancePorts = inst.listeningPorts ?? [];
@@ -5638,7 +5662,10 @@ function renderApp(connectIfRunning: boolean): void {
         if (state.modal === "preview") renderModal();
       }
     }
-  });
+  };
+  document.getElementById("act-preview")?.addEventListener("click", () => void openPreviewModal());
+  document.getElementById("chip-domains")?.addEventListener("click", () => void openPreviewModal());
+  document.getElementById("chip-shares")?.addEventListener("click", () => void openPreviewModal());
   document.getElementById("dm-settings")?.addEventListener("click", () => {
     state.moreMenuOpen = false;
     state.modal = "rename";
@@ -5704,10 +5731,12 @@ function renderApp(connectIfRunning: boolean): void {
       .join("");
 
     tabbarEl.innerHTML = `
-      <div class="tabs-scroll">
-        ${desktopTabHtml}
-        ${tabsHtml}
-        <button class="btn-ghost btn-sm" id="btn-add-tab" title="New shell tab">+ Shell</button>
+      <div class="tabbar-left">
+        <div class="tabs-scroll">
+          ${desktopTabHtml}
+          ${tabsHtml}
+        </div>
+        <button class="btn-ghost btn-sm tabbar-add-btn" id="btn-add-tab" title="New shell tab">+<span class="tabbar-add-label"> Shell</span></button>
       </div>
       <div class="tabbar-tools">
         ${
@@ -5819,9 +5848,11 @@ function renderApp(connectIfRunning: boolean): void {
             <span class="badge badge-${inst.distro}" style="font-size:11.5px;padding:2px 9px;">${inst.distro}</span>
             ${inst.computeMode === "browser" ? `<span class="compute-pill browser">💻 Browser-Compute</span>` : `<span class="compute-pill server">☁️ Server</span>`}
             <span class="flag-chip">${inst.cpus} vCPU · ${inst.memoryMiB} MiB</span>
+            ${inst.computeMode !== "browser" ? `<span class="flag-chip">${inst.diskSizeGiB ?? 4} GiB${inst.swapMode && inst.swapMode !== "off" ? ` · ${inst.swapMode}` : ""}</span>` : ""}
             ${inst.desktop ? `<span class="flag-chip">🖥️ ${inst.desktopSize}</span>` : ""}
           </div>
           <h2>${escapeHtml(inst.name)}</h2>
+          ${inst.computeMode !== "browser" && inst.meshHostname ? `<div class="stage-mesh-pill" title="Private VM-to-VM mesh DNS hostname">🔗 ${escapeHtml(inst.meshHostname)}</div>` : ""}
           ${
             inst.status === "error"
               ? `<div class="stage-error-box">${escapeHtml(inst.errorMessage || "Failed to start instance.")}</div>`

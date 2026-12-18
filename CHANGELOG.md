@@ -2,6 +2,18 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.17.1] - 2026-12-18
+
+### Improved
+- **UI/UX Polish (Desktop & Mobile)**:
+  - Refined sidebar instance cards: moved the `💻 Local` pill to the metadata row and widened the sidebar slightly (`278px`) so instance names stay readable without clipping, added a crisp 3px left active accent bar, and surfaced mapped custom domain counts (`🌍`) directly in the sidebar.
+  - Upgraded the **Preview, Custom Domains & Public Share** modal to the sticky `.modal-flex` header/footer layout with cleanly framed section cards, semantic `🔒 Private` (teal) and `🌍 Public` (amber) badges, and clickable topbar `🌍 N` / `🔗 N` chips.
+  - Enriched the stopped-instance stage card with OS disk size, swap mode (`zram`/`zswap`), and Private Mesh DNS hostname (`<name>.kernbox.local`).
+  - Pinned the **`+`** new-shell button outside horizontal tab scrolling on mobile (`< 640px`) so interactive shells remain 1 tap away alongside `⚡ Startup`.
+- **Documentation Site Integration**:
+  - Added direct links to the new Kernbox documentation site (`https://patattzel.github.io/kernbox/`) across the Login screen, Sidebar footer, Welcome view, Preview/Domains modal, API/MCP modal, and `CloudronManifest.json` (`documentationUrl`).
+  - Bumped Service Worker cache to `kernbox-shell-v32` and updated OpenAPI / MCP server versions to `0.17.1`.
+
 ## [0.17.0] - 2026-12-17
 
 ### Added
