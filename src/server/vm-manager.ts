@@ -1951,16 +1951,32 @@ export class VmManager {
               tmpDisk
             );
 
+        await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+        if (this.activeBuildByUser.get(userId) === jobId) {
+          this.activeBuildByUser.delete(userId);
+        }
         job.templateId = saved.id;
-        job.status = "succeeded";
         job.finishedAt = new Date().toISOString();
         appendLog(`>>> Template "${saved.name}" (${saved.id}) ready!\n`);
+        job.status = "succeeded";
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        job.status = "failed";
+        if (vm) {
+          try {
+            await Promise.race([vm.exited, vm.stop({ code: 1, reason: "template build cleanup" })]);
+          } catch {
+            // ignore
+          }
+          vm = null;
+        }
+        await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+        if (this.activeBuildByUser.get(userId) === jobId) {
+          this.activeBuildByUser.delete(userId);
+        }
         job.error = msg;
         job.finishedAt = new Date().toISOString();
         appendLog(`\n>>> BUILD FAILED: ${msg}\n`);
+        job.status = "failed";
       } finally {
         if (vm) {
           try {
