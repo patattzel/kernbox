@@ -2,6 +2,19 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.17.2] - 2026-12-18
+
+### Fixed
+- **Faster & Verified `🧅 ZeroNetX + Tor (Debian)` Blueprint Builder Preset**:
+  - Replaced `build-essential` / `-dev` compilers, full `git clone`, and optional `i2p.socket` (which pulled legacy `pycrypto` C builds and caused builds to exceed the old 600s timeout) with prebuilt Debian 13 `apt` Python packages, direct GitHub tarball extraction, and prebuilt ARM64 `coincurve` wheels — cutting the build to ~7.5 minutes with zero C compilation.
+  - Fixed ZeroNetX runtime startup on `unkernel` Debian 13: disabled the system Tor init script during build (`policy-rc.d` + `update-rc.d`), moved Tor to dedicated ports (`9052`/`9053`), stored Tor & ZeroNetX SQLite data (`content.db`) on the persistent `ext4` overlay (`/home/user/tor-data` & `/home/user/zeronet-data`, avoiding 9p SQLite locking `disk I/O error`) while keeping readable logs in `/work/zeronet-log`, added `--open_browser False`, and patched an upstream ZeroNetX `py3-latest` `UiRequest.actionRedirect` bug (`yield from self.formatRedirect(url)`) so root `/` redirects cleanly (`301` → `200`) behind Custom Domains and previews.
+
+### Improved
+- **Configurable Blueprint Builder Timeout & Debian Build RAM**:
+  - Raised the default Blueprint Builder timeout from `10m` (`600s`) to **`20m` (`1200s`)**, configurable from `1`–`60` minutes via `BLUEPRINT_BUILD_TIMEOUT_MINUTES` in `/app/data/env.sh`.
+  - Debian blueprint builds now default to `1024 MiB` RAM (instead of `512 MiB`), log the build VM's RAM/vCPU/timeout budget in the live build output, and clarify timeout errors (`temporary build VM was stopped and cleaned up`).
+  - Bumped Service Worker cache to `kernbox-shell-v33` and updated OpenAPI / MCP server versions to `0.17.2`.
+
 ## [0.17.1] - 2026-12-18
 
 ### Improved

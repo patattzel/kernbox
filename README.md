@@ -186,7 +186,7 @@ cloudron install --location kernbox.yourdomain.com
 > **Optional: Pre-bundle Debian too**
 > By default, the Docker build pre-bundles Alpine (~4 MB) into `/app/code/distros` so Alpine boots instantly offline, while Debian (~78 MB) downloads on first use into `/app/data/cache/distros`. To bake both into the image:
 > ```bash
-> docker build --build-arg PREFETCH_DISTROS="alpine debian" -t ghcr.io/<your-user>/kernbox:0.17.1 .
+> docker build --build-arg PREFETCH_DISTROS="alpine debian" -t ghcr.io/<your-user>/kernbox:0.17.2 .
 > ```
 
 ### Configuration on Cloudron
@@ -203,6 +203,7 @@ On first boot, `start.sh` creates `/app/data/env.sh`. Edit it via the Cloudron F
 | `DEFAULT_CPUS` | `2` | Default SMP vCPU count for new instances |
 | `MAX_CPUS_PER_INSTANCE` | `4` | Maximum selectable SMP vCPUs per instance (up to host CPU count) |
 | `IDLE_TIMEOUT_MINUTES` | `30` | Default idle auto-stop timeout in minutes (`0` disables globally; also overrideable per instance via **Keep running**) |
+| `BLUEPRINT_BUILD_TIMEOUT_MINUTES` | `20` | Blueprint Builder recipe timeout in minutes (`1`–`60`; Debian builds also default to `1024 MiB` RAM) |
 | `MAX_UPLOAD_MB` | `50` | Maximum `/work` file upload size (MiB) |
 | `MAX_IMPORT_MB` | `500` | Maximum `.kernbox.tar.gz` instance archive import size (MiB) |
 | `MAX_SNAPSHOTS_PER_INSTANCE` | `8` | Maximum saved live RAM+disk snapshots (checkpoints) per instance |

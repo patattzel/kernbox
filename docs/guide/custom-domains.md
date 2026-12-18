@@ -44,17 +44,17 @@ Leave this **unchecked** (default) for **ZeroNetX**, Vite, Webpack, Jupyter, and
 
 ## Real-World Walkthrough: Running ZeroNetX + Tor
 
-ZeroNetX is a decentralized P2P web platform whose UI expects root `/`, sandboxed site iframes, and WebSockets on port `43110`. Here is how to get it running cleanly in under 5 minutes:
+ZeroNetX is a decentralized P2P web platform whose UI expects root `/`, sandboxed site iframes, and WebSockets on port `43110`. Here is how to get it running cleanly:
 
 1. **Add an alias in Cloudron**: Go to **Cloudron → Kernbox → Location → Aliases** and add `zeronet.yourdomain.com` (or `*.apps.yourdomain.com`).
-2. **Build the built-in template**:
+2. **Build the built-in template** *(~5–8 min first time on Debian 13)*:
    - In Kernbox, open **📦 Templates & Blueprints** in the sidebar.
    - Click the **`🧅 ZeroNetX + Tor (Debian)`** preset pill and hit **Build Template**.
-   - Kernbox boots an ephemeral Debian 13 VM, installs Tor + `ZeroNetX/ZeroNet` (using prebuilt ARM64 Python wheels), configures `/etc/tor/torrc.kernbox` and `/usr/local/bin/start-zeronetx`, and saves a reusable golden image.
+   - Kernbox boots an ephemeral Debian 13 VM (`1024 MiB` RAM, 20 min default timeout), installs Tor + `ZeroNetX/ZeroNet` using prebuilt Debian packages and ARM64 Python wheels (no compiler toolchain needed), configures `/etc/tor/torrc.kernbox` and `/usr/local/bin/start-zeronetx`, and saves a reusable golden image.
 3. **Create & start an instance from `zeronetx-tor`**:
    - Click **`+ New` → 📦 Custom Templates → `zeronetx-tor`**.
    - Give it `1024 MiB` RAM (recommended), enable **Keep running** and **Auto-start after restart** if you want it always online, and boot it.
-   - Its `⚡ Startup` tab automatically starts Tor (storing keys in `/work/tor-data`) and ZeroNetX (`--tor always`, storing sites in `/work/zeronet-data`) on `127.0.0.1:43110`.
+   - Its `⚡ Startup` tab automatically starts Tor (storing keys in `/home/user/tor-data` on the persistent `ext4` overlay) and ZeroNetX (`--tor always`, storing SQLite DB & sites in `/home/user/zeronet-data`, logs in `/work/zeronet-log`) on `127.0.0.1:43110`.
 4. **Bind your domain**:
    - Click **`Preview`** in the topbar. You'll see `:43110` auto-detected under Active Listening Ports.
    - Click the **`+ zeronet.yourdomain.com`** chip, keep **Private (Owner only)** selected and **Preserve Host** unchecked, and click **`Bind Domain`**.

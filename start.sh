@@ -25,6 +25,9 @@ export MAX_DISK_GIB=32
 # Automatically stop idle VMs (minutes with no active terminal connections; 0 disables)
 export IDLE_TIMEOUT_MINUTES=30
 
+# Blueprint Builder recipe timeout in minutes (default 20, max 60)
+export BLUEPRINT_BUILD_TIMEOUT_MINUTES=20
+
 # Maximum file upload size into /work (MiB), archive import size (MiB), and snapshots per instance
 export MAX_UPLOAD_MB=50
 export MAX_IMPORT_MB=500

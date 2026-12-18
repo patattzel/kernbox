@@ -62,6 +62,7 @@ On first boot, Kernbox creates `/app/data/env.sh`. Open it in the **Cloudron Fil
 | `DEFAULT_CPUS` / `MAX_CPUS_PER_INSTANCE` | `2` / `4` | Default and max SMP vCPUs per VM |
 | `DEFAULT_DISK_GIB` / `MAX_DISK_GIB` | `4` / `32` | Default and max sparse OS disk size (`kwdata.img`, up to `256`) |
 | `IDLE_TIMEOUT_MINUTES` | `30` | Auto-stop idle VMs with no open terminal/WS traffic (`0` disables globally; also overrideable per VM via **Keep running**) |
+| `BLUEPRINT_BUILD_TIMEOUT_MINUTES` | `20` | Blueprint Builder recipe timeout in minutes (`1`–`60`; Debian builds also default to `1024 MiB` RAM) |
 | `MAX_UPLOAD_MB` / `MAX_IMPORT_MB` | `50` / `500` | Max `/work` file upload size and `.kernbox.tar.gz` archive import size |
 | `MAX_SNAPSHOTS_PER_INSTANCE` | `8` | Max live RAM+disk checkpoints per instance |
 | `ALLOW_PRIVATE_NETWORK` | `false` | Allow guests to reach RFC1918/loopback IPs (keep `false` on multi-user servers!) |

@@ -81,6 +81,7 @@ export interface AppConfig {
   maxImportBytes: number;
   maxSnapshotsPerInstance: number;
   maxTemplatesPerUser: number;
+  blueprintBuildTimeoutMs: number;
   previewWildcardDomain: string;
   cloudronAliasDomains: string[];
   cloudronProxyIps: string[];
@@ -236,6 +237,7 @@ export function loadConfig(): AppConfig {
     maxImportBytes: intEnv("MAX_IMPORT_MB", 500, 10, 2048) * 1024 * 1024,
     maxSnapshotsPerInstance: intEnv("MAX_SNAPSHOTS_PER_INSTANCE", 8, 1, 50),
     maxTemplatesPerUser: intEnv("MAX_TEMPLATES_PER_USER", 16, 1, 100),
+    blueprintBuildTimeoutMs: intEnv("BLUEPRINT_BUILD_TIMEOUT_MINUTES", 20, 1, 60) * 60_000,
     previewWildcardDomain,
     cloudronAliasDomains,
     cloudronProxyIps,

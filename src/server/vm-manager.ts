@@ -1535,7 +1535,7 @@ export class VmManager {
   }
 
   async waitForTemplateBuild(userId: string, jobId: string, timeoutMs = 180_000): Promise<TemplateBuildJob> {
-    const deadline = Date.now() + Math.max(5_000, Math.min(600_000, timeoutMs));
+    const deadline = Date.now() + Math.max(5_000, Math.min(60 * 60_000, timeoutMs));
     while (true) {
       const job = this.getTemplateBuild(userId, jobId);
       if (!job) throw new Error("Build job not found");
@@ -1694,9 +1694,10 @@ export class VmManager {
       }
     }
 
+    const defaultBuildMem = params.distro === "debian" ? Math.max(this.config.defaultMemoryMiB, 1024) : Math.max(this.config.defaultMemoryMiB, 512);
     const memoryMiB = Math.max(
       this.config.minMemoryMiB,
-      Math.min(this.config.maxMemoryMiB, Math.floor(params.memoryMiB ?? Math.max(this.config.defaultMemoryMiB, 512)))
+      Math.min(this.config.maxMemoryMiB, Math.floor(params.memoryMiB ?? defaultBuildMem))
     );
     const cpus = Math.max(
       1,
@@ -1732,7 +1733,7 @@ export class VmManager {
       }
     };
 
-    const timeoutMs = Math.max(15_000, Math.min(20 * 60_000, params.timeoutMs ?? 10 * 60_000));
+    const timeoutMs = Math.max(15_000, Math.min(60 * 60_000, params.timeoutMs ?? this.config.blueprintBuildTimeoutMs));
 
     void (async () => {
       const tmpDir = path.join(this.config.dataDir, "tmp", `tpl-build-${jobId}`);
@@ -1745,7 +1746,9 @@ export class VmManager {
         appendLog(`>>> Preparing ${params.distro} base image...\n`);
         const distroPath = await this.distros.resolveDistroPath(params.distro);
 
-        appendLog(`>>> Booting temporary build VM...\n`);
+        appendLog(
+          `>>> Booting temporary build VM (${memoryMiB} MiB RAM, ${cpus} vCPU, timeout ${Math.round(timeoutMs / 60_000)}m)...\n`
+        );
         const compiledKernel = await getCompiledKernelModule(cpus > 1);
         vm = await createKernel({
           worker: true,
@@ -1860,7 +1863,9 @@ export class VmManager {
         await Promise.race([pumpPromise, new Promise((r) => setTimeout(r, 1500))]);
 
         if (timedOut) {
-          throw new Error(`Blueprint build timed out after ${Math.round(timeoutMs / 1000)}s`);
+          throw new Error(
+            `Blueprint build timed out after ${Math.round(timeoutMs / 1000)}s — temporary build VM was stopped and cleaned up`
+          );
         }
 
         const exitCode = pty.exitCode;

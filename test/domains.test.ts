@@ -1071,6 +1071,22 @@ describe("Custom Domain & Wildcard Subdomain End-to-End Integration & Security",
       // Explicit "off" disables auto-wildcard even when CLOUDRON_ALIAS_DOMAINS has a wildcard
       process.env.PREVIEW_WILDCARD_DOMAIN = "off";
       assert.equal(loadConfig().previewWildcardDomain, "");
+
+      // Blueprint build timeout defaults to 20 min and clamps to 1..60 min
+      const prevTimeout = process.env.BLUEPRINT_BUILD_TIMEOUT_MINUTES;
+      try {
+        delete process.env.BLUEPRINT_BUILD_TIMEOUT_MINUTES;
+        assert.equal(loadConfig().blueprintBuildTimeoutMs, 20 * 60_000);
+        process.env.BLUEPRINT_BUILD_TIMEOUT_MINUTES = "35";
+        assert.equal(loadConfig().blueprintBuildTimeoutMs, 35 * 60_000);
+        process.env.BLUEPRINT_BUILD_TIMEOUT_MINUTES = "999";
+        assert.equal(loadConfig().blueprintBuildTimeoutMs, 60 * 60_000);
+        process.env.BLUEPRINT_BUILD_TIMEOUT_MINUTES = "0";
+        assert.equal(loadConfig().blueprintBuildTimeoutMs, 1 * 60_000);
+      } finally {
+        if (prevTimeout === undefined) delete process.env.BLUEPRINT_BUILD_TIMEOUT_MINUTES;
+        else process.env.BLUEPRINT_BUILD_TIMEOUT_MINUTES = prevTimeout;
+      }
     } finally {
       for (const [k, v] of Object.entries(saved)) {
         if (v === undefined) delete process.env[k];
