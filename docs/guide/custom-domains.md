@@ -1,5 +1,6 @@
 <script setup>
 import domainsVideo from '../showcase-domains.mp4'
+import posterZeronet from '../screenshot-zeronet.png'
 </script>
 
 # Custom Domains, Wildcard Subdomains & Port Previews
@@ -33,12 +34,7 @@ Because Kernbox enables `"multiDomain": true` in `CloudronManifest.json`, Cloudr
 4. Inside Kernbox, click **`Preview`** in the topbar, pick a listening port, click an alias chip (or type a subdomain under your wildcard), choose **🔒 Private (Owner only)** or **🌍 Public (No login)**, and click **`Bind Domain`**.
 
 ![Preview and Custom Domains modal](../screenshot-domains.png)
-<p class="kb-caption">The Preview & Custom Domains modal with auto-detected Cloudron aliases, bound domain zeronet.yourdomain.com, and automatic *.apps.yourdomain.com wildcard previews.</p>
-
-<DemoVideo
-  :src="domainsVideo"
-  caption="Binding a Cloudron alias domain in one click and selecting the built-in ZeroNetX + Tor (Debian) Blueprint preset."
-/>
+<p class="kb-caption">Click to zoom: live detected port :43110, automatic *.apps.yourdomain.com wildcard preview, bound zeronet.yourdomain.com route, and 1-click Cloudron alias chips.</p>
 
 ::: tip What does "Preserve external Host header" do?
 Leave this **unchecked** (default) for **ZeroNetX**, Vite, Webpack, Jupyter, and most dev servers — Kernbox rewrites `Host` to `127.0.0.1:<port>` so apps that enforce loopback `Host` checks work right away. Turn it **on** only for apps that specifically inspect their public external hostname (for example, reverse-proxy-aware OAuth callbacks or multi-tenant web frameworks).
@@ -63,6 +59,13 @@ ZeroNetX is a decentralized P2P web platform whose UI expects root `/`, sandboxe
    - Click **`Preview`** in the topbar. You'll see `:43110` auto-detected under Active Listening Ports.
    - Click the **`+ zeronet.yourdomain.com`** chip, keep **Private (Owner only)** selected and **Preserve Host** unchecked, and click **`Bind Domain`**.
    - Click **`Open ↗`** — ZeroNetX loads cleanly at `https://zeronet.yourdomain.com/`!
+
+<DemoVideo
+  :src="domainsVideo"
+  :poster="posterZeronet"
+  duration="0:12"
+  caption="Watch the 12-second walkthrough: binding a Cloudron alias domain in one click and selecting the ZeroNetX + Tor (Debian) Blueprint preset."
+/>
 
 ::: info Why `--tor always`?
 Because Kernbox VMs run inside an unprivileged Wasm sandbox without inbound clearnet TCP port forwarding, ZeroNetX uses a Tor hidden service inside the VM (`--tor always`) for inbound & outbound P2P connections. Kernbox also defaults `WISP_MAX_STREAMS=256` (configurable up to `1024` in `/app/data/env.sh`) so Tor circuits and P2P peers have plenty of headroom.

@@ -33,9 +33,10 @@ export default defineConfig({
 
     nav: [
       { text: "What It Does", link: "/guide/what-is-kernbox" },
-      { text: "Get Started", link: "/guide/getting-started" },
+      { text: "Recipes", link: "/guide/recipes" },
       { text: "Custom Domains", link: "/guide/custom-domains" },
       { text: "API & MCP", link: "/guide/api-and-mcp" },
+      { text: "FAQ", link: "/guide/faq" },
       {
         text: "v0.17.0",
         items: [
@@ -51,7 +52,8 @@ export default defineConfig({
         text: "Start Here",
         items: [
           { text: "What Can Kernbox Do?", link: "/guide/what-is-kernbox" },
-          { text: "Getting Started on Cloudron", link: "/guide/getting-started" }
+          { text: "Getting Started on Cloudron", link: "/guide/getting-started" },
+          { text: "Recipes & Examples", link: "/guide/recipes" }
         ]
       },
       {
@@ -67,7 +69,8 @@ export default defineConfig({
         text: "Networking, Security & Automation",
         items: [
           { text: "Mesh, VPNs, Secrets & Security", link: "/guide/networking-and-security" },
-          { text: "REST API & MCP Server (25 Tools)", link: "/guide/api-and-mcp" }
+          { text: "REST API & MCP Server (25 Tools)", link: "/guide/api-and-mcp" },
+          { text: "FAQ & Limitations", link: "/guide/faq" }
         ]
       }
     ],

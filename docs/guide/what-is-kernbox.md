@@ -2,15 +2,18 @@
 import showcaseVideo from '../showcase.mp4'
 import domainsVideo from '../showcase-domains.mp4'
 import mobileVideo from '../showcase-mobile.mp4'
+import posterDesktop from '../screenshot.png'
+import posterDomains from '../screenshot-domains.png'
+import posterMobile from '../screenshot-mobile.png'
 </script>
 
 # What Can Kernbox Do?
 
 If you just found Kernbox on Cloudron, the easiest way to think about it is: **your own self-hosted fleet of lightweight, disposable-or-persistent Linux machines inside a single normal Cloudron app.**
 
-Under the hood, each VM runs a real Linux 7.x kernel compiled to WebAssembly via [unkernel](https://github.com/pithings/unkernel). That means **no privileged Docker container**, **no KVM requirement**, and **sub-second boot times** — even on modest Cloudron servers. And every Cloudron user gets their own strictly isolated space via Cloudron's built-in OIDC login.
+Under the hood, each VM runs a real Linux 7.x kernel compiled to WebAssembly via [unkernel](https://github.com/pithings/unkernel). That means **no privileged Docker container**, **no KVM requirement**, and **sub-second boot times** — even on modest Cloudron servers. Every Cloudron user logs in with their existing Cloudron account (OIDC) and gets their own strictly isolated space.
 
-Because Kernbox has grown fast, here is a plain-English tour of what you can actually *do* with it today.
+Here is a plain-English tour of what you can actually *do* with it today.
 
 ---
 
@@ -23,12 +26,11 @@ Need a quick Debian box to test a Python script, build a Go tool, or run a Next.
 - Drop files into `/work` via drag-and-drop or edit them right in the browser with the built-in code editor (`Ctrl/Cmd+S`). Everything in `/work` lives in Cloudron's `/app/data` and is automatically backed up by Cloudron.
 - Start a server on any port (say `8080`) — Kernbox automatically detects it via `/proc/net/tcp` and pops a **`🌐 :8080`** preview chip right into your topbar.
 
-![Kernbox Desktop Workspace](../screenshot.png)
-<p class="kb-caption">Running an Alpine playground with persistent /work files, /shared folder, auto-detected port :8080, and live host notifications.</p>
-
 <DemoVideo
   :src="showcaseVideo"
-  caption="Quick tour of the terminal, /work file editor, port preview, in-guest kernbox CLI, and Blueprint Builder."
+  :poster="posterDesktop"
+  duration="0:21"
+  caption="Desktop walkthrough: multi-tab terminal, /work inline editor, auto-detected port :8080, in-guest kernbox CLI, and Blueprint templates."
 />
 
 ---
@@ -44,15 +46,14 @@ With Kernbox's Cloudron `multiDomain: true` support (added in `v0.17.0`):
 3. Click **Preview**, pick your alias chip with one click, and bind it to your VM port (e.g. `43110` for ZeroNetX or `3000` for Grafana).
 4. Open `https://zeronet.yourdomain.com/` — full HTTP + WebSockets at `/`, private owner-only auth by default (or switchable to Public), completely isolated from your Kernbox session.
 
-![Preview and Custom Domains modal](../screenshot-domains.png)
-<p class="kb-caption">Binding zeronet.yourdomain.com to port :43110 with automatic wildcard previews (*.apps.yourdomain.com) and 1-click Cloudron alias chips.</p>
-
 <DemoVideo
   :src="domainsVideo"
-  caption="Binding a Cloudron alias domain in one click and loading the built-in ZeroNetX + Tor (Debian) Blueprint preset."
+  :poster="posterDomains"
+  duration="0:12"
+  caption="v0.17.0 walkthrough: auto-detected Cloudron aliases, 1-click domain binding, and the built-in ZeroNetX + Tor (Debian) Blueprint preset."
 />
 
-👉 See the step-by-step walkthrough in [Custom Domains & Port Previews](./custom-domains).
+👉 See the full walkthrough in [Custom Domains & Port Previews](./custom-domains) or jump to [Recipes & Examples](./recipes).
 
 ---
 
@@ -64,7 +65,8 @@ Open **📦 Templates & Blueprints** in the sidebar and either:
 - **Build from a recipe**: Write a short `/bin/sh -e` setup script (or click one of the 4 built-in presets, including **🤖 Agent Toolkit** and **🧅 ZeroNetX + Tor**) and watch live build logs as Kernbox compiles a reusable sparse golden image.
 - **Save an existing VM**: Configure a VM interactively, then click **⋯ → 📦 Save as Template**. Secrets and VPN keys are **never** copied into templates.
 
-You can even share templates across all users on your Cloudron server, rebuild them in one click when upstream packages update, and boot those exact same golden images in **Browser-Compute** mode too.
+![Templates & Blueprint Builder modal](../screenshot-templates.png)
+<p class="kb-caption">Click any screenshot in the docs to zoom in. Build reusable golden images from shell recipes or save an existing VM.</p>
 
 👉 Read more in [Templates & Blueprint Builder](./templates-and-blueprints).
 
@@ -80,6 +82,9 @@ Your AI assistant gets **25 built-in MCP tools** to:
 - Read and write code in `/work`
 - Capture a **live RAM + disk snapshot** before making risky edits — and roll back in ~1 second if something breaks
 - Inspect listening ports, create temporary `/share/` links, or map custom domains
+
+![REST API & MCP Access modal](../screenshot-mcp.png)
+<p class="kb-caption">Scoped Personal Access Tokens (kbx_...) and built-in MCP server with 25 tools.</p>
 
 👉 Full setup configs for Claude, Cursor, Antigravity & n8n in [REST API & MCP Server](./api-and-mcp).
 
@@ -109,6 +114,8 @@ Flip the toggle from **☁️ Server** to **💻 Browser** when creating an inst
 
 <DemoVideo
   :src="mobileVideo"
+  :poster="posterMobile"
+  duration="0:14"
   compact
   caption="Kernbox installed as a mobile PWA with sticky extra-keys bar, slide-over instance drawer, and persistent terminal replay."
 />

@@ -1,0 +1,98 @@
+# Recipes & Real-World Examples
+
+Five concrete setups you can follow start-to-finish in a few minutes — from running ZeroNetX over Tor to building a private two-VM lab or giving Claude its own disposable Linux box.
+
+---
+
+## Recipe 1: ZeroNetX + Tor on Its Own Cloudron Domain
+
+**Goal:** Run a persistent ZeroNetX node over Tor (`--tor always`) accessible at `https://zeronet.yourdomain.com/` (protected by your Cloudron login, no `CSP: sandbox` issues).
+
+1. **In Cloudron:** Go to **Kernbox → Location → Aliases** and add `zeronet.yourdomain.com`.
+2. **In Kernbox:** Open **📦 Templates & Blueprints**, click the **`🧅 ZeroNetX + Tor (Debian)`** preset, and click **Build Template**.
+3. **Create the VM:** Click **`+ New` → 📦 Custom Templates → `zeronetx-tor`**. Set RAM to `1024 MiB`, enable **Keep running** and **Auto-start after restart**, and start it.
+4. **Bind the domain:** Click **`Preview`** in the topbar, verify `:43110` is detected, click **`+ zeronet.yourdomain.com`**, leave **Private (Owner only)** selected and **Preserve Host** unchecked, and click **Bind Domain**.
+5. **Open it:** Click **`Open ↗`**. Your Tor keys live in `/work/tor-data` and ZeroNet sites in `/work/zeronet-data` — both automatically backed up by Cloudron.
+
+---
+
+## Recipe 2: Private Two-VM Lab (`api` Talking to `db.kernbox.local`)
+
+**Goal:** Run a Redis or PostgreSQL database in one VM and a Python/Node web app in a second VM, talking privately over Kernbox's per-user mesh with zero public ports.
+
+1. **Create VM 1 (`cache`):** Alpine Linux, `512 MiB` RAM. Start it and install Redis:
+   ```sh
+   apk add --no-cache redis
+   redis-server --bind 0.0.0.0 --protected-mode no
+   ```
+2. **Create VM 2 (`webapp`):** Alpine Linux, `512 MiB` RAM. Start it and verify mesh discovery:
+   ```sh
+   kernbox peers
+   # STATUS    COMPUTE  NAME    MESH HOSTNAME
+   # running   server   cache   cache.kernbox.local
+   # running   server   webapp  webapp.kernbox.local
+   ```
+3. **Connect from `webapp` to `cache`:**
+   ```sh
+   apk add --no-cache redis
+   redis-cli -h cache.kernbox.local ping
+   # PONG
+   ```
+
+No firewall rules, no IP chasing, and completely invisible to every other Cloudron user on the server.
+
+---
+
+## Recipe 3: Give Claude / Cursor a Safe Sandbox with Snapshot Rollback
+
+**Goal:** Let an AI assistant clone a repo, edit files, and run tests in a real Linux environment — without giving it access to your laptop or production keys.
+
+1. **Build a template once:** Open **📦 Templates & Blueprints** → click **🤖 Agent Toolkit (Alpine)** → **Build Template**.
+2. **Store secrets safely:** Open **🔑 Secrets** and add `GITHUB_TOKEN` (injected into RAM only at `$GITHUB_TOKEN` and `/run/kernbox/secrets/GITHUB_TOKEN`).
+3. **Create an MCP token:** Open **🔌 API & MCP**, generate an `exec` (or `full`) token `kbx_...`, and paste the MCP config into Claude Desktop / Cursor / Antigravity:
+   ```json
+   {
+     "mcpServers": {
+       "kernbox": {
+         "url": "https://kernbox.yourdomain.com/mcp",
+         "headers": {
+           "Authorization": "Bearer kbx_YOUR_TOKEN"
+         }
+       }
+     }
+   }
+   ```
+4. **Prompt your agent:**
+   > *"Create an instance `pr-review` from `agent-base-alpine`, clone my repo into `/work/repo`, take a snapshot named `clean-clone`, run the test suite, and report any failures."*
+5. **Tighten outbound access (optional):** Open **⋯ → ⚙ Settings → 🛡️ Outbound Domain Egress Policy** and switch to **Allowlist** (`github.com`, `api.github.com`, `registry.npmjs.org`) so the sandbox can't exfiltrate data elsewhere.
+
+---
+
+## Recipe 4: Always-On Gitea Actions Runner or Cron Worker
+
+**Goal:** Keep a tiny Alpine box running 24/7 inside Cloudron to execute scheduled scripts or CI jobs.
+
+1. Create an Alpine Server-VM with `1024 MiB` RAM and `8 GiB` sparse OS disk.
+2. Put your worker script in `/work/boot.sh` (using the inline `/work` editor — `Ctrl/Cmd+S` to save):
+   ```sh
+   #!/bin/sh
+   set -eu
+   while true; do
+     python3 /work/sync_job.py && kernbox notify --success "Sync finished"
+     sleep 3600
+   done
+   ```
+3. Open **⋯ → ⚙ Settings**, enable **Keep running (`∞`)** and **Auto-start after restart (`↻`)**, and set **Startup Command** to `sh /work/boot.sh` (or pick the built-in **Gitea Runner** preset).
+4. Restart the VM — your job now runs in a dedicated `⚡ Startup` tab and automatically comes back up after Cloudron reboots or backups.
+
+---
+
+## Recipe 5: Zero-Load Linux Desktop & Microcontroller Flasher in Your Browser
+
+**Goal:** Run a graphical Linux desktop or talk to an ESP32/Arduino over USB Serial without using *any* CPU or RAM on your Cloudron server.
+
+1. Click **`+ New`**, choose **Debian 13**, switch **Compute Runtime** to **`💻 Browser`**, enable **🖥️ Graphical Desktop (`/dev/fb0`)** (`1024×640`), and toggle **🔌 Web Serial** (in Chromium-based browsers over HTTPS).
+2. Boot the VM — 100% of CPU and RAM now runs locally inside your browser tab at 60 FPS.
+3. Switch to the **🖥️ Desktop** tab and click the 1-click **Xorg + Openbox + `tint2`** installer, then click **`▶ Xorg`**.
+4. Click **`🔌 HW`** in the topbar to attach a USB serial device (`/dev/ttyACM0`) directly into your browser Linux VM.
+5. Click **`⇅ Sync`** anytime to push your `/work` files back up to Cloudron `/app/data`, or capture a **📸 Local Checkpoint** in OPFS/IndexedDB before closing the tab.

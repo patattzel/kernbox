@@ -26,6 +26,12 @@
   border: 1px solid var(--vp-c-divider);
   box-shadow: 0 10px 28px rgba(0, 0, 0, 0.22);
   margin: 1rem 0;
+  cursor: zoom-in;
+  transition: transform 0.16s ease, box-shadow 0.16s ease;
+}
+
+.vp-doc img:hover {
+  box-shadow: 0 14px 36px rgba(14, 165, 233, 0.18);
 }
 
 .vp-doc table {
@@ -68,6 +74,12 @@
   border-radius: 10px;
   border: 1px solid var(--vp-c-divider);
   background: var(--vp-c-bg-soft);
+  transition: border-color 0.15s ease, transform 0.15s ease;
+}
+
+.kb-card:hover {
+  border-color: var(--vp-c-brand-1);
+  transform: translateY(-1px);
 }
 
 .kb-card h4 {

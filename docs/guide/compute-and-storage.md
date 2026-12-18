@@ -1,5 +1,6 @@
 <script setup>
 import mobileVideo from '../showcase-mobile.mp4'
+import posterMobile from '../screenshot-mobile.png'
 </script>
 
 # Compute Modes, Disks, Swap & Desktop
@@ -87,11 +88,10 @@ Open Kernbox on iOS Safari or Android Chrome and tap **Add to Home Screen / Inst
 - Automatic virtual-keyboard sizing (`visualViewport`)
 - Slide-over instance drawer and bottom-sheet action menus
 
-<img src="../screenshot-mobile.png" alt="Kernbox Mobile PWA" class="kb-mobile-shot" />
-<p class="kb-caption">Mobile PWA layout with sticky terminal extra-keys bar.</p>
-
 <DemoVideo
   :src="mobileVideo"
+  :poster="posterMobile"
+  duration="0:14"
   compact
   caption="Switching instances, inspecting /work, and using the sticky extra-keys bar on mobile."
 />
