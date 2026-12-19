@@ -2124,6 +2124,25 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       }
       if (opts.preserveHost) {
         forwardHeaders.set("host", opts.hostname);
+      } else {
+        // When Host is rewritten to 127.0.0.1:<port>, also rewrite same-domain Origin/Referer
+        // so guest apps comparing Origin/Referer against Host (e.g. ZeroNetX, JupyterLab, Grafana)
+        // treat same-domain browser requests as same-origin while keeping third-party origins intact.
+        const rawOrigin = forwardHeaders.get("origin");
+        if (rawOrigin && isSameDomainOrigin(rawOrigin, opts.hostname, isHttpsPrimary)) {
+          forwardHeaders.set("origin", `http://127.0.0.1:${opts.port}`);
+        }
+        const rawReferer = forwardHeaders.get("referer");
+        if (rawReferer) {
+          try {
+            const refUrl = new URL(rawReferer);
+            if (refUrl.hostname.toLowerCase() === opts.hostname.toLowerCase()) {
+              forwardHeaders.set("referer", `http://127.0.0.1:${opts.port}${refUrl.pathname}${refUrl.search}`);
+            }
+          } catch {
+            // keep invalid referer untouched
+          }
+        }
       }
       forwardHeaders.set("x-forwarded-host", typeof req.headers.host === "string" && !/[\r\n\0]/.test(req.headers.host) ? req.headers.host : opts.hostname);
       forwardHeaders.set("x-forwarded-proto", isHttpsPrimary ? "https" : req.protocol || "http");
@@ -2624,6 +2643,8 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         shareToken?: string;
         domainHostname?: string;
         hostHeader?: string;
+        rewriteOriginForHostname?: string;
+        isHttpsOrigin?: boolean;
         forwardedHost?: string;
         forwardedProto?: string;
         forwardGuestCookies?: boolean;
@@ -2685,6 +2706,8 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
 
         closeTunnel = bridgeHttpUpgradeToGuest(req, socket, head, guestSock, opts.port, opts.targetPath, {
           hostHeader: opts.hostHeader,
+          rewriteOriginForHostname: opts.rewriteOriginForHostname,
+          isHttpsOrigin: opts.isHttpsOrigin,
           forwardedHost: opts.forwardedHost,
           forwardedProto: opts.forwardedProto,
           forwardGuestCookies: opts.forwardGuestCookies,
@@ -2798,6 +2821,8 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
           targetPath,
           domainHostname: hostname,
           hostHeader: target.preserveHost ? hostname : undefined,
+          rewriteOriginForHostname: target.preserveHost ? undefined : hostname,
+          isHttpsOrigin: isHttpsPrimary,
           forwardedHost: typeof rawHost === "string" ? rawHost : hostname,
           forwardedProto: isHttpsPrimary ? "https" : "http",
           forwardGuestCookies: true,
@@ -3308,6 +3333,8 @@ function bridgeHttpUpgradeToGuest(
   targetPath: string,
   hooks?: {
     hostHeader?: string;
+    rewriteOriginForHostname?: string;
+    isHttpsOrigin?: boolean;
     forwardedHost?: string;
     forwardedProto?: string;
     forwardGuestCookies?: boolean;
@@ -3352,8 +3379,20 @@ function bridgeHttpUpgradeToGuest(
       continue;
     }
     if (lower === "x-forwarded-host" || lower === "x-forwarded-proto") continue;
-    // Sandboxed CSP preview pages send Origin: null; omit it so strict guest WS servers accept the upgrade
-    if (lower === "origin" && value === "null") continue;
+    if (lower === "origin") {
+      // Sandboxed CSP preview pages send Origin: null; omit it so strict guest WS servers accept the upgrade
+      if (value === "null") continue;
+      // When Host is rewritten to 127.0.0.1:<port> (preserveHost=false), rewrite same-domain Origin to match
+      // so strict guest WS servers (e.g. ZeroNetX, JupyterLab, Grafana) accept same-origin upgrades while
+      // third-party cross-origin headers remain untouched for guest defense-in-depth.
+      if (
+        hooks?.rewriteOriginForHostname &&
+        isSameDomainOrigin(value, hooks.rewriteOriginForHostname, Boolean(hooks.isHttpsOrigin))
+      ) {
+        lines.push(`Origin: http://${resolvedHost}`);
+        continue;
+      }
+    }
     lines.push(`${name}: ${value}`);
   }
   if (mergedGuestCookies.length > 0) {

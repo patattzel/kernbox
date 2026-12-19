@@ -2,6 +2,24 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.17.3] - 2026-12-19
+
+### Fixed
+- **WebSocket Reconnect Loop on Custom Domains (`Origin` vs `Host` mismatch)**:
+  - When `Preserve external Host header` is disabled (default), Kernbox now also rewrites matching same-domain `Origin` (WebSocket & HTTP) and `Referer` (HTTP) headers to `http://127.0.0.1:<port>` so strict guest servers checking `Origin == Host` (**ZeroNetX**, JupyterLab, Grafana, code-server) accept WebSocket connections cleanly instead of rejecting them with `403 Invalid origin` in a disconnect loop.
+  - Third-party cross-origin headers are never rewritten, preserving full CSWSH/CSRF protection on both private and public custom domains.
+- **Blueprint Build Log Auto-Scroll & Text Selection**:
+  - Live build logs now append only new deltas via `TextNode` instead of overwriting `textContent` every second, preserving active text selection and scroll position when scrolling up to read output.
+  - Added a **`📋 Copy`** button in the build log header and an **Auto-scroll paused · `↓ Jump to bottom`** bar when scrolled up, plus an explanatory build log note before Debian package installation so `policy-rc.d` messages don't look like errors.
+- **Resilient Distro Prefetch in Docker Builds**: Added 3-attempt retry with backoff in `scripts/prefetch-distros.mjs` to handle transient GitHub connection timeouts.
+
+### Improved
+- **Clearer Domains & Ports UI/UX**:
+  - Renamed the topbar button from `Preview` → **`🌐 Domains & Preview`** so Cloudron alias domain binding is immediately discoverable.
+  - Added smart guest port classification: web UI ports (such as `:43110 · ZeroNetX UI`) are prioritized in topbar quick chips and auto-selected in the modal, while internal daemon/P2P ports (Tor SOCKS `:9052`, Tor Control `:9053`, ZeroNetX P2P `:15441`, SSH/DBs) are grouped separately as internal-only with an inline warning if manually selected.
+  - Synced the custom domain submit button dynamically (**`Bind :43110`**) and clarified that HTTP + WebSockets share a single Web UI port.
+  - Bumped Service Worker cache to `kernbox-shell-v34` and updated OpenAPI / MCP server versions to `0.17.3`.
+
 ## [0.17.2] - 2026-12-18
 
 ### Fixed

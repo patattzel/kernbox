@@ -1150,4 +1150,202 @@ describe("Custom Domain & Wildcard Subdomain End-to-End Integration & Security",
       await fsp.rm(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it("rewrites same-domain WebSocket Origin and HTTP Origin/Referer to 127.0.0.1:<port> when preserveHost is false (ZeroNetX/Jupyter compatibility)", async () => {
+    const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "kernbox-dom-ws-origin-"));
+    let handle: KernboxServerHandle | null = null;
+    const guestWss = new WebSocketServer({ noServer: true });
+    const guestHttp = http.createServer((req, res) => {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          host: req.headers.host,
+          origin: req.headers.origin ?? null,
+          referer: req.headers.referer ?? null
+        })
+      );
+    });
+    // Mimics ZeroNetX's strict UiRequest.actionWebsocket() same-origin check: origin_host must equal HTTP_HOST
+    guestHttp.on("upgrade", (req, sock, head) => {
+      const origin = req.headers.origin || "";
+      const host = req.headers.host || "";
+      const originHost = origin.includes("://") ? origin.split("://", 2)[1] : origin;
+      if (origin && originHost !== host) {
+        sock.write(`HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\n\r\nInvalid origin: ${origin} (host: ${host})`);
+        sock.destroy();
+        return;
+      }
+      guestWss.handleUpgrade(req, sock, head, (ws) => {
+        ws.send(JSON.stringify({ host, origin }));
+        ws.on("message", (msg) => ws.send(`echo:${msg.toString()}`));
+      });
+    });
+
+    await new Promise<void>((resolve) => guestHttp.listen(0, "127.0.0.1", resolve));
+    const guestPort = (guestHttp.address() as net.AddressInfo).port;
+
+    try {
+      handle = await createKernboxServer({
+        port: 0,
+        host: "127.0.0.1",
+        appOrigin: "https://kernbox.example.com",
+        dataDir: path.join(tmpDir, "data"),
+        distroCacheDir: path.join(tmpDir, "cache"),
+        oidc: null,
+        allowDevAuth: true,
+        idleTimeoutMs: 0
+      });
+
+      handle.vmManager.connectToGuestPort = async () => wrapTcpAsGuestSocket(guestPort);
+      handle.vmManager.fetchFromGuest = async (_uid, _id, port, subPath, init) => {
+        const hdrs: Record<string, string> = {};
+        if (init?.headers instanceof Headers) {
+          init.headers.forEach((v, k) => {
+            hdrs[k] = v;
+          });
+        }
+        const host = hdrs.host || `127.0.0.1:${port}`;
+        const raw = await rawHttpRequest({
+          port: guestPort,
+          method: init?.method || "GET",
+          path: subPath,
+          host,
+          headers: hdrs
+        });
+        return new Response(raw.body, { status: raw.status, headers: { "Content-Type": "application/json" } });
+      };
+
+      const sessionJwt = await handle.auth.signSession({
+        id: "alice",
+        username: "alice",
+        name: "Alice",
+        authMode: "oidc"
+      });
+      const primaryCookie = `__Host-kernbox_session=${encodeURIComponent(sessionJwt)}`;
+
+      const instRes = await rawHttpRequest({
+        port: handle.port,
+        method: "POST",
+        path: "/api/instances",
+        host: "kernbox.example.com",
+        headers: { Cookie: primaryCookie, "Content-Type": "application/json" },
+        body: JSON.stringify({ name: "znx-box", distro: "alpine" })
+      });
+      assert.equal(instRes.status, 201);
+      const instId = JSON.parse(instRes.body).instance.id;
+
+      // Bind public route with preserveHost: false (default for ZeroNetX)
+      const bind1 = await rawHttpRequest({
+        port: handle.port,
+        method: "POST",
+        path: `/api/instances/${instId}/domains`,
+        host: "kernbox.example.com",
+        headers: { Cookie: primaryCookie, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          hostname: "zeronet.example.com",
+          port: guestPort,
+          access: "public",
+          preserveHost: false
+        })
+      });
+      assert.equal(bind1.status, 201);
+
+      // 1. HTTP same-domain Origin & Referer are rewritten to 127.0.0.1:<port>
+      const httpSame = await rawHttpRequest({
+        port: handle.port,
+        path: "/ZeroNet-Internal/test",
+        host: "zeronet.example.com",
+        headers: {
+          Origin: "https://zeronet.example.com",
+          Referer: "https://zeronet.example.com/1HELLo/?foo=1"
+        }
+      });
+      assert.equal(httpSame.status, 200);
+      assert.deepEqual(JSON.parse(httpSame.body), {
+        host: `127.0.0.1:${guestPort}`,
+        origin: `http://127.0.0.1:${guestPort}`,
+        referer: `http://127.0.0.1:${guestPort}/1HELLo/?foo=1`
+      });
+
+      // 2. HTTP third-party Origin is NOT rewritten (guest retains CSRF visibility)
+      const httpCross = await rawHttpRequest({
+        port: handle.port,
+        path: "/ZeroNet-Internal/test",
+        host: "zeronet.example.com",
+        headers: { Origin: "https://evil.example.org" }
+      });
+      assert.equal(httpCross.status, 200);
+      assert.equal(JSON.parse(httpCross.body).origin, "https://evil.example.org");
+
+      // 3. WebSocket with same-domain Origin succeeds against strict Origin==Host guest server!
+      const ws = new WebSocket(`ws://127.0.0.1:${handle.port}/Websocket?wrapper_key=abc`, {
+        headers: {
+          Host: "zeronet.example.com",
+          Origin: "https://zeronet.example.com"
+        }
+      });
+      const firstMsg = await new Promise<string>((resolve, reject) => {
+        ws.once("message", (data) => resolve(data.toString()));
+        ws.once("error", reject);
+      });
+      assert.deepEqual(JSON.parse(firstMsg), {
+        host: `127.0.0.1:${guestPort}`,
+        origin: `http://127.0.0.1:${guestPort}`
+      });
+      ws.close();
+
+      // 4. WebSocket from third-party Origin on public route is NOT rewritten and still rejected by guest with 403!
+      const evilStatus = await new Promise<number>((resolve, reject) => {
+        const badWs = new WebSocket(`ws://127.0.0.1:${handle.port}/Websocket?wrapper_key=abc`, {
+          headers: {
+            Host: "zeronet.example.com",
+            Origin: "https://evil.example.org"
+          }
+        });
+        badWs.once("unexpected-response", (_req, res) => resolve(res.statusCode ?? 0));
+        badWs.once("open", () => {
+          badWs.close();
+          reject(new Error("Expected guest to reject third-party Origin"));
+        });
+      });
+      assert.equal(evilStatus, 403);
+
+      // 5. Bind a route with preserveHost: true and verify external Host & Origin are preserved untouched
+      const bind2 = await rawHttpRequest({
+        port: handle.port,
+        method: "POST",
+        path: `/api/instances/${instId}/domains`,
+        host: "kernbox.example.com",
+        headers: { Cookie: primaryCookie, "Content-Type": "application/json" },
+        body: JSON.stringify({
+          hostname: "preserved.example.com",
+          port: guestPort,
+          access: "public",
+          preserveHost: true
+        })
+      });
+      assert.equal(bind2.status, 201);
+
+      const wsPreserved = new WebSocket(`ws://127.0.0.1:${handle.port}/Websocket`, {
+        headers: {
+          Host: "preserved.example.com",
+          Origin: "https://preserved.example.com"
+        }
+      });
+      const preservedMsg = await new Promise<string>((resolve, reject) => {
+        wsPreserved.once("message", (data) => resolve(data.toString()));
+        wsPreserved.once("error", reject);
+      });
+      assert.deepEqual(JSON.parse(preservedMsg), {
+        host: "preserved.example.com",
+        origin: "https://preserved.example.com"
+      });
+      wsPreserved.close();
+    } finally {
+      if (handle) await handle.close();
+      guestWss.close();
+      await new Promise<void>((resolve) => guestHttp.close(() => resolve()));
+      await fsp.rm(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

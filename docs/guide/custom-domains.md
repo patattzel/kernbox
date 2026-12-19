@@ -31,13 +31,13 @@ Because Kernbox enables `"multiDomain": true` in `CloudronManifest.json`, Cloudr
 3. Cloudron injects your aliases into Kernbox via `CLOUDRON_ALIAS_DOMAINS`:
    - Any exact alias shows up automatically as a **1-click chip** in Kernbox's **Preview** modal (`+ grafana.yourdomain.com`).
    - Any wildcard alias (`*.apps.yourdomain.com`) **automatically activates** the **`⚡ Subdomain Preview ↗`** button — zero manual editing of `/app/data/env.sh` needed!
-4. Inside Kernbox, click **`Preview`** in the topbar, pick a listening port, click an alias chip (or type a subdomain under your wildcard), choose **🔒 Private (Owner only)** or **🌍 Public (No login)**, and click **`Bind Domain`**.
+4. Inside Kernbox, click **`🌐 Domains & Preview`** in the topbar, pick a listening Web UI port, click an alias chip (or type a subdomain under your wildcard), choose **🔒 Private (Owner only)** or **🌍 Public (No login)**, and click **`Bind :PORT`**.
 
 ![Preview and Custom Domains modal](../screenshot-domains.png)
 <p class="kb-caption">Click to zoom: live detected port :43110, automatic *.apps.yourdomain.com wildcard preview, bound zeronet.yourdomain.com route, and 1-click Cloudron alias chips.</p>
 
 ::: tip What does "Preserve external Host header" do?
-Leave this **unchecked** (default) for **ZeroNetX**, Vite, Webpack, Jupyter, and most dev servers — Kernbox rewrites `Host` to `127.0.0.1:<port>` so apps that enforce loopback `Host` checks work right away. Turn it **on** only for apps that specifically inspect their public external hostname (for example, reverse-proxy-aware OAuth callbacks or multi-tenant web frameworks).
+Leave this **unchecked** (default) for **ZeroNetX**, Vite, Webpack, Jupyter, and most dev servers — Kernbox rewrites `Host` (and matching same-domain `Origin`/`Referer` headers for HTTP & WebSockets) to `127.0.0.1:<port>` so apps that enforce loopback `Host` or strict `Origin == Host` WebSocket checks work right away. Turn it **on** only for apps that specifically inspect their public external hostname (for example, reverse-proxy-aware OAuth callbacks or multi-tenant web frameworks).
 :::
 
 ---
@@ -56,9 +56,9 @@ ZeroNetX is a decentralized P2P web platform whose UI expects root `/`, sandboxe
    - Give it `1024 MiB` RAM (recommended), enable **Keep running** and **Auto-start after restart** if you want it always online, and boot it.
    - Its `⚡ Startup` tab automatically starts Tor (storing keys in `/home/user/tor-data` on the persistent `ext4` overlay) and ZeroNetX (`--tor always`, storing SQLite DB & sites in `/home/user/zeronet-data`, logs in `/work/zeronet-log`) on `127.0.0.1:43110`.
 4. **Bind your domain**:
-   - Click **`Preview`** in the topbar. You'll see `:43110` auto-detected under Active Listening Ports.
-   - Click the **`+ zeronet.yourdomain.com`** chip, keep **Private (Owner only)** selected and **Preserve Host** unchecked, and click **`Bind Domain`**.
-   - Click **`Open ↗`** — ZeroNetX loads cleanly at `https://zeronet.yourdomain.com/`!
+   - Click **`🌐 Domains & Preview`** in the topbar. You'll see `:43110 · ZeroNetX UI` auto-selected (only `:43110` needs to be bound — HTTP and WebSockets share that single port, while Tor's `9052`/`9053` and ZeroNetX P2P `15441` stay safely internal).
+   - Click the **`+ zeronet.yourdomain.com`** chip, keep **Private (Owner only)** selected and **Preserve Host** unchecked, and click **`Bind :43110`**.
+   - Click **`Open ↗`** — ZeroNetX loads cleanly (including WebSockets) at `https://zeronet.yourdomain.com/`!
 
 <DemoVideo
   :src="domainsVideo"

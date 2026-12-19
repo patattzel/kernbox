@@ -106,6 +106,7 @@ const BLUEPRINT_PRESETS: BlueprintPreset[] = [
     description: "Debian 13 with Tor hidden services + ZeroNetX on :43110 (pair with a Custom Domain or Wildcard Subdomain)",
     recipe: [
       "printf '#!/bin/sh\\nexit 101\\n' > /usr/sbin/policy-rc.d && chmod +x /usr/sbin/policy-rc.d",
+      "echo '>>> Installing Debian 13 packages (background service start is intentionally paused during template build)...'",
       "apt-get update -q",
       "apt-get install -y --no-install-recommends curl ca-certificates tor python3 python3-venv python3-pip python3-setuptools python3-gevent python3-msgpack python3-base58 python3-socks python3-rsa python3-pyasn1 python3-websocket python3-maxminddb",
       "rm -f /usr/sbin/policy-rc.d",
@@ -147,6 +148,47 @@ const BRAND_SVG = `<svg class="brand-icon" xmlns="http://www.w3.org/2000/svg" vi
 </svg>`;
 
 const DOCS_URL = "https://patattzel.github.io/kernbox";
+
+interface GuestPortMeta {
+  label?: string;
+  internal: boolean;
+  note?: string;
+}
+
+function classifyGuestPort(port: number): GuestPortMeta {
+  switch (port) {
+    case 43110:
+      return { label: "ZeroNetX UI", internal: false };
+    case 9050:
+    case 9052:
+      return { label: "Tor SOCKS", internal: true, note: "Internal Tor SOCKS proxy — keep private inside the VM." };
+    case 9051:
+    case 9053:
+      return { label: "Tor Control", internal: true, note: "Internal Tor ControlPort — never expose to a web domain." };
+    case 15441:
+      return { label: "ZeroNetX P2P", internal: true, note: "Internal ZeroNetX P2P FileServer (uses Tor hidden services, not browser HTTP)." };
+    case 22:
+      return { label: "SSH", internal: true, note: "Non-HTTP SSH port." };
+    case 5432:
+      return { label: "PostgreSQL", internal: true, note: "Internal database port." };
+    case 3306:
+      return { label: "MySQL", internal: true, note: "Internal database port." };
+    case 6379:
+      return { label: "Redis", internal: true, note: "Internal cache port." };
+    case 27017:
+      return { label: "MongoDB", internal: true, note: "Internal database port." };
+    case 5173:
+      return { label: "Vite", internal: false };
+    case 8888:
+      return { label: "Jupyter", internal: false };
+    case 7860:
+      return { label: "Gradio", internal: false };
+    case 8501:
+      return { label: "Streamlit", internal: false };
+    default:
+      return { internal: false };
+  }
+}
 
 interface SnippetItem {
   id: string;
@@ -2173,7 +2215,9 @@ function renderModal(): void {
     });
   } else if (state.modal === "preview" && inst) {
     const detectedPorts = state.instancePorts;
-    const defaultPort = detectedPorts.length > 0 ? detectedPorts[0] : 8000;
+    const webPorts = detectedPorts.filter((p) => !classifyGuestPort(p).internal);
+    const internalPorts = detectedPorts.filter((p) => classifyGuestPort(p).internal);
+    const defaultPort = webPorts.length > 0 ? webPorts[0] : detectedPorts.length > 0 ? detectedPorts[0] : 8000;
     const wildcardDomain = state.limits?.previewWildcardDomain || "";
     const maxDomains = state.limits?.maxDomainsPerUser ?? 5;
     const allowPublicDomains = state.limits?.allowPublicDomainRoutes !== false;
@@ -2207,15 +2251,32 @@ function renderModal(): void {
           ? `<span style="color:var(--text-muted);font-size:12px;">Scanning <code>/proc/net/tcp</code>…</span>`
           : detectedPorts.length === 0
             ? `<span style="color:var(--text-muted);font-size:12px;">No listening TCP ports detected yet — start a dev server, ZeroNetX, or OpenTerminal inside the VM and click <strong>↻ Scan</strong>.</span>`
-            : detectedPorts
-                .map(
-                  (p) => `
+            : webPorts.length === 0
+              ? `<span style="color:var(--text-muted);font-size:12px;">No HTTP/Web UI ports detected yet (only internal daemon ports below). Click <strong>↻ Scan</strong> once your web server starts.</span>`
+              : webPorts
+                  .map((p) => {
+                    const meta = classifyGuestPort(p);
+                    const tag = meta.label ? `<span class="port-chip-tag">· ${escapeHtml(meta.label)}</span>` : "";
+                    return `
                   <div class="port-chip-group">
-                    <button type="button" class="port-chip-open" data-port-open="${p}" title="${wildcardDomain ? `Open Root-Path Subdomain Preview for port ${p}` : `Open Private Preview for port ${p} (HTTP + WebSocket)`}">🌐 :${p} ↗</button>
-                    <button type="button" class="port-chip-select" data-port-pick="${p}" title="Use port ${p} below">Use</button>
-                  </div>`
-                )
-                .join("");
+                    <button type="button" class="port-chip-open" data-port-open="${p}" title="${wildcardDomain ? `Open Root-Path Subdomain Preview for port ${p}` : `Open Private Preview for port ${p} (HTTP + WebSocket)`}">🌐 :${p}${tag} ↗</button>
+                    <button type="button" class="port-chip-select" data-port-pick="${p}" title="Select port ${p} below">Use</button>
+                  </div>`;
+                  })
+                  .join("");
+
+    const internalPortsHtml =
+      inst.status === "running" && !state.portsLoading && internalPorts.length > 0
+        ? `<div class="internal-ports-row">
+             <span>Internal daemon/P2P ports (no domain binding needed):</span>
+             ${internalPorts
+               .map((p) => {
+                 const meta = classifyGuestPort(p);
+                 return `<button type="button" class="internal-port-pill" data-port-pick="${p}" title="${escapeHtml(meta.note || "Internal non-HTTP daemon port")} (click only if you specifically want to select :${p})">:${p}${meta.label ? ` ${escapeHtml(meta.label)}` : ""}</button>`;
+               })
+               .join("")}
+           </div>`
+        : "";
 
     const domainsHtml =
       state.instanceDomains.length === 0
@@ -2261,10 +2322,10 @@ function renderModal(): void {
 
     const domainHint =
       allowedDomainPatterns.length > 0
-        ? `Allowed patterns: <code>${escapeHtml(allowedDomainPatterns.join(", "))}</code>. Add as an Alias under <strong>Cloudron → Location → Aliases</strong>.`
+        ? `Allowed patterns: <code>${escapeHtml(allowedDomainPatterns.join(", "))}</code>. Map only your app's <strong>Web UI port</strong> (HTTP + WebSockets share one port, e.g. <code>:43110</code> for ZeroNetX).`
         : wildcardDomain
-          ? `Wildcard <code>*.${escapeHtml(wildcardDomain)}</code> active — use <strong>⚡ Subdomain Preview</strong> above, or bind any named alias (e.g. <code>zeronet.${escapeHtml(wildcardDomain)}</code>) below.`
-          : `Add the domain (or <code>*.apps.yourdomain.com</code>) under <strong>Cloudron → Kernbox → Location → Aliases</strong> first. Runs on its own origin at <code>/</code> (full iframes, cookies &amp; WebSockets).`;
+          ? `Wildcard <code>*.${escapeHtml(wildcardDomain)}</code> active — use <strong>⚡ Subdomain Preview</strong> above, or bind a named alias (e.g. <code>zeronet.${escapeHtml(wildcardDomain)}</code>) to your app's <strong>Web UI port</strong> below (HTTP &amp; WebSockets share one port).`
+          : `Add an alias under <strong>Cloudron → Kernbox → Location → Aliases</strong>, then bind it to your app's <strong>Web UI port</strong> (e.g. <code>:43110</code> for ZeroNetX — HTTP + WebSockets share one port; internal daemon/P2P ports stay private).`;
 
     const sharesHtml =
       state.instanceShares.length === 0
@@ -2302,7 +2363,7 @@ function renderModal(): void {
           <div class="modal-head">
             <div class="modal-header-row" style="margin:0;">
               <div>
-                <h3>🌐 Preview, Custom Domains &amp; Public Share</h3>
+                <h3>🌐 Custom Domains, Port Preview &amp; Share</h3>
                 <p class="modal-subtitle">
                   HTTP &amp; WebSocket passthrough to <code>127.0.0.1:&lt;port&gt;</code> inside <strong>${escapeHtml(inst.name)}</strong>.
                   ${inst.status !== "running" ? `<strong style="color:var(--warning);">Instance is currently stopped.</strong>` : ""}
@@ -2317,14 +2378,15 @@ function renderModal(): void {
           <div class="modal-scroll">
             <div class="detected-ports-box">
               <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
-                <span style="font-size:12px;font-weight:600;color:var(--text-secondary);">🔎 Active Listening Ports</span>
+                <span style="font-size:12px;font-weight:600;color:var(--text-secondary);">🔎 Active Web / HTTP Ports</span>
                 <button type="button" class="btn btn-sm" id="btn-scan-ports" ${inst.status !== "running" || state.portsLoading ? "disabled" : ""}>↻ Scan</button>
               </div>
               <div class="port-chip-list">${portsStripHtml}</div>
+              ${internalPortsHtml}
             </div>
             <form id="preview-form" style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;margin-bottom:14px;">
               <div class="field" style="flex:1;min-width:120px;margin:0;">
-                <label for="preview-port">Guest Port</label>
+                <label for="preview-port">Selected Web UI Port</label>
                 <input id="preview-port" class="input" type="number" min="1" max="65535" value="${defaultPort}" required />
               </div>
               ${
@@ -2334,6 +2396,7 @@ function renderModal(): void {
                   : `<button type="submit" class="btn btn-primary" ${inst.status !== "running" ? "disabled" : ""}>Private Preview ↗</button>`
               }
             </form>
+            <div id="preview-port-warning" class="port-warning-banner" style="display:none;margin-top:-6px;margin-bottom:12px;"></div>
 
             ${
               maxDomains > 0
@@ -2357,7 +2420,7 @@ function renderModal(): void {
                             ${allowPublicDomains ? `<option value="public">🌍 Public (No login)</option>` : ""}
                           </select>
                         </div>
-                        <button type="submit" class="btn btn-primary">Bind Domain</button>
+                        <button type="submit" class="btn btn-primary" id="domain-bind-submit">Bind :${defaultPort}</button>
                       </div>
                       <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-top:8px;">
                         <label style="display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-secondary);cursor:pointer;">
@@ -2405,6 +2468,27 @@ function renderModal(): void {
     `;
     layer.querySelector("#modal-close-x")?.addEventListener("click", () => closeActiveModal());
     layer.querySelector("#modal-cancel")?.addEventListener("click", () => closeActiveModal());
+    const previewPortInput = document.getElementById("preview-port") as HTMLInputElement | null;
+    const domainBindBtn = document.getElementById("domain-bind-submit") as HTMLButtonElement | null;
+    const portWarnEl = document.getElementById("preview-port-warning") as HTMLElement | null;
+    const syncSelectedPortUi = () => {
+      const p = Number(previewPortInput?.value || 0);
+      if (domainBindBtn && p >= 1 && p <= 65535) {
+        domainBindBtn.textContent = `Bind :${p}`;
+      }
+      if (portWarnEl) {
+        const meta = p >= 1 && p <= 65535 ? classifyGuestPort(p) : { internal: false };
+        if (meta.internal) {
+          portWarnEl.style.display = "block";
+          portWarnEl.textContent = `⚠️ Port :${p} (${meta.label || "Internal"}) is an internal daemon/P2P port — ${meta.note || "you normally don't want to bind this to a web domain."}`;
+        } else {
+          portWarnEl.style.display = "none";
+          portWarnEl.textContent = "";
+        }
+      }
+    };
+    previewPortInput?.addEventListener("input", syncSelectedPortUi);
+    syncSelectedPortUi();
     layer.querySelector("#btn-scan-ports")?.addEventListener("click", async () => {
       state.portsLoading = true;
       renderModal();
@@ -2428,10 +2512,10 @@ function renderModal(): void {
     layer.querySelectorAll<HTMLButtonElement>("[data-port-pick]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const p = Number(btn.dataset.portPick);
-        const inp = document.getElementById("preview-port") as HTMLInputElement | null;
-        if (inp && p >= 1 && p <= 65535) {
-          inp.value = String(p);
-          inp.focus();
+        if (previewPortInput && p >= 1 && p <= 65535) {
+          previewPortInput.value = String(p);
+          syncSelectedPortUi();
+          previewPortInput.focus();
         }
       });
     });
@@ -3759,9 +3843,16 @@ function renderModal(): void {
                      : `<span>❌ Build failed: <strong>${escapeHtml(activeJob.name)}</strong>${activeJob.error ? ` — ${escapeHtml(activeJob.error)}` : ""}</span>`
                }
              </span>
-             ${activeJob.status !== "running" ? `<button type="button" class="btn btn-sm btn-ghost" id="tpl-build-dismiss">Dismiss</button>` : ""}
+             <span class="build-job-actions">
+               <button type="button" class="btn btn-sm btn-ghost" id="tpl-build-copy" title="Copy full build log">📋 Copy</button>
+               ${activeJob.status !== "running" ? `<button type="button" class="btn btn-sm btn-ghost" id="tpl-build-dismiss">Dismiss</button>` : ""}
+             </span>
            </div>
            <pre class="build-log" id="tpl-build-log">${escapeHtml(activeJob.log)}</pre>
+           <div class="build-log-hint" id="tpl-build-scroll-hint" style="display:none;">
+             <span>Auto-scroll paused while reading / selecting text</span>
+             <button type="button" class="btn btn-sm btn-ghost" id="tpl-build-jump">↓ Jump to bottom</button>
+           </div>
          </div>`
       : "";
 
@@ -3866,9 +3957,43 @@ function renderModal(): void {
       </div>
     `;
 
-    // Scroll live build log to bottom
+    // Smart auto-scroll & text-selection preservation for live build log
     const logEl = document.getElementById("tpl-build-log");
-    if (logEl) logEl.scrollTop = logEl.scrollHeight;
+    const scrollHintEl = document.getElementById("tpl-build-scroll-hint") as HTMLElement | null;
+    const isNearBottom = (el: HTMLElement) => el.scrollHeight - el.scrollTop - el.clientHeight < 36;
+    let followBuildLog = true;
+    let lastRenderedLog = activeJob?.log ?? "";
+
+    const updateScrollHint = () => {
+      if (!scrollHintEl || !logEl) return;
+      const show = !followBuildLog && logEl.scrollHeight > logEl.clientHeight + 24;
+      scrollHintEl.style.display = show ? "flex" : "none";
+    };
+
+    if (logEl) {
+      logEl.scrollTop = logEl.scrollHeight;
+      logEl.addEventListener("scroll", () => {
+        followBuildLog = isNearBottom(logEl);
+        updateScrollHint();
+      });
+    }
+
+    layer.querySelector("#tpl-build-jump")?.addEventListener("click", () => {
+      if (!logEl) return;
+      followBuildLog = true;
+      logEl.scrollTop = logEl.scrollHeight;
+      updateScrollHint();
+    });
+
+    layer.querySelector("#tpl-build-copy")?.addEventListener("click", async () => {
+      const text = state.activeBuildJob?.log ?? logEl?.textContent ?? "";
+      try {
+        await navigator.clipboard.writeText(text);
+        toast("Build log copied to clipboard", "success");
+      } catch {
+        toast("Could not copy build log", "error");
+      }
+    });
 
     let editingTemplateId: string | null = null;
     const bpNameEl = document.getElementById("bp-name") as HTMLInputElement;
@@ -3896,7 +4021,7 @@ function renderModal(): void {
       exitEditMode();
     });
 
-    // Poll active build job live every 1s
+    // Poll active build job live every 1s without clobbering scroll position or text selection
     stopTemplateBuildPoll();
     if (activeJob && activeJob.status === "running") {
       const pollJobId = activeJob.id;
@@ -3909,9 +4034,21 @@ function renderModal(): void {
           const { job } = await api.getTemplateBuild(pollJobId);
           state.activeBuildJob = job;
           const curLog = document.getElementById("tpl-build-log");
-          if (curLog) {
-            curLog.textContent = job.log;
-            curLog.scrollTop = curLog.scrollHeight;
+          if (curLog && job.log !== lastRenderedLog) {
+            const shouldFollow = followBuildLog && isNearBottom(curLog);
+            if (lastRenderedLog.length > 0 && job.log.startsWith(lastRenderedLog)) {
+              const delta = job.log.slice(lastRenderedLog.length);
+              curLog.appendChild(document.createTextNode(delta));
+            } else {
+              const prevScrollTop = curLog.scrollTop;
+              curLog.textContent = job.log;
+              if (!shouldFollow) curLog.scrollTop = prevScrollTop;
+            }
+            lastRenderedLog = job.log;
+            if (shouldFollow) {
+              curLog.scrollTop = curLog.scrollHeight;
+            }
+            updateScrollHint();
           }
           if (job.status !== "running") {
             stopTemplateBuildPoll();
@@ -5478,16 +5615,23 @@ function renderApp(connectIfRunning: boolean): void {
         ${inst.diskError ? `<span class="flag-chip" style="background:rgba(248,113,113,0.18);color:var(--red);" title="Disk write error: ${escapeHtml(inst.diskError)}">⚠️ Disk</span>` : ""}
         ${
           inst.computeMode !== "browser" && isRunning && inst.listeningPorts && inst.listeningPorts.length > 0
-            ? inst.listeningPorts
-                .slice(0, 2)
-                .map((p) => {
-                  const wc = state.limits?.previewWildcardDomain || "";
-                  const href = wc
-                    ? `${window.location.protocol}//${p}-${inst.id}.${wc}${window.location.port ? `:${window.location.port}` : ""}/`
-                    : `/preview/${encodeURIComponent(inst.id)}/${p}/`;
-                  return `<a class="flag-chip accent" href="${escapeHtml(href)}" target="_blank" rel="noopener" style="text-decoration:none;" title="${wc ? `Open root-path subdomain preview on port ${p}` : `Open live HTTP/WS preview on port ${p}`}">🌐 :${p}</a>`;
-                })
-                .join("")
+            ? (() => {
+                const webOnly = inst.listeningPorts.filter((p) => !classifyGuestPort(p).internal);
+                const visible = (webOnly.length > 0 ? webOnly : inst.listeningPorts).slice(0, 2);
+                return visible
+                  .map((p) => {
+                    const wc = state.limits?.previewWildcardDomain || "";
+                    const meta = classifyGuestPort(p);
+                    const href = wc
+                      ? `${window.location.protocol}//${p}-${inst.id}.${wc}${window.location.port ? `:${window.location.port}` : ""}/`
+                      : `/preview/${encodeURIComponent(inst.id)}/${p}/`;
+                    const titleText = wc
+                      ? `Open root-path subdomain preview on port ${p}${meta.label ? ` (${meta.label})` : ""}`
+                      : `Open live HTTP/WS preview on port ${p}${meta.label ? ` (${meta.label})` : ""}`;
+                    return `<a class="flag-chip accent" href="${escapeHtml(href)}" target="_blank" rel="noopener" style="text-decoration:none;" title="${escapeHtml(titleText)}">🌐 :${p}</a>`;
+                  })
+                  .join("");
+              })()
             : ""
         }
         ${(inst.domainRouteCount ?? 0) > 0 ? `<button type="button" class="flag-chip green flag-chip-btn" id="chip-domains" title="${inst.domainRouteCount} custom domain route(s) mapped — click to manage">🌍 ${inst.domainRouteCount}</button>` : ""}
@@ -5531,7 +5675,7 @@ function renderApp(connectIfRunning: boolean): void {
       <button class="btn btn-sm ${state.filesOpen ? "is-active" : ""}" id="act-files" title="Toggle /work file browser &amp; inline editor">/work</button>
       ${
         inst.computeMode !== "browser"
-          ? `<button class="btn btn-sm desktop-only" id="act-preview" title="Preview, map custom domains, or publicly share a guest HTTP/WebSocket port">Preview${inst.publicShareCount + (inst.domainRouteCount ?? 0) > 0 ? ` · ${inst.publicShareCount + (inst.domainRouteCount ?? 0)}` : ""}</button>`
+          ? `<button class="btn btn-sm desktop-only" id="act-preview" title="Bind Cloudron alias domains, open port previews, or create public share links">🌐 Domains &amp; Preview${inst.publicShareCount + (inst.domainRouteCount ?? 0) > 0 ? ` · ${inst.publicShareCount + (inst.domainRouteCount ?? 0)}` : ""}</button>`
           : ""
       }
       <button class="btn btn-sm desktop-only" id="act-snippets" title="Quick Snippets" aria-label="Quick Snippets">⚡</button>
