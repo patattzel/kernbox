@@ -2,6 +2,15 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.17.4] - 2026-12-19
+
+### Fixed
+- **ZeroNetX + Tor (Debian) Preset — Full Plugins, Persistent Config & Out-of-the-Box Peer Discovery**:
+  - Included ZeroNetX's plugin submodules (`ZeroNet-Plugins`, `Plugin-NameYo`, and `Plugin-PeerMessage`) when fetching via GitHub tarballs — fixing `Unknown protocol: http/https/udp` tracker errors caused by empty `plugins/` directories in tarball archives.
+  - Added `--config_file /home/user/zeronet-data/zeronet.conf` so ZeroNetX can persist its random FileServer port and `CONFIG` UI edits without hitting `PermissionError` in `/opt/zeronetx`.
+  - Switched the preset default from `--tor always` to `--tor enable` (Tor hidden service + `.onion` peers enabled alongside fast clearnet trackers/peers so ZeroHello and sites download in seconds; users can still toggle `Tor: Always` anytime via ZeroNetX's `CONFIG` UI).
+  - Bumped Service Worker cache to `kernbox-shell-v35` and updated OpenAPI / MCP server versions to `0.17.4`.
+
 ## [0.17.3] - 2026-12-19
 
 ### Fixed

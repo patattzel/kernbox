@@ -54,7 +54,7 @@ ZeroNetX is a decentralized P2P web platform whose UI expects root `/`, sandboxe
 3. **Create & start an instance from `zeronetx-tor`**:
    - Click **`+ New` → 📦 Custom Templates → `zeronetx-tor`**.
    - Give it `1024 MiB` RAM (recommended), enable **Keep running** and **Auto-start after restart** if you want it always online, and boot it.
-   - Its `⚡ Startup` tab automatically starts Tor (storing keys in `/home/user/tor-data` on the persistent `ext4` overlay) and ZeroNetX (`--tor always`, storing SQLite DB & sites in `/home/user/zeronet-data`, logs in `/work/zeronet-log`) on `127.0.0.1:43110`.
+   - Its `⚡ Startup` tab automatically starts Tor (storing keys in `/home/user/tor-data` on the persistent `ext4` overlay) and ZeroNetX (`--tor enable`, with bundled plugins, persistent `/home/user/zeronet-data/zeronet.conf` + sites, and logs in `/work/zeronet-log`) on `127.0.0.1:43110`.
 4. **Bind your domain**:
    - Click **`🌐 Domains & Preview`** in the topbar. You'll see `:43110 · ZeroNetX UI` auto-selected (only `:43110` needs to be bound — HTTP and WebSockets share that single port, while Tor's `9052`/`9053` and ZeroNetX P2P `15441` stay safely internal).
    - Click the **`+ zeronet.yourdomain.com`** chip, keep **Private (Owner only)** selected and **Preserve Host** unchecked, and click **`Bind :43110`**.
@@ -67,8 +67,8 @@ ZeroNetX is a decentralized P2P web platform whose UI expects root `/`, sandboxe
   caption="Watch the 12-second walkthrough: binding a Cloudron alias domain in one click and selecting the ZeroNetX + Tor (Debian) Blueprint preset."
 />
 
-::: info Why `--tor always`?
-Because Kernbox VMs run inside an unprivileged Wasm sandbox without inbound clearnet TCP port forwarding, ZeroNetX uses a Tor hidden service inside the VM (`--tor always`) for inbound & outbound P2P connections. Kernbox also defaults `WISP_MAX_STREAMS=256` (configurable up to `1024` in `/app/data/env.sh`) so Tor circuits and P2P peers have plenty of headroom.
+::: info How Tor works with ZeroNetX in Kernbox (`--tor enable` vs `always`)
+By default the preset runs with **`--tor enable`** so Tor handles `.onion` peers & your inbound hidden service while fast clearnet trackers/peers download sites quickly right out of the box. If you want strict Tor-only routing (`Tor: Always`), open **CONFIG** in the top-left of ZeroNetX and switch it anytime — changes are saved persistently to `/home/user/zeronet-data/zeronet.conf`. Kernbox also defaults `WISP_MAX_STREAMS=256` (configurable up to `1024` in `/app/data/env.sh`) so Tor circuits and P2P peers have plenty of headroom.
 :::
 
 ---

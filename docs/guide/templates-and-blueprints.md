@@ -19,7 +19,7 @@ Open **📦 Templates & Blueprints** in the sidebar footer and expand **🔨 Bui
 | **🤖 Agent Toolkit (Alpine)** | Alpine | `git`, `uv` (auto-patched with `kernbox-compat`), `go`, `python3`, `ripgrep`, `jq`, `curl`, `bash`, `openssh-client` |
 | **🤖 Agent Toolkit (Debian)** | Debian 13 | Same full agent toolchain on Debian 13 `glibc` with `python3-venv` & `golang-go` |
 | **🌐 Node + Python (Alpine)** | Alpine | `nodejs`, `npm`, `python3`, `uv`, `git`, `ripgrep`, `jq`, `bash` |
-| **🧅 ZeroNetX + Tor (Debian)** | Debian 13 | Tor hidden service + `ZeroNetX/ZeroNet` venv (prebuilt wheels, no compiler) + auto-launcher on `:43110` (`--tor always`) |
+| **🧅 ZeroNetX + Tor (Debian)** | Debian 13 | Tor hidden service + `ZeroNetX/ZeroNet` & full plugins (prebuilt wheels, no compiler) + auto-launcher on `:43110` (`--tor enable`) |
 
 ::: tip Build timeouts & resources
 Blueprint builds run in a temporary build VM (`1024 MiB` RAM by default for Debian recipes, `512 MiB` for Alpine) with a default timeout of **20 minutes** (configurable up to 60 minutes via `BLUEPRINT_BUILD_TIMEOUT_MINUTES` in `/app/data/env.sh`). If a build ever times out, the temporary build VM is automatically stopped and cleaned up.
