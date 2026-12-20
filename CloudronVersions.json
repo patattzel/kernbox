@@ -1924,6 +1924,60 @@
       "creationDate": "Sun, 20 Dec 2026 07:38:00 GMT",
       "ts": "Sun, 20 Dec 2026 07:38:00 GMT",
       "publishState": "published"
+    },
+    "0.17.7": {
+      "manifest": {
+        "id": "org.kernbox.cloudronapp",
+        "title": "Kernbox",
+        "author": "Kernbox Contributors",
+        "tagline": "Multi-user personal Linux playgrounds powered by unkernel",
+        "description": "**Kernbox** gives every Cloudron user their own personal Linux playgrounds — booting real Alpine Linux, Debian 13, or BusyBox environments in under a second inside an isolated WebAssembly Linux 7.x kernel powered by [unkernel](https://github.com/pithings/unkernel).\n\n### Highlights\n\n- **Custom Alias Domains & Automatic Wildcard Subdomain Routing (`multiDomain: true`)**: Attach Cloudron Alias domains (e.g. `zeronet.yourdomain.com`) or a wildcard alias (`*.apps.yourdomain.com`, auto-detected via `CLOUDRON_ALIAS_DOMAINS`) to route any guest TCP port directly at root `/` over HTTP + WebSockets **without** `CSP: sandbox` — ideal for **ZeroNetX + Tor**, Grafana, code-server, JupyterLab, Next.js & OpenTerminal with strict origin/cookie isolation.\n- **Built-In `🧅 ZeroNetX + Tor (Debian)` Blueprint Preset & P2P/Tor Stream Scaling**: One-click Debian 13 Blueprint Builder recipe for ZeroNetX + Tor hidden services installed under writable `/home/user/ZeroNetX` with full plugins, prebuilt ARM64 Python wheels (no compiler needed), persistent `ext4` storage, and configurable `WISP_MAX_STREAMS` (default `256`).\n- **Configurable & Expandable Sparse OS Disks (`kwdata.img`) & Guest Swap (`zram`/`zswap`)**: Choose OS overlay disk sizes (`4–32 GiB` default, up to `256 GiB`) and expand stopped instances in-place without data loss.\n- **WebSocket Preview, Auto-Port Detection, In-Guest `kernbox` CLI & Inline `/work` Editor**: Tunnel HTTP & WebSockets over custom domains, `/preview/`, and `/share/`, control the host from inside VMs, and edit `/work` files inline (`Ctrl/Cmd+S`).\n- **Reusable Custom Templates, Hybrid Compute (☁️ Server + 💻 Browser-VM) & 25 MCP Tools**: Save or build golden images from recipes (with 1-click built-in preset updates and configurable build timeout up to 60m via `BLUEPRINT_BUILD_TIMEOUT_MINUTES`), run locally in the browser with WebGPU/WebSerial/WebUSB/WebBLE, and automate via OpenAPI 3.1 or `/mcp`.",
+        "version": "0.17.7",
+        "healthCheckPath": "/health",
+        "httpPort": 3000,
+        "multiDomain": true,
+        "manifestVersion": 2,
+        "memoryLimit": 2147483648,
+        "minBoxVersion": "10.0.0",
+        "addons": {
+          "localstorage": {},
+          "oidc": {
+            "loginRedirectUri": "/auth/callback",
+            "logoutRedirectUri": "/"
+          }
+        },
+        "tags": [
+          "linux",
+          "terminal",
+          "desktop",
+          "sandbox",
+          "playground",
+          "developer",
+          "wasm",
+          "pwa",
+          "mcp"
+        ],
+        "website": "https://github.com/patattzel/kernbox",
+        "documentationUrl": "https://patattzel.github.io/kernbox/",
+        "packageUrl": "https://github.com/patattzel/kernbox",
+        "packagerName": "patattzel",
+        "packagerUrl": "https://github.com/patattzel",
+        "contactEmail": "patattzel@users.noreply.github.com",
+        "iconUrl": "https://raw.githubusercontent.com/patattzel/kernbox/main/logo.png",
+        "mediaLinks": [
+          "https://raw.githubusercontent.com/patattzel/kernbox/main/docs/screenshot.png",
+          "https://raw.githubusercontent.com/patattzel/kernbox/main/docs/screenshot-domains.png",
+          "https://raw.githubusercontent.com/patattzel/kernbox/main/docs/screenshot-templates.png",
+          "https://raw.githubusercontent.com/patattzel/kernbox/main/docs/screenshot-mobile.png",
+          "https://raw.githubusercontent.com/patattzel/kernbox/main/docs/screenshot-secrets.png"
+        ],
+        "changelog": "Fixed file ownership in the ZeroNetX + Tor (Debian) Blueprint preset by running the final zeronet.py --version check as user instead of root after chown, preventing a root-owned /home/user/ZeroNetX/data/trackers_ext.txt PermissionError on first boot.",
+        "postInstallMessage": "### Welcome to Kernbox\n\n1. Open the app URL and sign in with your **Cloudron account** (OpenID Connect is pre-configured automatically).\n2. Browse the **Documentation, Recipes & Video Showcases** at https://patattzel.github.io/kernbox/.\n3. **Custom Domains & Wildcard Previews**: Add custom alias domains (e.g. `zeronet.yourdomain.com`) or a wildcard alias (`*.apps.yourdomain.com`) under **Cloudron → Location → Aliases**, then click **🌐 Domains & Preview** in Kernbox to bind your app's Web UI port directly at root `/` over HTTP + WebSockets without `CSP: sandbox` (wildcard aliases are detected automatically via `CLOUDRON_ALIAS_DOMAINS`).\n4. Open **📦 Templates & Blueprints** in the sidebar to build golden images from recipes (including **🧅 ZeroNetX + Tor (Debian)**, Agent Toolkit & Node/Python) — bootable on both **☁️ Server** and **💻 Browser-Compute**.\n\n### Tuning Quotas & Limits\n\nYou can customize per-user quotas (`MAX_INSTANCES_PER_USER`, `MAX_DOMAINS_PER_USER`, `BLUEPRINT_BUILD_TIMEOUT_MINUTES`, `WISP_MAX_STREAMS`, `PREVIEW_WILDCARD_DOMAIN`, `ALLOWED_CUSTOM_DOMAINS`, `ALLOW_PUBLIC_DOMAIN_ROUTES`), guest RAM/CPU/disk limits, idle auto-stop timeouts, and private network rules by editing `/app/data/env.sh` via the Cloudron File Manager and restarting the app.",
+        "dockerImage": "ghcr.io/patattzel/kernbox:0.17.7"
+      },
+      "creationDate": "Sun, 20 Dec 2026 07:56:00 GMT",
+      "ts": "Sun, 20 Dec 2026 07:56:00 GMT",
+      "publishState": "published"
     }
   }
 }
