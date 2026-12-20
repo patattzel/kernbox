@@ -140,7 +140,7 @@ const BLUEPRINT_PRESETS: BlueprintPreset[] = [
       "ln -sf /usr/local/bin/start-zeronetx /home/user/ZeroNetX/start.sh",
       "chown -R user:user /home/user/ZeroNetX /home/user/tor-data",
       "apt-get clean && rm -rf /var/lib/apt/lists/*",
-      "tor --version && /opt/zeronetx-venv/bin/python3 /home/user/ZeroNetX/zeronet.py --version"
+      "tor --version && su -s /bin/sh user -c '/opt/zeronetx-venv/bin/python3 /home/user/ZeroNetX/zeronet.py --version'"
     ].join("\n"),
     startupCommand: "exec /usr/local/bin/start-zeronetx"
   }

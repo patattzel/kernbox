@@ -38,7 +38,7 @@ export default defineConfig({
       { text: "API & MCP", link: "/guide/api-and-mcp" },
       { text: "FAQ", link: "/guide/faq" },
       {
-        text: "v0.17.6",
+        text: "v0.17.7",
         items: [
           { text: "Changelog", link: "https://github.com/patattzel/kernbox/blob/main/CHANGELOG.md" },
           { text: "GitHub Repository", link: "https://github.com/patattzel/kernbox" },

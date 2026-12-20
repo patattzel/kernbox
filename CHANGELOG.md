@@ -2,6 +2,12 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.17.7] - 2026-12-20
+
+### Fixed
+- **ZeroNetX Preset Ownership Fix (`trackers_ext.txt`)**: Run the final `zeronet.py --version` verification step as `user` (`su -s /bin/sh user`) instead of `root` after `chown -R user:user /home/user/ZeroNetX`, preventing `zeronet.py --version` from creating a root-owned `/home/user/ZeroNetX/data/trackers_ext.txt` that caused `PermissionError` on first boot.
+  - Bumped Service Worker cache to `kernbox-shell-v38` and updated OpenAPI / MCP server versions to `0.17.7`.
+
 ## [0.17.6] - 2026-12-20
 
 ### Improved
