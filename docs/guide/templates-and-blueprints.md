@@ -19,14 +19,14 @@ Open **📦 Templates & Blueprints** in the sidebar footer and expand **🔨 Bui
 | **🤖 Agent Toolkit (Alpine)** | Alpine | `git`, `uv` (auto-patched with `kernbox-compat`), `go`, `python3`, `ripgrep`, `jq`, `curl`, `bash`, `openssh-client` |
 | **🤖 Agent Toolkit (Debian)** | Debian 13 | Same full agent toolchain on Debian 13 `glibc` with `python3-venv` & `golang-go` |
 | **🌐 Node + Python (Alpine)** | Alpine | `nodejs`, `npm`, `python3`, `uv`, `git`, `ripgrep`, `jq`, `bash` |
-| **🧅 ZeroNetX + Tor (Debian)** | Debian 13 | Tor hidden service + `ZeroNetX/ZeroNet` & full plugins (prebuilt wheels, no compiler) + auto-launcher on `:43110` (`--tor enable`) |
+| **🧅 ZeroNetX + Tor (Debian)** | Debian 13 | Tor hidden service + writable `/home/user/ZeroNetX` with full plugins (prebuilt wheels, no compiler) + auto-launcher on `:43110` (`--tor enable`) |
 
-::: tip Build timeouts & resources
-Blueprint builds run in a temporary build VM (`1024 MiB` RAM by default for Debian recipes, `512 MiB` for Alpine) with a default timeout of **20 minutes** (configurable up to 60 minutes via `BLUEPRINT_BUILD_TIMEOUT_MINUTES` in `/app/data/env.sh`). If a build ever times out, the temporary build VM is automatically stopped and cleaned up.
+::: tip Build timeouts, logs & resources
+Blueprint builds run in a temporary build VM (`1024 MiB` RAM by default for Debian recipes, `512 MiB` for Alpine) with a default timeout of **20 minutes** (configurable up to 60 minutes via `BLUEPRINT_BUILD_TIMEOUT_MINUTES` in `/app/data/env.sh`). Live build logs automatically pause auto-scroll when you scroll up or select text (with **📋 Copy** and **↓ Jump to bottom** controls), and if a build ever times out, the temporary build VM is automatically stopped and cleaned up.
 :::
 
 ![Templates & Blueprint Builder modal](../screenshot-templates.png)
-<p class="kb-caption">Saved templates (with Use, Edit, Rebuild, and Shared/Private toggles) alongside the declarative Blueprint Builder.</p>
+<p class="kb-caption">Saved templates (with Use, Update Preset, Edit, Rebuild, and Shared/Private toggles) alongside the declarative Blueprint Builder.</p>
 
 ![ZeroNetX + Tor Blueprint preset](../screenshot-zeronet.png)
 <p class="kb-caption">Selecting the built-in ZeroNetX + Tor (Debian) preset fills in the Debian 13 setup recipe and default startup command automatically.</p>
@@ -57,8 +57,9 @@ Prefer configuring things interactively in the terminal first?
 2. Click **⋯ → 📦 Save as Template**.
 3. Give it a name (e.g. `rust-dev-box`), optionally check **Include `/work` skeleton** if you want starter files bundled into new instances, and save.
 
-## Updating Templates with 1-Click Rebuild
+## Updating Templates & Built-In Presets
 
-Whenever a recipe-based template needs fresh upstream packages or a tweak to its setup script:
-- Click **`✎ Edit`** on the template card to update the recipe, description, OS disk size, or default startup command.
-- Click **`🔨 Rebuild`** (or call `kernbox_rebuild_template` via MCP) to rebuild the golden image cleanly from scratch in an ephemeral VM without disturbing any existing running instances.
+Whenever a recipe-based template needs fresh upstream packages, a tweak to its setup script, or an updated built-in preset after a Kernbox release:
+- **`✨ Preset update` / `↻ Update Preset`**: If an owned template matches a built-in preset whose recipe was updated in a newer Kernbox version, click **`↻ Update Preset`** on the template card to load the new recipe and rebuild in place without creating duplicates.
+- **`✎ Edit`**: Load the saved recipe into the editor to tweak packages, disk size, description, or default startup command (clicking a matching-distro starter preset pill while editing updates that template in place).
+- **`🔨 Rebuild`** (or `kernbox_rebuild_template` via MCP): Rebuild the golden image cleanly from scratch using its currently saved recipe without disturbing any existing running instances.

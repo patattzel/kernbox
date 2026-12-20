@@ -43,7 +43,7 @@ With Kernbox's Cloudron `multiDomain: true` support (added in `v0.17.0`):
 
 1. Add any alias domain (`zeronet.yourdomain.com`) or a wildcard alias (`*.apps.yourdomain.com`) in **Cloudron → Kernbox → Location → Aliases**.
 2. Kernbox detects your Cloudron aliases automatically (`CLOUDRON_ALIAS_DOMAINS`).
-3. Click **Preview**, pick your alias chip with one click, and bind it to your VM port (e.g. `43110` for ZeroNetX or `3000` for Grafana).
+3. Click **🌐 Domains & Preview**, pick your alias chip with one click, and bind it to your VM's Web UI port (e.g. `43110` for ZeroNetX or `3000` for Grafana).
 4. Open `https://zeronet.yourdomain.com/` — full HTTP + WebSockets at `/`, private owner-only auth by default (or switchable to Public), completely isolated from your Kernbox session.
 
 <DemoVideo

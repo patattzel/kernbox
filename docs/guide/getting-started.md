@@ -37,8 +37,8 @@ Every Server-Compute instance has two storage layers, both stored inside Cloudro
 
 | Path inside VM | Stored on Cloudron | What it's for |
 | --- | --- | --- |
-| `/` (root filesystem) | `kwdata.img` (sparse `ext4` overlay) | Installed packages (`apk`, `apt`), configs in `/etc`, binaries in `/usr/local/bin`. Only used blocks consume real disk space. |
-| `/work` | Real host folder via 9p mount | Your projects, scripts, app data (e.g. `/work/zeronet-data`). Accessible in the Web UI file browser, inline code editor, and REST/MCP file APIs — even when the VM is stopped. |
+| `/` (root filesystem & `/home/user`) | `kwdata.img` (sparse `ext4` overlay) | Installed packages (`apk`, `apt`), configs in `/etc`, binaries in `/usr/local/bin`, and SQLite/database-backed apps (e.g. `/home/user/ZeroNetX`). Only used blocks consume real disk space. |
+| `/work` | Real host folder via 9p mount | Your projects, scripts, and logs (e.g. `/work/zeronet-log`). Accessible in the Web UI file browser, inline code editor, and REST/MCP file APIs — even when the VM is stopped. |
 | `/shared` *(optional)* | `/app/data/users/<you>/shared` | A private folder shared (`ro` or `rw`) across **your own** VMs. Great for passing datasets, build artifacts, or shared notes between boxes. |
 
 ::: info Safe OS Reset

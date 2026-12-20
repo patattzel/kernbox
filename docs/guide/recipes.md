@@ -6,13 +6,13 @@ Five concrete setups you can follow start-to-finish in a few minutes — from ru
 
 ## Recipe 1: ZeroNetX + Tor on Its Own Cloudron Domain
 
-**Goal:** Run a persistent ZeroNetX node over Tor (`--tor always`) accessible at `https://zeronet.yourdomain.com/` (protected by your Cloudron login, no `CSP: sandbox` issues).
+**Goal:** Run a persistent ZeroNetX + Tor node accessible at `https://zeronet.yourdomain.com/` (protected by your Cloudron login, no `CSP: sandbox` issues, with built-in plugins & self-updates working).
 
 1. **In Cloudron:** Go to **Kernbox → Location → Aliases** and add `zeronet.yourdomain.com`.
-2. **In Kernbox:** Open **📦 Templates & Blueprints**, click the **`🧅 ZeroNetX + Tor (Debian)`** preset, and click **Build Template**.
+2. **In Kernbox:** Open **📦 Templates & Blueprints**, click the **`🧅 ZeroNetX + Tor (Debian)`** preset, and click **Build Template** *(~5–8 min first time on Debian 13; if you already have an older `zeronetx-tor` template, click **↻ Update Preset** to upgrade it in place)*.
 3. **Create the VM:** Click **`+ New` → 📦 Custom Templates → `zeronetx-tor`**. Set RAM to `1024 MiB`, enable **Keep running** and **Auto-start after restart**, and start it.
-4. **Bind the domain:** Click **`Preview`** in the topbar, verify `:43110` is detected, click **`+ zeronet.yourdomain.com`**, leave **Private (Owner only)** selected and **Preserve Host** unchecked, and click **Bind Domain**.
-5. **Open it:** Click **`Open ↗`**. Your Tor keys live in `/work/tor-data` and ZeroNet sites in `/work/zeronet-data` — both automatically backed up by Cloudron.
+4. **Bind the domain:** Click **`🌐 Domains & Preview`** in the topbar. `:43110 · ZeroNetX UI` is auto-selected (only `:43110` needs to be bound — HTTP & WebSockets share it, while Tor's `9052`/`9053` and P2P `15441` stay internal). Click **`+ zeronet.yourdomain.com`**, leave **Private (Owner only)** selected and **Preserve Host** unchecked, and click **`Bind :43110`**.
+5. **Open it:** Click **`Open ↗`** *(on first cold boot, wait ~15–20s and reload once while Tor and ZeroName finish syncing)*. The full writable ZeroNetX install (`src/`, `plugins/`, `data/`, `zeronet.conf`, `start.sh`) lives in `/home/user/ZeroNetX` and Tor keys in `/home/user/tor-data` (both on the persistent `ext4` overlay backed up by Cloudron), with readable logs in `/work/zeronet-log`. You can switch Tor to **Always** anytime in ZeroNetX's **CONFIG** page.
 
 ---
 

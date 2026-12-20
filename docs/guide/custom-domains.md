@@ -29,7 +29,7 @@ Because Kernbox enables `"multiDomain": true` in `CloudronManifest.json`, Cloudr
    - **Specific alias domains** — e.g. `zeronet.yourdomain.com`, `grafana.yourdomain.com`
    - **A wildcard alias** — e.g. `*.apps.yourdomain.com` (requires a DNS provider with wildcard cert support on Cloudron)
 3. Cloudron injects your aliases into Kernbox via `CLOUDRON_ALIAS_DOMAINS`:
-   - Any exact alias shows up automatically as a **1-click chip** in Kernbox's **Preview** modal (`+ grafana.yourdomain.com`).
+   - Any exact alias shows up automatically as a **1-click chip** in Kernbox's **🌐 Domains & Preview** modal (`+ grafana.yourdomain.com`).
    - Any wildcard alias (`*.apps.yourdomain.com`) **automatically activates** the **`⚡ Subdomain Preview ↗`** button — zero manual editing of `/app/data/env.sh` needed!
 4. Inside Kernbox, click **`🌐 Domains & Preview`** in the topbar, pick a listening Web UI port, click an alias chip (or type a subdomain under your wildcard), choose **🔒 Private (Owner only)** or **🌍 Public (No login)**, and click **`Bind :PORT`**.
 
@@ -49,8 +49,8 @@ ZeroNetX is a decentralized P2P web platform whose UI expects root `/`, sandboxe
 1. **Add an alias in Cloudron**: Go to **Cloudron → Kernbox → Location → Aliases** and add `zeronet.yourdomain.com` (or `*.apps.yourdomain.com`).
 2. **Build the built-in template** *(~5–8 min first time on Debian 13)*:
    - In Kernbox, open **📦 Templates & Blueprints** in the sidebar.
-   - Click the **`🧅 ZeroNetX + Tor (Debian)`** preset pill and hit **Build Template**.
-   - Kernbox boots an ephemeral Debian 13 VM (`1024 MiB` RAM, 20 min default timeout), installs Tor + `ZeroNetX/ZeroNet` using prebuilt Debian packages and ARM64 Python wheels (no compiler toolchain needed), configures `/etc/tor/torrc.kernbox` and `/usr/local/bin/start-zeronetx`, and saves a reusable golden image.
+   - Click the **`🧅 ZeroNetX + Tor (Debian)`** preset pill and hit **Build Template** *(or click **↻ Update Preset** if upgrading an older `zeronetx-tor` template)*.
+   - Kernbox boots an ephemeral Debian 13 VM (`1024 MiB` RAM, 20 min default timeout), installs Tor + `ZeroNetX/ZeroNet` and all plugins into writable `/home/user/ZeroNetX` using prebuilt Debian packages and ARM64 Python wheels (no compiler toolchain needed), configures `/etc/tor/torrc.kernbox` and `/usr/local/bin/start-zeronetx`, and saves a reusable golden image.
 3. **Create & start an instance from `zeronetx-tor`**:
    - Click **`+ New` → 📦 Custom Templates → `zeronetx-tor`**.
    - Give it `1024 MiB` RAM (recommended), enable **Keep running** and **Auto-start after restart** if you want it always online, and boot it.
@@ -58,7 +58,7 @@ ZeroNetX is a decentralized P2P web platform whose UI expects root `/`, sandboxe
 4. **Bind your domain**:
    - Click **`🌐 Domains & Preview`** in the topbar. You'll see `:43110 · ZeroNetX UI` auto-selected (only `:43110` needs to be bound — HTTP and WebSockets share that single port, while Tor's `9052`/`9053` and ZeroNetX P2P `15441` stay safely internal).
    - Click the **`+ zeronet.yourdomain.com`** chip, keep **Private (Owner only)** selected and **Preserve Host** unchecked, and click **`Bind :43110`**.
-   - Click **`Open ↗`** — ZeroNetX loads cleanly (including WebSockets) at `https://zeronet.yourdomain.com/`!
+   - Click **`Open ↗`** — ZeroNetX loads cleanly (including WebSockets) at `https://zeronet.yourdomain.com/` *(on the very first cold boot, wait ~15–20s and reload once while Tor and ZeroName finish syncing)*.
 
 <DemoVideo
   :src="domainsVideo"

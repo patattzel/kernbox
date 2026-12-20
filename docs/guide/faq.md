@@ -21,7 +21,10 @@ Kernbox shines for **native Linux stacks** — Python, Node.js, Go, Rust, Ruby, 
 
 **Raw non-HTTP inbound ports (e.g. raw BitTorrent/clearnet P2P or custom game server UDP):** Not directly through Cloudron's HTTP reverse proxy. Two clean workarounds work out of the box:
 1. **Tailscale / Headscale or NetBird VPN:** Join the VM to your private mesh VPN in **Settings** for direct TCP/UDP reachability across your devices.
-2. **Tor hidden services:** For P2P apps like **ZeroNetX**, running over Tor (`--tor always`) handles inbound peers cleanly without needing open clearnet ports.
+2. **Tor hidden services:** For P2P apps like **ZeroNetX**, running with Tor enabled (`--tor enable`, or `Tor: Always` via ZeroNetX's **CONFIG** UI) handles inbound `.onion` peers cleanly without needing open clearnet ports.
+
+### Where should SQLite databases or app data live — `/` (`ext4`) or `/work` (`9p`)?
+Store **SQLite databases and high-locking daemon state** (like `/home/user/ZeroNetX/data` or `/home/user/tor-data`) on the **sparse `ext4` OS overlay** (`/home/user/...` or `/var/lib/...`) rather than `/work`. `/work` is a 9p host mount designed for convenient file browsing, editing, and logs, where POSIX byte-range file locking used by SQLite WAL can fail with `disk I/O error`. Both `kwdata.img` (`ext4`) and `/work` are persistent across restarts and automatically included in Cloudron backups.
 
 ### How much RAM and disk does Kernbox use on my Cloudron server?
 - **Idle / stopped VMs:** Use **0 RAM** and only the actual written bytes of `kwdata.img` + `/work` (a fresh Alpine VM uses ~2–5 MB on disk even with a 4 GiB logical disk size).
