@@ -2,6 +2,15 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.17.5] - 2026-12-20
+
+### Improved
+- **1-Click Built-In Preset Updates & Duplicate-Free Template Editing**:
+  - Owned templates matching a built-in Blueprint preset with a newer recipe/startup command now show a **`✨ Preset update`** badge and a 1-click **`↻ Update Preset`** button to update and rebuild the template in place (avoiding accidentally rebuilding an older saved recipe).
+  - Clicking a matching-distro starter preset pill while editing a template now stays in Edit Mode and loads the latest preset recipe into that template instead of exiting edit mode and creating a duplicate.
+  - Clicking a starter preset pill when you already own a template with that same preset name & distro automatically switches to in-place update mode (`↻ Update & Rebuild`).
+  - Bumped Service Worker cache to `kernbox-shell-v36` and updated OpenAPI / MCP server versions to `0.17.5`.
+
 ## [0.17.4] - 2026-12-19
 
 ### Fixed

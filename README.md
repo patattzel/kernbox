@@ -186,7 +186,7 @@ cloudron install --location kernbox.yourdomain.com
 > **Optional: Pre-bundle Debian too**
 > By default, the Docker build pre-bundles Alpine (~4 MB) into `/app/code/distros` so Alpine boots instantly offline, while Debian (~78 MB) downloads on first use into `/app/data/cache/distros`. To bake both into the image:
 > ```bash
-> docker build --build-arg PREFETCH_DISTROS="alpine debian" -t ghcr.io/<your-user>/kernbox:0.17.4 .
+> docker build --build-arg PREFETCH_DISTROS="alpine debian" -t ghcr.io/<your-user>/kernbox:0.17.5 .
 > ```
 
 ### Configuration on Cloudron

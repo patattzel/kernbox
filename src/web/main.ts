@@ -3801,12 +3801,23 @@ function renderModal(): void {
         ? `<div class="template-empty">No custom templates yet. Save any configured instance via <strong>⋯ → 📦 Save as Template</strong> or build one below from a setup recipe.</div>`
         : state.templates
             .map((t) => {
+              const matchedPreset = t.isOwner
+                ? BLUEPRINT_PRESETS.find((p) => p.name === t.name && p.distro === t.distro)
+                : undefined;
+              const presetOutdated = Boolean(
+                matchedPreset &&
+                  ((t.recipe || "").trim() !== matchedPreset.recipe.trim() ||
+                    (t.startupCommand || "").trim() !== (matchedPreset.startupCommand || "").trim())
+              );
               const badges = [
                 `<span class="badge badge-${t.distro}">${escapeHtml(t.distro)}</span>`,
                 `<span class="badge badge-muted">${formatBytes(t.diskBytes)}</span>`,
                 t.shared ? `<span class="badge badge-base">🌐 Shared</span>` : "",
                 !t.isOwner ? `<span class="badge badge-muted">by ${escapeHtml(t.ownerName)}</span>` : "",
                 t.recipe ? `<span class="badge badge-alpine" title="Built from declarative recipe">📜 Recipe</span>` : "",
+                presetOutdated
+                  ? `<span class="badge badge-amber" title="A newer built-in preset recipe is available in this Kernbox version">✨ Preset update</span>`
+                  : "",
                 t.includeWork ? `<span class="badge badge-muted">/work</span>` : ""
               ]
                 .filter(Boolean)
@@ -3825,8 +3836,9 @@ function renderModal(): void {
                   </div>
                   <div class="template-row-actions">
                     <button type="button" class="btn btn-sm btn-primary" data-tpl-use="${escapeHtml(t.id)}" title="Create a new instance from this template">🚀 Use</button>
+                    ${presetOutdated && matchedPreset ? `<button type="button" class="btn btn-sm" data-tpl-update-preset="${escapeHtml(t.id)}" data-preset-id="${escapeHtml(matchedPreset.id)}" title="Replace saved recipe with the latest built-in preset and rebuild in place" ${activeJob?.status === "running" ? "disabled" : ""}>↻ Update Preset</button>` : ""}
                     ${t.isOwner && t.recipe ? `<button type="button" class="btn btn-sm" data-tpl-edit="${escapeHtml(t.id)}" title="Load recipe into editor to tweak and rebuild" ${activeJob?.status === "running" ? "disabled" : ""}>✎ Edit</button>` : ""}
-                    ${t.isOwner && t.recipe ? `<button type="button" class="btn btn-sm" data-tpl-rebuild="${escapeHtml(t.id)}" title="Rebuild template from its saved recipe" ${activeJob?.status === "running" ? "disabled" : ""}>🔨 Rebuild</button>` : ""}
+                    ${t.isOwner && t.recipe ? `<button type="button" class="btn btn-sm" data-tpl-rebuild="${escapeHtml(t.id)}" title="Rebuild template from its currently saved recipe" ${activeJob?.status === "running" ? "disabled" : ""}>🔨 Rebuild</button>` : ""}
                     ${t.isOwner ? `<button type="button" class="btn btn-sm" data-tpl-share="${escapeHtml(t.id)}" data-tpl-shared="${t.shared ? "1" : "0"}" title="Toggle sharing with all Cloudron users">${t.shared ? "🔒 Private" : "🌐 Share"}</button>` : ""}
                     ${t.isOwner ? `<button type="button" class="btn btn-sm btn-danger" data-tpl-delete="${escapeHtml(t.id)}" title="Delete template">✕</button>` : ""}
                   </div>
@@ -4089,14 +4101,67 @@ function renderModal(): void {
       btn.addEventListener("click", () => {
         const preset = BLUEPRINT_PRESETS.find((p) => p.id === btn.dataset.bpPreset);
         if (!preset) return;
-        exitEditMode();
         layer!.querySelectorAll(".preset-pill").forEach((b) => b.classList.remove("is-active"));
         btn.classList.add("is-active");
-        bpNameEl.value = preset.name;
-        bpDistroEl.value = preset.distro;
-        bpDescEl.value = preset.description;
-        bpRecipeEl.value = preset.recipe;
-        bpStartupEl.value = preset.startupCommand || "";
+        const existingSamePreset = !editingTemplateId
+          ? state.templates.find((t) => t.isOwner && t.name === preset.name && t.distro === preset.distro)
+          : undefined;
+        if (editingTemplateId && bpDistroEl.value === preset.distro) {
+          // Stay in edit mode so clicking a preset pill updates the currently edited template in place
+          bpDescEl.value = preset.description;
+          bpRecipeEl.value = preset.recipe;
+          bpStartupEl.value = preset.startupCommand || "";
+          bpEditLabel.textContent = `✎ Loaded latest "${preset.label}" recipe into "${bpNameEl.value}" — submitting will rebuild in place`;
+          toast(`Loaded latest "${preset.label}" recipe into "${bpNameEl.value}"`, "info");
+        } else if (existingSamePreset) {
+          // Prevent creating duplicate templates with the same preset name: switch to in-place update mode
+          editingTemplateId = existingSamePreset.id;
+          bpNameEl.value = existingSamePreset.name;
+          bpNameEl.disabled = true;
+          bpDistroEl.value = existingSamePreset.distro;
+          bpDistroEl.disabled = true;
+          const tplDisk = existingSamePreset.diskSizeGiB ?? bpDefaultDisk;
+          const targetDisk = bpDiskOptions.find((g) => g >= tplDisk) ?? bpDiskOptions[bpDiskOptions.length - 1];
+          if (targetDisk) bpDiskEl.value = String(targetDisk);
+          bpDescEl.value = preset.description;
+          bpRecipeEl.value = preset.recipe;
+          bpStartupEl.value = preset.startupCommand || "";
+          bpKeepAliveEl.checked = existingSamePreset.keepAlive;
+          bpSharedEl.checked = existingSamePreset.shared;
+          bpEditLabel.textContent = `↻ Updating existing "${existingSamePreset.name}" with latest preset — submitting will rebuild in place`;
+          bpEditBanner.style.display = "flex";
+          bpSubmitEl.textContent = `↻ Update & Rebuild "${existingSamePreset.name}"`;
+        } else {
+          exitEditMode();
+          bpNameEl.value = preset.name;
+          bpDistroEl.value = preset.distro;
+          bpDescEl.value = preset.description;
+          bpRecipeEl.value = preset.recipe;
+          bpStartupEl.value = preset.startupCommand || "";
+        }
+      });
+    });
+
+    layer.querySelectorAll<HTMLButtonElement>("[data-tpl-update-preset]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const id = btn.dataset.tplUpdatePreset!;
+        const presetId = btn.dataset.presetId!;
+        const preset = BLUEPRINT_PRESETS.find((p) => p.id === presetId);
+        if (!preset) return;
+        btn.disabled = true;
+        try {
+          await api.updateTemplate(id, {
+            description: preset.description,
+            startupCommand: preset.startupCommand || ""
+          });
+          const { job } = await api.rebuildTemplate(id, { recipe: preset.recipe });
+          state.activeBuildJob = job;
+          renderApp(false);
+          renderModal();
+        } catch (err) {
+          toast(err instanceof Error ? err.message : String(err), "error");
+          btn.disabled = false;
+        }
       });
     });
 
