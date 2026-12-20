@@ -2,6 +2,13 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.17.6] - 2026-12-20
+
+### Improved
+- **Standard Writable `/home/user/ZeroNetX` Layout for ZeroNetX Preset**:
+  - Installed the entire ZeroNetX tree (`src/`, `plugins/`, `data/`, `zeronet.conf`, `zeronet.py`, and `start.sh`) directly under `/home/user/ZeroNetX` owned by `user:user` (on the persistent `ext4` overlay) instead of root-owned `/opt/zeronetx`, so ZeroNetX's standard layout is visible directly in `~` and its built-in self-updater and `UiPluginManager` have full write access.
+  - Bumped Service Worker cache to `kernbox-shell-v37` and updated OpenAPI / MCP server versions to `0.17.6`.
+
 ## [0.17.5] - 2026-12-20
 
 ### Improved
