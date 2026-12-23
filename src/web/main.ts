@@ -526,7 +526,7 @@ function initials(name: string): string {
   return name.slice(0, 2).toUpperCase() || "U";
 }
 
-function disconnectWs(): void {
+function disconnectWs(resetTerm = true): void {
   if (activeWs) {
     activeWs.onclose = null;
     activeWs.onerror = null;
@@ -541,11 +541,15 @@ function disconnectWs(): void {
   }
   activeLocalTermKey = null;
   desktopCtrl?.unmount();
+  searchAddon?.clearDecorations();
+  if (resetTerm && term) {
+    term.reset();
+  }
   state.connState = "disconnected";
 }
 
 function disposeTerminal(): void {
-  disconnectWs();
+  disconnectWs(false);
   if (resizeObserver) {
     resizeObserver.disconnect();
     resizeObserver = null;
@@ -555,6 +559,10 @@ function disposeTerminal(): void {
     term = null;
     fitAddon = null;
     searchAddon = null;
+  }
+  const hostEl = document.getElementById("xterm-host");
+  if (hostEl) {
+    hostEl.innerHTML = "";
   }
 }
 
@@ -973,13 +981,15 @@ async function refreshInstances(reconnectIfNeeded = true): Promise<void> {
     state.instances = instances;
     state.distros = distros;
 
+    let selectionChanged = false;
     if (!state.selectedId || !instances.some((i) => i.id === state.selectedId)) {
       state.selectedId = instances[0]?.id ?? null;
       if (state.selectedId) localStorage.setItem("kernbox:selectedId", state.selectedId);
       else localStorage.removeItem("kernbox:selectedId");
       state.activeTabId = null;
       state.filesPath = "";
-      disconnectWs();
+      disposeTerminal();
+      selectionChanged = true;
     }
 
     const active = selectedInstance();
@@ -990,13 +1000,14 @@ async function refreshInstances(reconnectIfNeeded = true): Promise<void> {
           state.activeTabId = active.terminals[0]?.id ?? (active.computeMode === "browser" ? null : "default");
         }
       } else {
-        if (activeWsKey?.startsWith(`${active.id}:`) || activeLocalTermKey?.startsWith(`${active.id}:`)) {
-          disconnectWs();
+        if (term || activeWsKey?.startsWith(`${active.id}:`) || activeLocalTermKey?.startsWith(`${active.id}:`)) {
+          disposeTerminal();
         }
       }
     }
 
-    renderApp(reconnectIfNeeded);
+    const shouldConnect = reconnectIfNeeded || (selectionChanged && !state.busyAction && state.modal !== "create");
+    renderApp(shouldConnect);
   } catch (err) {
     console.error("Failed to refresh instances:", err);
   }
@@ -1025,10 +1036,10 @@ async function selectInstance(id: string): Promise<void> {
   state.activeTabId = null;
   state.filesPath = "";
   state.files = [];
-  disconnectWs();
+  disposeTerminal();
   const inst = selectedInstance();
   if (inst && inst.status === "running") {
-    state.activeTabId = inst.terminals[0]?.id ?? "default";
+    state.activeTabId = inst.terminals[0]?.id ?? (inst.computeMode === "browser" ? (inst.desktop ? DESKTOP_TAB_ID : null) : "default");
   }
   renderApp(true);
   if (state.filesOpen) {
@@ -1066,7 +1077,7 @@ async function handleStart(id: string): Promise<void> {
 async function handleStop(id: string): Promise<void> {
   const raw = state.instances.find((i) => i.id === id);
   state.busyAction = `stop:${id}`;
-  disconnectWs();
+  disposeTerminal();
   renderApp(false);
   try {
     if (raw?.computeMode === "browser") {
@@ -1089,7 +1100,7 @@ async function handleStop(id: string): Promise<void> {
 async function handleRestart(id: string): Promise<void> {
   const raw = state.instances.find((i) => i.id === id);
   state.busyAction = `restart:${id}`;
-  disconnectWs();
+  disposeTerminal();
   renderApp(false);
   try {
     if (raw?.computeMode === "browser") {
@@ -1120,7 +1131,7 @@ async function handleClone(id: string): Promise<void> {
     state.selectedId = instance.id;
     localStorage.setItem("kernbox:selectedId", instance.id);
     state.activeTabId = null;
-    disconnectWs();
+    disposeTerminal();
     await refreshInstances(false);
     toast(`Cloned as "${instance.name}"`, "success");
   } catch (err) {
@@ -1138,18 +1149,19 @@ async function handleDelete(inst: InstanceView): Promise<void> {
   state.busyAction = `delete:${inst.id}`;
   renderApp(false);
   try {
-    disconnectWs();
+    disposeTerminal();
     if (inst.computeMode === "browser") {
       await browserVms.resetLocalDisk(inst.id);
     }
     await api.deleteInstance(inst.id);
-    await refreshInstances(false);
+    state.busyAction = null;
+    await refreshInstances(true);
     toast(`Deleted "${inst.name}"`, "success");
   } catch (err) {
     toast(err instanceof Error ? err.message : String(err), "error");
   } finally {
     state.busyAction = null;
-    renderApp(false);
+    renderApp(true);
   }
 }
 
@@ -2107,8 +2119,8 @@ function renderModal(): void {
         renderModal();
         state.selectedId = instance.id;
         localStorage.setItem("kernbox:selectedId", instance.id);
-        state.activeTabId = autoStart ? (desktop ? DESKTOP_TAB_ID : "default") : null;
-        disconnectWs();
+        state.activeTabId = autoStart ? (desktop ? DESKTOP_TAB_ID : chosenCompute === "browser" ? null : "default") : null;
+        disposeTerminal();
         await refreshInstances(chosenCompute === "server" && autoStart);
         if (chosenCompute === "browser" && autoStart) {
           await handleStart(instance.id);
@@ -2148,7 +2160,7 @@ function renderModal(): void {
       const keepWork = (document.getElementById("reset-keep-work") as HTMLInputElement).checked;
       state.modal = null;
       renderModal();
-      disconnectWs();
+      disposeTerminal();
       try {
         if (inst.computeMode === "browser") {
           await browserVms.resetLocalDisk(inst.id);
@@ -2210,7 +2222,7 @@ function renderModal(): void {
         state.selectedId = instance.id;
         localStorage.setItem("kernbox:selectedId", instance.id);
         state.activeTabId = null;
-        disconnectWs();
+        disposeTerminal();
         await refreshInstances(false);
         toast(`Imported "${instance.name}" cleanly`, "success");
       } catch (err) {
@@ -5616,6 +5628,9 @@ function renderApp(connectIfRunning: boolean): void {
       state.modal = "create";
       renderModal();
     });
+    disposeTerminal();
+    document.getElementById("desktop-host")?.classList.remove("visible");
+    xtermHostEl.style.display = "none";
     tabbarEl.style.display = "none";
     document.getElementById("term-keybar")?.classList.remove("visible");
     filesDrawerEl.style.display = "none";
@@ -5994,7 +6009,10 @@ function renderApp(connectIfRunning: boolean): void {
     });
     document.getElementById("btn-reconnect")?.addEventListener("click", () => {
       if (inst.computeMode === "browser") {
-        const tid = state.activeTabId && state.activeTabId !== DESKTOP_TAB_ID ? state.activeTabId : inst.terminals[0]?.id;
+        const tid =
+          state.activeTabId && state.activeTabId !== DESKTOP_TAB_ID && inst.terminals.some((t) => t.id === state.activeTabId)
+            ? state.activeTabId
+            : inst.terminals[0]?.id;
         if (tid) connectLocalTerminal(inst.id, tid, true);
       } else {
         connectTerminalWs(inst.id, state.activeTabId || "default", true);
@@ -6026,22 +6044,23 @@ function renderApp(connectIfRunning: boolean): void {
       xtermHostEl.style.display = "block";
       document.getElementById("term-keybar")?.classList.toggle("visible", state.keybarVisible);
       mountTerminal(xtermHostEl);
-      if (connectIfRunning) {
-        if (inst.computeMode === "browser") {
-          const tid = state.activeTabId && state.activeTabId !== DESKTOP_TAB_ID ? state.activeTabId : inst.terminals[0]?.id;
-          if (tid) {
-            state.activeTabId = tid;
-            connectLocalTerminal(inst.id, tid);
-          }
-        } else {
-          connectTerminalWs(inst.id, state.activeTabId || "default");
+      if (inst.computeMode === "browser") {
+        const tid =
+          state.activeTabId && state.activeTabId !== DESKTOP_TAB_ID && inst.terminals.some((t) => t.id === state.activeTabId)
+            ? state.activeTabId
+            : inst.terminals[0]?.id;
+        if (tid && (connectIfRunning || !activeLocalTermKey?.startsWith(`${inst.id}:`))) {
+          state.activeTabId = tid;
+          connectLocalTerminal(inst.id, tid);
         }
+      } else if (connectIfRunning || (!state.busyAction && !activeWsKey?.startsWith(`${inst.id}:`))) {
+        connectTerminalWs(inst.id, state.activeTabId || "default");
       }
     }
   } else {
-    desktopCtrl?.unmount();
+    disposeTerminal();
     desktopHostEl.classList.remove("visible");
-    xtermHostEl.style.display = "block";
+    xtermHostEl.style.display = "none";
     tabbarEl.style.display = "none";
     document.getElementById("term-keybar")?.classList.remove("visible");
     const browserSupport = isBrowserComputeSupported();

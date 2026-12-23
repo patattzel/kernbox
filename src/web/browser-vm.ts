@@ -839,11 +839,11 @@ export class BrowserVmManager {
           }
         }
 
-        this.onChangeCallback();
-
         // Spawn initial shell automatically if no restored shell was attached
         if (rec.terminals.size === 0) {
           await this.spawnTerminal(inst, 100, 30);
+        } else {
+          this.onChangeCallback();
         }
 
         void vm.exited.then(() => {
