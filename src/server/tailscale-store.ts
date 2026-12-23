@@ -4,7 +4,7 @@ import fsp from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
 import type { TailscaleControlState as ControlState } from "unkernel/node";
-import { isBlockedIp } from "./safe-wisp.js";
+import { isAllowedPrivateHost, isBlockedIp, isMetadataOrLinkLocalIp } from "./safe-wisp.js";
 import { loadOrCreateMasterKey } from "./secrets.js";
 import { isValidInstanceId, safeUserDirName } from "./storage.js";
 import type { InstanceTailscaleConfig } from "./types.js";
@@ -54,34 +54,40 @@ export function sanitizeTailscaleConfig(input: Partial<InstanceTailscaleConfig> 
 }
 
 /**
- * Validates an optional custom Tailscale/Headscale controlURL against SSRF
- * so multi-user instances cannot probe localhost, metadata, or Cloudron IPs.
+ * Validates an optional custom Tailscale/Headscale/NetBird control URL against SSRF
+ * so multi-user instances cannot probe localhost, metadata, or Cloudron IPs unless
+ * explicitly allowlisted via `ALLOWED_PRIVATE_HOSTS`.
  */
-export async function validateControlUrl(controlURL: string, allowPrivateNetwork: boolean): Promise<string | undefined> {
+export async function validateControlUrl(
+  controlURL: string,
+  allowPrivateNetwork: boolean,
+  allowedPrivateHosts: readonly string[] = []
+): Promise<string | undefined> {
   const trimmed = controlURL.trim();
   if (!trimmed) return undefined;
   let parsed: URL;
   try {
     parsed = new URL(trimmed);
   } catch {
-    throw new Error("Invalid Tailscale controlURL (must be a valid URL)");
+    throw new Error("Invalid control URL (must be a valid URL)");
   }
   if (parsed.protocol !== "https:" && !(allowPrivateNetwork && parsed.protocol === "http:")) {
-    throw new Error("Tailscale controlURL must use https://");
+    throw new Error("Control URL must use https://");
   }
   const host = parsed.hostname;
   if (!allowPrivateNetwork) {
     if (net.isIP(host)) {
       if (isBlockedIp(host)) {
-        throw new Error("Tailscale controlURL cannot point to a private/internal IP address");
+        throw new Error("Control URL cannot point to a private/internal IP address");
       }
     } else {
       const addrs = await dns.lookup(host, { all: true }).catch(() => []);
       if (!addrs.length) {
-        throw new Error(`Cannot resolve Tailscale controlURL host: ${host}`);
+        throw new Error(`Cannot resolve control URL host: ${host}`);
       }
-      if (addrs.some((a) => isBlockedIp(a.address))) {
-        throw new Error("Tailscale controlURL resolves to a blocked private/internal IP address");
+      const privateAllowed = isAllowedPrivateHost(host, allowedPrivateHosts);
+      if (addrs.some((a) => (privateAllowed ? isMetadataOrLinkLocalIp(a.address) : isBlockedIp(a.address)))) {
+        throw new Error("Control URL resolves to a blocked private/internal IP address");
       }
     }
   }

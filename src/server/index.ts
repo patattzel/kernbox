@@ -2577,6 +2577,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       }
 
       let hasFrameOptions = false;
+      let hasAccelBuffering = false;
       guestRes.headers.forEach((v, k) => {
         const lower = k.toLowerCase();
         if (
@@ -2589,12 +2590,17 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
           return;
         }
         if (lower === "x-frame-options") hasFrameOptions = true;
+        if (lower === "x-accel-buffering") hasAccelBuffering = true;
         if (lower === "location") {
           res.setHeader(k, rewriteGuestLoopbackLocation(v, opts.port));
           return;
         }
         res.setHeader(k, v);
       });
+      const guestContentType = guestRes.headers.get("content-type")?.toLowerCase() ?? "";
+      if (!hasAccelBuffering && (guestContentType.includes("text/event-stream") || guestContentType.includes("application/x-ndjson"))) {
+        res.setHeader("X-Accel-Buffering", "no");
+      }
       if (!hasFrameOptions && opts.isPrivate) {
         res.setHeader("X-Frame-Options", "SAMEORIGIN");
       }

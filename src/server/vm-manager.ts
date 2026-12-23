@@ -645,11 +645,11 @@ export class VmManager {
     const startupCommand = (params.startupCommand ?? tpl?.startupCommand ?? "").trim().slice(0, 2000);
     const tailscale = sanitizeTailscaleConfig(params.tailscale);
     if (tailscale.controlURL) {
-      await validateControlUrl(tailscale.controlURL, this.config.allowPrivateNetwork);
+      await validateControlUrl(tailscale.controlURL, this.config.allowPrivateNetwork, this.config.allowedPrivateHosts);
     }
     const netbird = sanitizeNetBirdConfig(params.netbird);
     if (netbird.managementURL) {
-      await validateControlUrl(netbird.managementURL, this.config.allowPrivateNetwork);
+      await validateControlUrl(netbird.managementURL, this.config.allowPrivateNetwork, this.config.allowedPrivateHosts);
     }
 
     const meta = await this.storage.createInstanceRecord({
@@ -819,7 +819,7 @@ export class VmManager {
     if (patch.tailscale && typeof patch.tailscale === "object") {
       const merged = sanitizeTailscaleConfig({ ...meta.tailscale, ...patch.tailscale });
       if (merged.controlURL) {
-        await validateControlUrl(merged.controlURL, this.config.allowPrivateNetwork);
+        await validateControlUrl(merged.controlURL, this.config.allowPrivateNetwork, this.config.allowedPrivateHosts);
       }
       meta.tailscale = merged;
       // Live exit-node switching on an already-running Tailscale client (no reboot required)
@@ -840,7 +840,7 @@ export class VmManager {
     if (patch.netbird && typeof patch.netbird === "object") {
       const merged = sanitizeNetBirdConfig({ ...meta.netbird, ...patch.netbird });
       if (merged.managementURL) {
-        await validateControlUrl(merged.managementURL, this.config.allowPrivateNetwork);
+        await validateControlUrl(merged.managementURL, this.config.allowPrivateNetwork, this.config.allowedPrivateHosts);
       }
       meta.netbird = merged;
     }
@@ -1078,7 +1078,7 @@ export class VmManager {
         if (enableTailscale) {
           const tsCreds = await this.tailscaleCreds.read(userId, instanceId);
           const validatedControlUrl = meta.tailscale.controlURL
-            ? await validateControlUrl(meta.tailscale.controlURL, this.config.allowPrivateNetwork)
+            ? await validateControlUrl(meta.tailscale.controlURL, this.config.allowPrivateNetwork, this.config.allowedPrivateHosts)
             : undefined;
           tailscaleSpec = {
             hostname: meta.tailscale.hostname || meshSlugForName(meta.name) || meta.id,
@@ -1158,7 +1158,7 @@ export class VmManager {
         let nbLaunch: { setupKey?: string; managementURL?: string } | null = null;
         if (enableNetBird) {
           const validatedMgmtUrl = meta.netbird.managementURL
-            ? await validateControlUrl(meta.netbird.managementURL, this.config.allowPrivateNetwork)
+            ? await validateControlUrl(meta.netbird.managementURL, this.config.allowPrivateNetwork, this.config.allowedPrivateHosts)
             : undefined;
           const nbBinDir = await this.netbirdBin.ensureBinaryDir();
           const nbCreds = await this.netbirdCreds.read(userId, instanceId);
@@ -2373,7 +2373,11 @@ export class VmManager {
     const nbBin = `${NETBIRD_BIN_MOUNT}/netbird`;
     // Make `netbird` directly callable in user shells (ignore read-only failures on base distro)
     await vm
-      .exec("/bin/sh", ["-c", `mkdir -p /usr/local/bin 2>/dev/null && ln -sf ${nbBin} /usr/local/bin/netbird 2>/dev/null || true`])
+      .exec(
+        "/bin/sh",
+        ["-c", `mkdir -p /usr/local/bin 2>/dev/null && ln -sf ${nbBin} /usr/local/bin/netbird 2>/dev/null || true`],
+        { user: "root" }
+      )
       .catch(() => {});
 
     const daemonEnv: Record<string, string> = {
@@ -2382,10 +2386,12 @@ export class VmManager {
       NB_LOG_LEVEL: "info"
     };
 
+    // Distro images (Alpine, Debian) run default shells as uid 1000 (`user`) without CAP_NET_ADMIN,
+    // while `/dev/net/tun` is 0600 root:root. Run the NetBird daemon as guest `root` so it can create `wt0`.
     const daemonPty = await vm.spawn(
       nbBin,
       ["service", "run", "--daemon-addr", NETBIRD_DAEMON_SOCK, "--log-file", "/tmp/netbird.log"],
-      { cols: 120, rows: 30, env: daemonEnv }
+      { user: "root", cols: 120, rows: 30, env: daemonEnv }
     );
     rt.netbirdDaemonPty = daemonPty;
     // Drain daemon output so its PTY buffer never stalls
@@ -2410,7 +2416,7 @@ export class VmManager {
     // Wait until daemon Unix socket is listening (up to 6s)
     for (let i = 0; i < 20; i++) {
       if (!rt.vm || rt.status !== "running") return;
-      const probe = await vm.exec("/bin/sh", ["-c", "test -S /tmp/netbird.sock"]).catch(() => null);
+      const probe = await vm.exec("/bin/sh", ["-c", "test -S /tmp/netbird.sock"], { user: "root" }).catch(() => null);
       if (probe && probe.exitCode === 0) break;
       await new Promise((r) => setTimeout(r, 300));
     }
@@ -2432,7 +2438,7 @@ export class VmManager {
       upEnv.NB_SETUP_KEY = setupKey;
     }
 
-    const upPty = await vm.spawn(nbBin, upArgs, { cols: 160, rows: 30, env: upEnv });
+    const upPty = await vm.spawn(nbBin, upArgs, { user: "root", cols: 160, rows: 30, env: upEnv });
     rt.netbirdUpPty = upPty;
     // Watch `netbird up` output for interactive SSO login URLs (`https://...`)
     void (async () => {
@@ -2472,7 +2478,7 @@ export class VmManager {
     const pollStatus = async (): Promise<void> => {
       if (!rt.vm || rt.status !== "running") return;
       try {
-        const res = await rt.vm.exec(nbBin, ["status", "--daemon-addr", NETBIRD_DAEMON_SOCK, "--json"]);
+        const res = await rt.vm.exec(nbBin, ["status", "--daemon-addr", NETBIRD_DAEMON_SOCK, "--json"], { user: "root" });
         if (res.exitCode !== 0 || !res.stdout) return;
         const raw = typeof res.stdout === "string" ? res.stdout : Buffer.from(res.stdout).toString("utf8");
         const jsonStart = raw.indexOf("{");
