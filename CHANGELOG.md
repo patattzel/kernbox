@@ -2,6 +2,23 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.18.0] - 2026-12-23
+
+### Added
+- **Rakazo & AI Agent Desktop Computer Integration (`/dev/fb0` PNG Screenshots, Virtual Evdev Input & 27 MCP Tools)**:
+  - Added `POST /api/instances/:id/screenshot` (zero-dependency `/dev/fb0` RGBA-to-PNG encoder) and `POST /api/instances/:id/display/actions` (virtual evdev mouse, scroll, keyboard chords, and Rakazo `ScreenAction` compatibility).
+  - Extended `POST /api/instances/:id/exec` with `argv`, `env`, and live `application/x-ndjson` streaming, plus `GET|POST /api/instances/:id/guest-files` (symlink-safe binary `/work` access up to 16 MiB).
+  - Upgraded Streamable HTTP `/mcp` (`2025-03-26`) with `OPTIONS` CORS preflight (`204`), `desktop`/`desktopSize` parameters on `kernbox_create_instance`, and multi-part `image/png` `kernbox_screenshot` + `kernbox_desktop_input` tools (27 tools total).
+- **Scoped Sibling Cloudron Egress (`ALLOWED_PRIVATE_HOSTS`)**:
+  - Allows explicitly allowlisted hostnames and `*.domain` wildcards (e.g. sibling Cloudron apps like Rakazo or self-hosted NetBird) to resolve to private/hairpin IPs while keeping `ALLOW_PRIVATE_NETWORK=false` and unconditionally blocking cloud metadata (`169.254.169.254`, `fd00:ec2::254`), link-local, and direct private IP literals — honored across both `SafeWispServer` and Tailscale/NetBird control URL validation.
+
+### Fixed
+- **NetBird in Alpine & Debian Guest VMs (`/dev/net/tun` Permission Denied)**:
+  - Run `netbird service run`, `netbird up`, `netbird status`, and `/usr/local/bin/netbird` symlink creation as guest `root` (`user: "root"`) so Alpine and Debian VMs (whose default shells run as `uid=1000`) have `CAP_NET_ADMIN` and access to `/dev/net/tun` (`0600 root:root`).
+- **Unbuffered SSE / NDJSON Streaming on Custom Domains**:
+  - Automatically set `X-Accel-Buffering: no` in `proxyGuestDomainHttp` for `text/event-stream` and `application/x-ndjson` responses so Cloudron's nginx flushes streamed LLM tokens immediately.
+  - Bumped Service Worker cache to `kernbox-shell-v39` and updated OpenAPI / MCP server versions to `0.18.0`.
+
 ## [0.17.7] - 2026-12-20
 
 ### Fixed
