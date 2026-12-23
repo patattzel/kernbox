@@ -69,18 +69,69 @@ function parseIpv6Groups(ip: string): number[] | null {
   return [...left, ...new Array<number>(missing).fill(0), ...right];
 }
 
-function isBlockedIpv4Octets(a: number, b: number, _c: number, _d: number): boolean {
-  if (a === 0) return true; // 0.0.0.0/8
+function isUnconditionallyBlockedIpv4Octets(a: number, b: number, c: number, d: number): boolean {
+  if (a === 0) return true; // 0.0.0.0/8 ("this host" — Linux routes to loopback)
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local & AWS/GCP/Azure/OpenStack metadata 169.254.169.254)
+  if (a === 100 && b === 100 && c === 100 && d === 200) return true; // 100.100.100.200 (Alibaba Cloud IMDS)
+  if (a >= 224) return true; // multicast / broadcast
+  return false;
+}
+
+function isBlockedIpv4Octets(a: number, b: number, c: number, d: number): boolean {
+  if (isUnconditionallyBlockedIpv4Octets(a, b, c, d)) return true;
   if (a === 10) return true; // 10.0.0.0/8 (RFC1918)
   if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 (CGNAT / Tailscale)
   if (a === 127) return true; // 127.0.0.0/8 (loopback)
-  if (a === 169 && b === 254) return true; // 169.254.0.0/16 (link-local / cloud metadata)
   if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12 (RFC1918 / Docker / Cloudron)
   if (a === 192 && b === 168) return true; // 192.168.0.0/16 (RFC1918)
   if (a === 192 && b === 0) return true; // 192.0.0.0/24, 192.0.2.0/24
   if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15
-  if (a >= 224) return true; // multicast / reserved
   return false;
+}
+
+/**
+ * Unconditionally blocked IPs (cloud instance metadata `169.254.169.254`, IPv4/IPv6 link-local,
+ * AWS IPv6 IMDS `fd00:ec2::254`, unspecified `0.0.0.0`/`::`, multicast/broadcast, and IPv6-embedded
+ * equivalents) that MUST NEVER be reachable via `ALLOWED_PRIVATE_HOSTS` even on hairpin DNS.
+ */
+export function isMetadataOrLinkLocalIp(ip: string): boolean {
+  const family = net.isIP(ip);
+  if (family === 4) {
+    const parts = ip.split(".").map((n) => Number.parseInt(n, 10));
+    if (parts.length !== 4 || parts.some((n) => Number.isNaN(n) || n < 0 || n > 255)) return true;
+    return isUnconditionallyBlockedIpv4Octets(parts[0], parts[1], parts[2], parts[3]);
+  }
+  if (family === 6) {
+    const g = parseIpv6Groups(ip);
+    if (!g) return true;
+    const isZeroPrefix = g[0] === 0 && g[1] === 0 && g[2] === 0 && g[3] === 0 && g[4] === 0;
+    // :: (unspecified)
+    if (isZeroPrefix && g[5] === 0 && g[6] === 0 && g[7] === 0) return true;
+    // IPv4-mapped (::ffff:0:0/96) or IPv4-compatible (::0:0/96)
+    if (isZeroPrefix && (g[5] === 0xffff || (g[5] === 0 && (g[6] !== 0 || g[7] > 1)))) {
+      return isUnconditionallyBlockedIpv4Octets((g[6] >> 8) & 0xff, g[6] & 0xff, (g[7] >> 8) & 0xff, g[7] & 0xff);
+    }
+    // NAT64 well-known prefix 64:ff9b::/96 and local-use 64:ff9b:1::/48
+    if (g[0] === 0x0064 && g[1] === 0xff9b && ((g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0) || g[2] === 1)) {
+      return isUnconditionallyBlockedIpv4Octets((g[6] >> 8) & 0xff, g[6] & 0xff, (g[7] >> 8) & 0xff, g[7] & 0xff);
+    }
+    // 6to4 (2002::/16) carrying embedded IPv4 in g[1], g[2]
+    if (g[0] === 0x2002) {
+      return isUnconditionallyBlockedIpv4Octets((g[1] >> 8) & 0xff, g[1] & 0xff, (g[2] >> 8) & 0xff, g[2] & 0xff);
+    }
+    // AWS EC2 IPv6 IMDS (fd00:ec2::254)
+    if (g[0] === 0xfd00 && g[1] === 0x0ec2 && g[2] === 0 && g[3] === 0 && g[4] === 0 && g[5] === 0 && g[6] === 0 && g[7] === 0x0254) {
+      return true;
+    }
+    // Discard-only 100::/64
+    if (g[0] === 0x0100 && g[1] === 0 && g[2] === 0 && g[3] === 0) return true;
+    // Link-local fe80::/10 and site-local fec0::/10
+    if ((g[0] & 0xffc0) === 0xfe80 || (g[0] & 0xffc0) === 0xfec0) return true;
+    // Multicast ff00::/8
+    if ((g[0] & 0xff00) === 0xff00) return true;
+    return false;
+  }
+  return true;
 }
 
 export function isBlockedIp(ip: string): boolean {
@@ -119,6 +170,52 @@ export function isBlockedIp(ip: string): boolean {
     return false;
   }
   return true;
+}
+
+const PRIVATE_HOST_RULE_RE =
+  /^(\*\.)?[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+
+export function parseAllowedPrivateHosts(raw: string | readonly string[] | undefined): string[] {
+  if (!raw) return [];
+  const tokens = typeof raw === "string" ? raw.split(/[\s,]+/) : raw;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const item of tokens) {
+    if (typeof item !== "string") continue;
+    const clean = item
+      .trim()
+      .toLowerCase()
+      .replace(/^https?:\/\//, "")
+      .replace(/\/.*$/, "")
+      .replace(/:\d+$/, "")
+      .replace(/\.+$/, "");
+    if (!clean || clean.length > 253) continue;
+    const base = clean.startsWith("*.") ? clean.slice(2) : clean;
+    if (net.isIP(base) !== 0 || /^\d+(?:\.\d+)+$/.test(base)) continue;
+    if (base.endsWith(".kernbox.local") || base.endsWith(".internal")) continue;
+    if (!PRIVATE_HOST_RULE_RE.test(clean)) continue;
+    if (!seen.has(clean)) {
+      seen.add(clean);
+      out.push(clean);
+    }
+  }
+  return out;
+}
+
+export function isAllowedPrivateHost(hostname: string, rules: readonly string[]): boolean {
+  if (!rules.length) return false;
+  const clean = hostname.trim().toLowerCase().replace(/\.+$/, "");
+  if (!clean || net.isIP(clean) !== 0) return false;
+  for (const rule of rules) {
+    if (rule.startsWith("*.")) {
+      const base = rule.slice(2);
+      // Strict subdomain wildcard (`*.domain` matches `sub.domain`, not bare `domain`)
+      if (clean.endsWith(`.${base}`)) return true;
+    } else if (clean === rule) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function makePacket(type: number, streamId: number, payload?: Uint8Array): Buffer {
@@ -162,12 +259,16 @@ export type MeshConnectFn = (
 
 export type EgressPolicyLookupFn = (userId: string, instanceId: string) => InstanceEgressPolicy | undefined;
 
+export type DnsLookupAllFn = (hostname: string) => Promise<Array<{ address: string; family: number }>>;
+
 export interface SafeWispServerOptions {
   allowPrivateNetwork: boolean;
+  allowedPrivateHosts?: readonly string[];
   maxStreamsPerClient?: number;
   log?: (msg: string) => void;
   meshConnect?: MeshConnectFn;
   egressPolicyLookup?: EgressPolicyLookupFn;
+  lookup?: DnsLookupAllFn;
 }
 
 const MESH_SUFFIXES = [".kernbox.local", ".internal"] as const;
@@ -189,16 +290,20 @@ export function parseMeshTarget(hostname: string): string | null {
 /**
  * In-process Wisp v1 relay bound strictly to 127.0.0.1 with an ephemeral port
  * and per-process secret header token. Resolves DNS on the host and blocks
- * private/loopback/Docker/Cloudron-internal IP ranges before connecting, enforces
+ * private/loopback/Docker/Cloudron-internal IP ranges before connecting (except
+ * explicitly allowlisted sibling hostnames in `allowedPrivateHosts`, which still
+ * unconditionally block cloud metadata / link-local IPs), enforces
  * optional per-instance outbound domain allow/denylists, and routes
  * `<instance>.kernbox.local` / `<instance>.internal` TCP traffic across
  * the same user's running VMs over vsock.
  */
 export class SafeWispServer {
   private readonly allowPrivateNetwork: boolean;
+  private readonly allowedPrivateHosts: string[];
   private readonly maxStreamsPerClient: number;
   private readonly log: (msg: string) => void;
   private readonly token: string;
+  private readonly lookupFn: DnsLookupAllFn;
   private meshConnect: MeshConnectFn | null;
   private egressPolicyLookup: EgressPolicyLookupFn | null;
   private server: http.Server | null = null;
@@ -207,6 +312,7 @@ export class SafeWispServer {
 
   constructor(opts: SafeWispServerOptions) {
     this.allowPrivateNetwork = opts.allowPrivateNetwork;
+    this.allowedPrivateHosts = parseAllowedPrivateHosts(opts.allowedPrivateHosts);
     this.maxStreamsPerClient = Math.max(
       16,
       Math.min(2048, Math.floor(opts.maxStreamsPerClient ?? DEFAULT_MAX_STREAMS_PER_CLIENT))
@@ -214,6 +320,7 @@ export class SafeWispServer {
     this.log = opts.log ?? (() => {});
     this.meshConnect = opts.meshConnect ?? null;
     this.egressPolicyLookup = opts.egressPolicyLookup ?? null;
+    this.lookupFn = opts.lookup ?? ((h) => dns.lookup(h, { all: true, verbatim: false }));
     this.token = crypto.randomBytes(32).toString("hex");
   }
 
@@ -575,19 +682,25 @@ export class SafeWispServer {
     try {
       const literalFamily = net.isIP(hostname);
       if (literalFamily === 4 || literalFamily === 6) {
-        if (!this.allowPrivateNetwork && isBlockedIp(hostname)) {
+        if (isMetadataOrLinkLocalIp(hostname) || (!this.allowPrivateNetwork && isBlockedIp(hostname))) {
           this.log(`[wisp] blocked direct connection to private IP ${hostname}:${port}`);
           return { blocked: true };
         }
         return { ip: hostname, family: literalFamily };
       }
-      const results = await dns.lookup(hostname, { all: true, verbatim: false });
+      const results = await this.lookupFn(hostname);
       if (!results.length) {
         return { blocked: false };
       }
-      const allowed = this.allowPrivateNetwork ? results : results.filter((r) => !isBlockedIp(r.address));
+      const hostAllowlisted = isAllowedPrivateHost(hostname, this.allowedPrivateHosts);
+      const allowed = results.filter((r) => {
+        // Unconditionally block cloud metadata (169.254.169.254 / fd00:ec2::254), link-local, and 0.0.0.0
+        if (isMetadataOrLinkLocalIp(r.address)) return false;
+        if (this.allowPrivateNetwork || hostAllowlisted) return true;
+        return !isBlockedIp(r.address);
+      });
       if (!allowed.length) {
-        this.log(`[wisp] blocked connection to ${hostname}:${port} (resolved to private IP)`);
+        this.log(`[wisp] blocked connection to ${hostname}:${port} (resolved to restricted/private IP)`);
         return { blocked: true };
       }
       const preferred = allowed.find((r) => r.family === 4) ?? allowed[0];

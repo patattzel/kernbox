@@ -3,6 +3,7 @@ import fs from "node:fs";
 import net from "node:net";
 import os from "node:os";
 import path from "node:path";
+import { parseAllowedPrivateHosts } from "./safe-wisp.js";
 
 const RESERVED_DOMAIN_SUFFIXES = [".local", ".internal", ".kernbox.local", ".arpa", ".invalid"] as const;
 const FQDN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
@@ -66,6 +67,7 @@ export interface AppConfig {
   allowDevAuth: boolean;
   defaultDevUser: string;
   allowPrivateNetwork: boolean;
+  allowedPrivateHosts: string[];
   maxInstancesPerUser: number;
   maxRunningPerUser: number;
   defaultMemoryMiB: number;
@@ -222,6 +224,7 @@ export function loadConfig(): AppConfig {
     allowDevAuth,
     defaultDevUser,
     allowPrivateNetwork: boolEnv("ALLOW_PRIVATE_NETWORK", false),
+    allowedPrivateHosts: parseAllowedPrivateHosts(process.env.ALLOWED_PRIVATE_HOSTS),
     maxInstancesPerUser: intEnv("MAX_INSTANCES_PER_USER", 12, 1, 100),
     maxRunningPerUser: intEnv("MAX_RUNNING_PER_USER", 3, 1, 20),
     defaultMemoryMiB,

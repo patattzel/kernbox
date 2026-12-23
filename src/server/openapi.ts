@@ -160,6 +160,8 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
                     templateId: { type: "string", description: "Optional custom template ID or unique name" },
                     includeTemplateWork: { type: "boolean", default: true },
                     computeMode: { type: "string", enum: ["server", "browser"], default: "server" },
+                    desktop: { type: "boolean", default: false, description: "Enable graphical /dev/fb0 framebuffer desktop" },
+                    desktopSize: { type: "string", enum: ["800x600", "1024x640", "1280x720"], default: "1024x640" },
                     memoryMiB: { type: "integer", default: 512 },
                     cpus: { type: "integer", default: 2 },
                     swapMode: {
@@ -274,9 +276,73 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
           responses: { "200": { description: "Restarted instance" } }
         }
       },
+      "/api/instances/{id}/screenshot": {
+        post: {
+          summary: "Capture an 8-bit RGBA PNG screenshot from a desktop-enabled instance's /dev/fb0 framebuffer (scope: read)",
+          parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+          requestBody: {
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  properties: {
+                    autoStart: { type: "boolean", default: false }
+                  }
+                }
+              }
+            }
+          },
+          responses: {
+            "200": {
+              description: "Base64-encoded PNG screenshot and dimensions",
+              content: {
+                "application/json": {
+                  schema: {
+                    type: "object",
+                    required: ["image", "mimeType", "width", "height"],
+                    properties: {
+                      image: { type: "string", description: "Base64-encoded PNG bytes" },
+                      mimeType: { type: "string", const: "image/png" },
+                      width: { type: "integer" },
+                      height: { type: "integer" }
+                    }
+                  }
+                }
+              }
+            },
+            "409": { description: "Instance stopped or desktop not enabled" }
+          }
+        }
+      },
+      "/api/instances/{id}/display/actions": {
+        post: {
+          summary: "Inject a batch of GUI mouse/keyboard/scroll/wait actions via Linux evdev (max 24, scope: exec)",
+          parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["actions"],
+                  properties: {
+                    actions: { type: "array", minItems: 1, maxItems: 24, items: { type: "object" } },
+                    observe: { type: "boolean", default: true },
+                    settleMs: { type: "integer", minimum: 0, maximum: 5000 }
+                  }
+                }
+              }
+            }
+          },
+          responses: {
+            "200": { description: "Completed action count and optional post-action PNG observation" },
+            "409": { description: "Instance stopped or desktop not enabled" }
+          }
+        }
+      },
       "/api/instances/{id}/exec": {
         post: {
-          summary: "Execute a command inside the VM and return stdout/stderr/exitCode (scope: exec)",
+          summary: "Execute a command inside the VM and return JSON or live NDJSON stream (scope: exec)",
           parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
           requestBody: {
             required: true,
@@ -287,19 +353,21 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
                   properties: {
                     command: { type: "string", description: "Executable or shell script when shell=true" },
                     args: { type: "array", items: { type: "string" } },
+                    argv: { type: "array", items: { type: "string" }, description: "Direct argv vector ([cmd, ...args]); alternative to command+args" },
+                    env: { type: "object", additionalProperties: { type: "string" }, description: "Extra environment variables merged with instance secrets" },
                     shell: { type: "boolean", default: false, description: "Run `command` via `/bin/sh -c`" },
                     cwd: { type: "string", description: "Optional working directory (e.g. /work)" },
                     autoStart: { type: "boolean", default: false, description: "Boot instance automatically if stopped" },
-                    timeoutMs: { type: "integer", default: 30000, maximum: 300000 }
-                  },
-                  required: ["command"]
+                    timeoutMs: { type: "integer", default: 30000, maximum: 300000 },
+                    stream: { type: "boolean", default: false, description: "Stream stdout/stderr/exit events as application/x-ndjson" }
+                  }
                 }
               }
             }
           },
           responses: {
             "200": {
-              description: "Execution result",
+              description: "Buffered JSON execution result or application/x-ndjson event stream",
               content: {
                 "application/json": {
                   schema: {
@@ -313,10 +381,46 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
                       truncated: { type: "boolean" }
                     }
                   }
+                },
+                "application/x-ndjson": {
+                  schema: { type: "string", description: "Newline-delimited JSON objects ({type:'stdout'|'stderr',data} and {type:'exit',code})" }
                 }
               }
             }
           }
+        }
+      },
+      "/api/instances/{id}/guest-files": {
+        get: {
+          summary: "Binary-safe /work directory listing (mode=list) or base64 file read up to 16 MiB (mode=read, scope: read)",
+          parameters: [
+            { name: "id", in: "path", required: true, schema: { type: "string" } },
+            { name: "path", in: "query", schema: { type: "string" }, description: "Relative /work path or /work/... path" },
+            { name: "mode", in: "query", schema: { type: "string", enum: ["list", "read"] } },
+            { name: "maxBytes", in: "query", schema: { type: "integer", maximum: 16777216 } }
+          ],
+          responses: { "200": { description: "Entry array (mode=list) or { content: '<base64>' } (mode=read)" } }
+        },
+        post: {
+          summary: "Binary-safe base64 file write into /work up to 16 MiB with optional executable bit (scope: exec)",
+          parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["path", "content"],
+                  properties: {
+                    path: { type: "string" },
+                    content: { type: "string", description: "Base64-encoded file bytes (max 16 MiB)" },
+                    executable: { type: "boolean", default: false }
+                  }
+                }
+              }
+            }
+          },
+          responses: { "200": { description: "{ ok: true }" } }
         }
       },
       "/api/instances/{id}/files": {
@@ -498,9 +602,24 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
         }
       },
       "/mcp": {
+        options: {
+          summary: "MCP Streamable HTTP (2025-03-26) CORS preflight",
+          security: [],
+          responses: { "204": { description: "Allowed methods and MCP headers" } }
+        },
+        get: {
+          summary: "Stateless MCP Streamable HTTP SSE probe (returns 405 Method Not Allowed with Allow: POST, DELETE, OPTIONS)",
+          security: [],
+          responses: { "405": { description: "Stateless Streamable HTTP does not expose GET SSE" } }
+        },
+        delete: {
+          summary: "Stateless MCP Streamable HTTP session termination no-op",
+          security: [],
+          responses: { "204": { description: "Session closed" } }
+        },
         post: {
-          summary: "Streamable HTTP Model Context Protocol (MCP) JSON-RPC 2.0 endpoint for AI agents",
-          responses: { "200": { description: "JSON-RPC 2.0 MCP response" } }
+          summary: "Streamable HTTP Model Context Protocol (MCP 2025-03-26) JSON-RPC 2.0 endpoint (27 tools)",
+          responses: { "200": { description: "JSON-RPC 2.0 MCP response" }, "202": { description: "JSON-RPC notification accepted" } }
         }
       }
     }

@@ -301,3 +301,54 @@ export interface TemplateBuildJob {
   error?: string;
   log: string;
 }
+
+export type DesktopPointerSubAction = "move" | "click" | "double_click" | "doubleClick" | "down" | "up" | "drag";
+
+export type DesktopAction =
+  | {
+      type: "pointer" | "click" | "double_click" | "move" | "down" | "up" | "drag";
+      action?: DesktopPointerSubAction;
+      x?: number;
+      y?: number;
+      toX?: number;
+      toY?: number;
+      button?: "left" | "right" | "middle" | number;
+      clicks?: number;
+      down?: boolean;
+      unit?: "normalized" | "px";
+    }
+  | {
+      type: "key";
+      key?: string;
+      code?: number | string;
+      modifiers?: string[];
+      action?: "press" | "down" | "up";
+      down?: boolean;
+    }
+  | {
+      type: "type" | "text";
+      text: string;
+    }
+  | {
+      type: "scroll";
+      x?: number;
+      y?: number;
+      clicks?: number;
+      deltaY?: number;
+      direction?: "up" | "down";
+      amount?: number;
+      unit?: "normalized" | "px";
+    }
+  | {
+      type: "wait";
+      ms?: number;
+      durationMs?: number;
+    };
+
+export interface GuestFileListEntry {
+  path: string;
+  kind: "file" | "dir";
+  size: number;
+  executable: boolean;
+}
+
