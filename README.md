@@ -63,7 +63,7 @@
 ## Use Cases
 
 - **Personal Dev & Ops Sandbox on Cloudron:** Standard Cloudron containers run unprivileged with a read-only root filesystem. Kernbox gives you full `root` / `sudo`, `apk add` / `apt-get install`, and real Linux 7.x kernel semantics inside a safe, unprivileged Cloudron app.
-- **Self-Hosted Code Sandbox for AI Agents & Automations (REST API + MCP):** Mint scoped Personal Access Tokens (`kbx_...`) and connect Claude, Antigravity, Cursor, n8n, or iOS Shortcuts via the built-in Streamable HTTP MCP server (`/mcp`, **25 tools**) or `POST /api/instances/:id/exec` to build golden images and spin up isolated Linux sandboxes on demand.
+- **Self-Hosted Code Sandbox for AI Agents & Automations (REST API + MCP):** Mint scoped Personal Access Tokens (`kbx_...`) and connect Rakazo, Claude, Antigravity, Cursor, n8n, or iOS Shortcuts via the built-in Streamable HTTP MCP server (`/mcp`, **27 tools**, including `/dev/fb0` vision screenshots & GUI input) or `POST /api/instances/:id/exec` (JSON & streaming NDJSON) to build golden images and spin up isolated Linux sandboxes on demand.
 - **Always-On Background Services & Interactive WebSocket Apps:** Enable **Keep running** (`∞`), **Auto-start after restart** (`↻`), and a **Startup Command** to host ZeroNetX + Tor, OpenTerminal, code-server, JupyterLab, Streamlit, Gradio, ttyd, or Vite/Next.js dev servers over full bidirectional WebSocket previews, custom root-path domains, or public shares.
 - **Multi-Distro Experimentation & Portable Snapshots:** Keep separate persistent instances side-by-side (`alpine-lab`, `debian-tools`, `scratch-box`), share datasets across your own VMs via `/shared`, capture live Server or Browser checkpoints, or export/import entire environments as compact sparse `.kernbox.tar.gz` archives (excluding secrets).
 - **Web App Prototyping with Auto-Detected Ports, Custom Domains & Public Share Links:** Spin up any HTTP or WebSocket server on `127.0.0.1:<port>` inside your VM — Kernbox automatically detects listening ports (`🌐 :PORT`) for 1-click private preview (`/preview/<id>/<port>/`), isolated root-path Cloudron Alias domains / wildcard subdomains (`https://<port>-<id>.apps.yourdomain.com/`, no `CSP: sandbox`), or revocable, time-limited public URLs (`/share/<token>/`).
@@ -86,18 +86,19 @@
   - Live `/proc/net/tcp` + `tcp6` scanning (`GET /api/instances/:id/ports`) surfaces active guest servers as 1-click **`🌐 :PORT`** preview & share chips in the top bar and Preview modal.
   - Edit or create scripts, YAML, JSON, Markdown, and `.sh` files directly in `/work` via the built-in modal Code/Text Editor (`GET`/`PUT /api/instances/:id/files/content`) with `Tab` 2-space indent, `Ctrl/Cmd+S` save, unsaved-change protection, and automatic binary-file detection.
 - **Per-User Shared Folder (`/shared`) Across Server-VMs**: Opt-in per instance (`Off`, `Read-Only`, `Read-Write`) to mount a strictly per-user host directory (`/app/data/users/<user>/shared/`) at `/shared` across multiple Server-VMs for sharing caches, datasets, or agent artifacts without exposing files to other Cloudron users.
-- **Reusable Custom Templates & Blueprint Builder (Server + Browser-VM)**: Save any configured instance (`git`, `uv`, Go CLI tools, OpenTerminal, etc.) via **⋯ → 📦 Save as Template** (private or shared across Cloudron users, secrets excluded) or build golden images declaratively from a `setup.sh` recipe with live streaming logs, in-place recipe editing (`✎ Edit`), automatic package-cache cleanup & 1-click rebuilds (including starter presets for Agent Toolkits, Node+Python, and **🧅 ZeroNetX + Tor**). Templates also stream cleanly to **💻 Browser-VMs** as cached gzipped `kwsparse` images (`GET /api/templates/:id/disk.kwsparse`).
+- **Reusable Custom Templates & Blueprint Builder (Server + Browser-VM)**: Save any configured instance (`git`, `uv`, Go CLI tools, OpenTerminal, etc.) via **⋯ → 📦 Save as Template** (private or shared across Cloudron users, secrets excluded) or build golden images declaratively from a `setup.sh` recipe with live streaming logs, in-place recipe editing (`✎ Edit`), automatic package-cache cleanup & 1-click rebuilds (including starter presets for **🚀 Rakazo Agent Sandbox**, Agent Toolkits, Node+Python, and **🧅 ZeroNetX + Tor**). Templates also stream cleanly to **💻 Browser-VMs** as cached gzipped `kwsparse` images (`GET /api/templates/:id/disk.kwsparse`).
 - **Hybrid Compute (☁️ Server + 💻 Browser-VM) with Local Snapshots & Hardware Passthrough**:
   - Run on your Cloudron server (always-on, MCP, REST `/exec`, live VM snapshots, public shares, NetBird, `/shared`) **or** offload 100% of CPU & RAM locally to the user's browser via `unkernel/web`.
   - **Local Browser Live Checkpoints**: Capture & instantly restore Browser-VM RAM + disk state in local OPFS/IndexedDB with detachable PTY survival.
   - **Browser Hardware Passthrough**: Opt-in per Browser-VM to connect **Web Serial** (`/dev/ttyACM0`), **WebUSB**, and **Web Bluetooth LE** (`hci0`) devices directly from Chrome/Edge via the **🔌 Hardware** modal.
 - **Live VM Snapshots with Seamless Terminal Survival**: Capture gzip-compressed live RAM + sparse timestamp-preserved `ext4` disk checkpoints (`POST /api/instances/:id/snapshots`) and roll back in ~1–2s — with `detachable` PTY sessions automatically re-attached (`vm.attach()`) so running shells, editors, and dev servers continue seamlessly after restore.
-- **Native Graphical Linux Desktop (`🖥️ Desktop` via `/dev/fb0`)**: Enable a native framebuffer display (`800×600`, `1024×640`, `1280×720`) and 1:1 mouse/keyboard input per instance — rendering at 60 FPS directly from local `SharedArrayBuffer` in Browser-VMs or streaming compressed deflate-raw deltas over WebSocket (`WS /ws/instances/:id/display`) from Server-VMs, with a built-in 1-click Alpine/Debian Xorg + Openbox installer.
+- **Native Graphical Linux Desktop (`🖥️ Desktop` via `/dev/fb0`)**: Enable a native framebuffer display (`800×600`, `1024×640`, `1280×720`) and 1:1 mouse/keyboard input per instance — rendering at 60 FPS directly from local `SharedArrayBuffer` in Browser-VMs, streaming compressed deflate-raw deltas over WebSocket (`WS /ws/instances/:id/display`), or exposing PNG screenshots & batch `evdev` GUI input to vision-capable AI agents via MCP (`kernbox_screenshot`, `kernbox_desktop_input`) and REST (`POST /api/instances/:id/screenshot`, `POST /api/instances/:id/display/actions`).
 - **Cloudron SSO & Strict Multi-User Isolation**: Uses Cloudron's native `oidc` addon (OpenID Connect with PKCE + RS256 JWKS verification). Every user has their own isolated directory under `/app/data/users/<user>/`.
-- **REST API, `/exec`, OpenAPI 3.1 & Built-in MCP Server (`/mcp`, 25 Tools)**:
+- **REST API, Streaming `/exec`, Binary `guest-files`, OpenAPI 3.1 & Built-in MCP Server (`/mcp`, 27 Tools)**:
   - Scoped Personal Access Tokens (`kbx_...` with `read`, `exec`, or `full` scopes, stored SHA-256 hashed in `/app/data/tokens.json`, unable to read/modify secrets or mint new tokens).
-  - Synchronous `POST /api/instances/:id/exec` with `shell`, `cwd`, `autoStart`, configurable `timeoutMs`, and output truncation caps.
-  - Built-in JSON-RPC 2.0 Streamable HTTP MCP server at `POST /mcp` exposing **25 scope-filtered tools** (including custom domain routing, declarative template builds/rebuilds, listening port discovery, `/shared` mounts, snapshots, clones & exec), plus OpenAPI 3.1 spec at `GET /api/openapi.json`.
+  - Synchronous JSON **and** live NDJSON streaming (`stream: true` or `Accept: application/x-ndjson`) on `POST /api/instances/:id/exec` with `command`/`shell`, explicit `argv`, custom `env`, `cwd`, `autoStart`, configurable `timeoutMs`, and output truncation caps.
+  - Binary-safe `/work` file automation (`GET`/`POST /api/instances/:id/guest-files`, up to 16 MiB base64 with symlink-escape rejection and `executable` bit control) plus PNG framebuffer capture (`POST /api/instances/:id/screenshot`) and batch GUI `evdev` actions (`POST /api/instances/:id/display/actions`) for `rakazo-cloudron` supervisor integration.
+  - Built-in JSON-RPC 2.0 Streamable HTTP (`2025-03-26`) MCP server at `/mcp` (`POST` JSON-RPC, `GET` `405`, `DELETE` `204`, `OPTIONS` `204` CORS preflight) exposing **27 scope-filtered tools** (including multi-part `image/png` `kernbox_screenshot`, `kernbox_desktop_input`, `desktop`/`desktopSize` VM creation, custom domain routing, declarative template builds/rebuilds, listening port discovery, `/shared` mounts, snapshots, clones & exec), plus OpenAPI 3.1 spec at `GET /api/openapi.json`.
   - Address instances by either their copyable full ID (`devbox-1a2b3c4d`, shown directly in the sidebar & Settings) or their unique box name (`devbox`) across REST API, `/preview`, and MCP.
 - **Always-On, Auto-Boot & Startup Commands**: Per-instance **Keep running** (exempt from idle auto-stop), **Auto-start after Cloudron/app restart**, and an optional **Startup Command** (with 1-click `/work/boot.sh`, **Gitea Runner**, and **☸️ k3s** presets) executed in `/work` inside a dedicated `⚡ Startup` tab.
 - **Sparse Instance Export & Chunked Import (`.kernbox.tar.gz`)**: Stream any instance (`manifest.json`, sparse-encoded `kwdata.img` OS overlay, and `/work`, intentionally excluding secrets & Tailscale credentials) as a compact `.kernbox.tar.gz` archive and re-import it via 4 MiB chunked uploads (Cloudflare 100 MB proxy-safe) with Zip-Slip and symlink escape protection.
@@ -110,7 +111,7 @@
 - **ARMv8.3 Binary Compatibility Helper (`kernbox-compat`)**: Built-in guest command that patches ARMv8.3-A `FEAT_LRCPC` (`ldapr`/`ldaprb`/`ldaprh`) instructions in third-party aarch64 ELF binaries to semantically equivalent ARMv8.0-A (`ldar`/`ldarb`/`ldarh`) instructions in-place with constant ~2 MiB streaming memory.
 - **Private Inter-VM Mesh (`<name>.kernbox.local`)**: Zero-config internal TCP networking strictly between a user's own running VMs over vsock (e.g. `curl http://api.kernbox.local:8080` or `redis.internal:6379`) — isolated per Cloudron user with no host port exposure.
 - **Per-Instance Tailscale / Headscale & NetBird Mesh VPN**: Connect individual VMs directly to **Tailscale**, **Headscale**, or **NetBird** (Cloud or self-hosted) via interactive browser SSO login or AES-256-GCM encrypted auth/setup keys (`tailscale.enc.json` / `netbird.enc.json`, never exported or cloned), with persistent encrypted node identities, SSRF-checked custom control/management URLs, live Exit Node switching (Tailscale), and `Force Relay` over HTTPS/WebSocket (NetBird).
-- **SSRF-Safe Outbound Networking (TCP + UDP)**: In-process authenticated Wisp v1 relay forwarding TCP and UDP while blocking loopback, RFC1918, link-local/metadata, NAT64, IPv6 ULA, and Cloudron-internal IP ranges by default.
+- **SSRF-Safe Outbound Networking (TCP + UDP)**: In-process authenticated Wisp v1 relay forwarding TCP and UDP while blocking loopback, RFC1918, link-local/metadata, NAT64, IPv6 ULA, and Cloudron-internal IP ranges by default — with optional `ALLOWED_PRIVATE_HOSTS` hostname allowlisting for sibling Cloudron apps over hairpin/internal DNS (while unconditionally blocking `169.254.169.254` / cloud metadata).
 
 ---
 
@@ -118,7 +119,7 @@
 
 ```
 Browser / Mobile PWA (xterm.js + Inline /work Editor + Local Browser-VM + Hardware Passthrough)
-   OR AI Agents / n8n / curl (Authorization: Bearer kbx_... -> REST API & /mcp [25 tools])
+   OR AI Agents / Rakazo / n8n / curl (Authorization: Bearer kbx_... -> REST API & /mcp [27 tools])
         │  HTTPS + WebSocket (Cloudron OIDC Cookie or Scoped Bearer Token)
         ▼
 Kernbox Node.js >= 24 Server (unprivileged cloudron:cloudron)
@@ -129,16 +130,16 @@ Kernbox Node.js >= 24 Server (unprivileged cloudron:cloudron)
   ├── Preview & Share     → Full HTTP + WebSocket Upgrade vsock proxy (/preview/ & /share/ CSP sandbox)
   ├── Template Engine     → Declarative Blueprint Builder + cached gzipped kwsparse export for Browser-VMs
   ├── Archive Engine      → Streaming sparse .kernbox.tar.gz export + 4 MiB chunked import
-  ├── MCP & OpenAPI       → Streamable HTTP JSON-RPC 2.0 (/mcp, 25 tools) + /api/openapi.json
+  ├── MCP & OpenAPI       → Streamable HTTP JSON-RPC 2.0 (/mcp, 27 tools) + /api/openapi.json
   ├── VmManager           → 1 SMP WorkerKernel thread per running VM + auto-boot + Tailscale/NetBird
   │     ├── Base distro   → Read-only /app/code/distros/alpine.erofs (shared)
   │     ├── OS overlay    → /app/data/users/<uid>/instances/<id>/kwdata.img
-  │     ├── 9p /work      → /app/data/users/<uid>/instances/<id>/work/ (+ inline Code Editor)
+  │     ├── 9p /work      → /app/data/users/<uid>/instances/<id>/work/ (+ inline Code Editor & guest-files)
   │     ├── 9p /shared    → Optional per-user /app/data/users/<uid>/shared/ (off | ro | rw)
   │     ├── 9p secrets    → RAM-only read-only MemoryFs at /run/kernbox/secrets
   │     ├── Host commands → kernbox (info/peers/ports/snapshot/share/notify) & kernbox-compat
-  │     └── PTY & Exec    → Startup tab + detachable shell tabs (128 KiB scrollback) + /exec
-  └── SafeWispServer      → Authenticated Wisp relay: SSRF-safe internet + per-user *.kernbox.local mesh
+  │     └── PTY, Exec, FB → Startup/shell PTYs + JSON/NDJSON /exec + /dev/fb0 PNG & evdev GUI input
+  └── SafeWispServer      → Authenticated Wisp relay: SSRF-safe internet + ALLOWED_PRIVATE_HOSTS + *.kernbox.local mesh
 ```
 
 ---
@@ -208,6 +209,7 @@ On first boot, `start.sh` creates `/app/data/env.sh`. Edit it via the Cloudron F
 | `MAX_IMPORT_MB` | `500` | Maximum `.kernbox.tar.gz` instance archive import size (MiB) |
 | `MAX_SNAPSHOTS_PER_INSTANCE` | `8` | Maximum saved live RAM+disk snapshots (checkpoints) per instance |
 | `ALLOW_PRIVATE_NETWORK` | `false` | Allow guests to connect to RFC1918/loopback IPs (keep `false` on multi-user servers!) |
+| `ALLOWED_PRIVATE_HOSTS` | *(empty)* | Optional comma-separated hostnames or `*.domain` patterns (e.g. `rakazo.yourdomain.com`) that guest VMs may reach even when hairpin/internal DNS resolves to RFC1918/Docker IPs (`169.254.169.254` / cloud metadata and direct IP literals remain unconditionally blocked) |
 | `WISP_MAX_STREAMS` | `256` | Maximum concurrent outbound TCP/UDP streams per VM through the Wisp relay (increase for P2P/Tor) |
 | `PREVIEW_WILDCARD_DOMAIN` | *(auto)* | Base domain for automatic private root-path URLs (`https://<port>-<id>.<wildcard>/`). Auto-detected from Cloudron's `CLOUDRON_ALIAS_DOMAINS` when a `*.apps.yourdomain.com` alias is added; set explicitly to override or set to `off` to disable |
 | `ALLOWED_CUSTOM_DOMAINS` | *(empty)* | Optional comma-separated allowlist of exact domains or wildcards (e.g. `zeronet.yourdomain.com,*.apps.yourdomain.com`) |
@@ -217,20 +219,39 @@ On first boot, `start.sh` creates `/app/data/env.sh`. Edit it via the Cloudron F
 
 ---
 
-## REST API & MCP Server (AI Agents, n8n, iOS Shortcuts)
+## REST API & MCP Server (Rakazo, AI Agents, n8n, iOS Shortcuts)
 
 1. Open **🔌 API / MCP** in the sidebar footer (or **`⋯ → API Tokens & MCP`** on mobile) and generate a scoped Personal Access Token (`kbx_...`):
-   - `read` — list/inspect instances, list VM snapshots, read `/work` files, export `.kernbox.tar.gz` archives
-   - `exec` — start/stop instances, capture/restore/delete VM snapshots, run `POST /api/instances/:id/exec`, upload/delete `/work` files, create/revoke public share links
-   - `full` — full instance lifecycle (create, update, clone, reset, import, delete)
-2. Run commands over HTTP using either the instance's full ID (`devbox-1a2b3c4d`) or its unique name (`devbox`), with optional `autoStart: true`:
+   - `read` — list/inspect instances, list VM snapshots, capture `/dev/fb0` PNG screenshots (`POST /api/instances/:id/screenshot` & `kernbox_screenshot`), list/read `/work` files (`GET /api/instances/:id/guest-files`), export `.kernbox.tar.gz` archives
+   - `exec` — start/stop instances, capture/restore/delete VM snapshots, run `POST /api/instances/:id/exec` (JSON or `application/x-ndjson` stream), inject desktop `evdev` actions (`POST /api/instances/:id/display/actions` & `kernbox_desktop_input`), write/upload/delete `/work` files (`POST /api/instances/:id/guest-files`), create/revoke public share links
+   - `full` — full instance lifecycle (create, update, clone, reset, import, delete, custom domains, template builds)
+2. Run commands over HTTP using either the instance's full ID (`devbox-1a2b3c4d`) or its unique name (`devbox`), with optional `autoStart: true`, `argv`, `env`, and live NDJSON streaming (`stream: true` or `Accept: application/x-ndjson`):
    ```bash
+   # Synchronous JSON exec
    curl -s -X POST "https://kernbox.yourdomain.com/api/instances/devbox/exec" \
      -H "Authorization: Bearer kbx_YOUR_TOKEN" \
      -H "Content-Type: application/json" \
      -d '{"command":"uname -a && nproc","shell":true,"cwd":"/work","autoStart":true}'
+
+   # Live NDJSON streaming exec (emits {"type":"stdout"|"stderr"|"exit",...} lines)
+   curl -sN -X POST "https://kernbox.yourdomain.com/api/instances/devbox/exec" \
+     -H "Authorization: Bearer kbx_YOUR_TOKEN" \
+     -H "Content-Type: application/json" \
+     -d '{"argv":["/bin/sh","-c","echo hello; echo warn >&2"],"env":{"FOO":"bar"},"stream":true}'
+
+   # Binary-safe /work file read/write (up to 16 MiB base64) & /dev/fb0 screenshot + GUI input
+   curl -s -X POST "https://kernbox.yourdomain.com/api/instances/devbox/guest-files" \
+     -H "Authorization: Bearer kbx_YOUR_TOKEN" \
+     -H "Content-Type: application/json" \
+     -d '{"path":"/work/run.sh","content":"IyEvYmluL3NoCmVjaG8gb2sK","executable":true}'
+   curl -s -X POST "https://kernbox.yourdomain.com/api/instances/devbox/screenshot" \
+     -H "Authorization: Bearer kbx_YOUR_TOKEN"
+   curl -s -X POST "https://kernbox.yourdomain.com/api/instances/devbox/display/actions" \
+     -H "Authorization: Bearer kbx_YOUR_TOKEN" \
+     -H "Content-Type: application/json" \
+     -d '{"actions":[{"type":"pointer","action":"click","x":0.5,"y":0.5},{"type":"type","text":"ls\n"}],"observe":true}'
    ```
-3. Connect any **MCP client** (Antigravity, Claude, Cursor, n8n) directly to `https://kernbox.yourdomain.com/mcp`:
+3. Connect any **Streamable HTTP (`2025-03-26`) MCP client** (`rakazo-cloudron`, Antigravity, Claude, Cursor, n8n — compliant `POST /mcp`, `GET /mcp -> 405`, `DELETE /mcp -> 204`, `OPTIONS /mcp -> 204`) directly to `https://kernbox.yourdomain.com/mcp`:
    ```json
    {
      "mcpServers": {

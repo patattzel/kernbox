@@ -56,6 +56,31 @@ interface BlueprintPreset {
 
 const BLUEPRINT_PRESETS: BlueprintPreset[] = [
   {
+    id: "rakazo-agent-alpine",
+    label: "🚀 Rakazo Agent Sandbox (Alpine)",
+    name: "rakazo-agent-sandbox",
+    distro: "alpine",
+    description: "Rakazo AI agent sandbox with git, Python 3, Node.js, curl, jq & ripgrep",
+    recipe: [
+      'grep -q "/community" /etc/apk/repositories || sed -n "s#/main#/community#p" /etc/apk/repositories >> /etc/apk/repositories',
+      "apk add --no-cache git python3 py3-pip nodejs npm curl jq ripgrep bash openssh-client ca-certificates",
+      "git --version && python3 --version && node -v && rg --version && jq --version"
+    ].join("\n")
+  },
+  {
+    id: "rakazo-agent-debian",
+    label: "🚀 Rakazo Agent Sandbox (Debian)",
+    name: "rakazo-agent-debian",
+    distro: "debian",
+    description: "Debian 13 Rakazo AI agent sandbox with git, Python 3, Node.js, curl, jq & ripgrep",
+    recipe: [
+      "apt-get update -q",
+      "apt-get install -y --no-install-recommends git python3 python3-venv python3-pip nodejs npm curl jq ripgrep bash openssh-client ca-certificates",
+      "apt-get clean && rm -rf /var/lib/apt/lists/*",
+      "git --version && python3 --version && node -v && rg --version && jq --version"
+    ].join("\n")
+  },
+  {
     id: "agent-alpine",
     label: "🤖 Agent Toolkit (Alpine)",
     name: "agent-base-alpine",

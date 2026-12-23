@@ -35,6 +35,10 @@ export MAX_SNAPSHOTS_PER_INSTANCE=8
 
 # Block private/loopback/Cloudron-internal IPs from guest outbound networking (recommended: false)
 export ALLOW_PRIVATE_NETWORK=false
+# Optional comma-separated sibling Cloudron app hostnames or *.domain patterns reachable from guest VMs
+# even when internal/hairpin DNS resolves them to RFC1918/Docker IPs (cloud metadata 169.254.169.254 remains blocked).
+# Example: export ALLOWED_PRIVATE_HOSTS="rakazo.yourdomain.com,gitea.yourdomain.com"
+export ALLOWED_PRIVATE_HOSTS=""
 
 # Maximum concurrent outbound TCP/UDP streams per VM through the Wisp relay (increase for P2P/Tor)
 export WISP_MAX_STREAMS=256

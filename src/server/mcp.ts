@@ -7,11 +7,15 @@ import { isValidDistroId } from "./distro-manager.js";
 import type { DomainRouteStore } from "./domains.js";
 import type { PublicShareStore } from "./shares.js";
 import type { InstanceStorage } from "./storage.js";
-import type { TokenScope } from "./types.js";
+import type { DesktopAction, TokenScope } from "./types.js";
 import type { VmManager } from "./vm-manager.js";
 
 const MCP_PROTOCOL_VERSION = "2025-03-26";
 const MAX_MCP_FILE_READ_BYTES = 512 * 1024; // 512 KiB
+
+type McpContentBlock =
+  | { type: "text"; text: string }
+  | { type: "image"; data: string; mimeType: string };
 
 const SCOPE_RANK: Record<TokenScope, number> = {
   read: 1,
@@ -53,6 +57,12 @@ const MCP_TOOLS: McpToolDef[] = [
         distro: { type: "string", enum: ["alpine", "debian", "base"], default: "alpine" },
         template: { type: "string", description: "Optional custom template ID or unique name (inherits its pre-installed OS overlay & defaults)" },
         includeTemplateWork: { type: "boolean", description: "Copy template /work skeleton if bundled (default true)" },
+        desktop: { type: "boolean", description: "Enable graphical /dev/fb0 framebuffer desktop (default false)" },
+        desktopSize: {
+          type: "string",
+          enum: ["800x600", "1024x640", "1280x720"],
+          description: "Graphical /dev/fb0 resolution when desktop is enabled (default 1024x640)"
+        },
         memoryMiB: { type: "integer", description: "Guest RAM in MiB (default 512 or template default)" },
         cpus: { type: "integer", description: "Number of vCPUs (1-4)" },
         swapMode: {
@@ -399,6 +409,52 @@ const MCP_TOOLS: McpToolDef[] = [
         routeId: { type: "string", description: "Domain route ID from kernbox_list_domains" }
       }
     }
+  },
+  {
+    name: "kernbox_screenshot",
+    description:
+      "Capture a PNG screenshot of a desktop-enabled Server-Compute instance's /dev/fb0 graphical framebuffer. Returns an image/png block plus { instanceId, width, height } metadata.",
+    requiredScope: "read",
+    inputSchema: {
+      type: "object",
+      required: ["instanceId"],
+      properties: {
+        instanceId: { type: "string", description: "Target instance ID or unique instance name" },
+        autoStart: { type: "boolean", description: "Automatically start VM if stopped (default false)" }
+      }
+    }
+  },
+  {
+    name: "kernbox_desktop_input",
+    description:
+      "Execute a batch of GUI actions (pointer, key, type, scroll, wait; max 24 actions) on a running desktop-enabled Server-Compute instance via Linux evdev and optionally capture a post-action PNG screenshot.",
+    requiredScope: "exec",
+    inputSchema: {
+      type: "object",
+      required: ["instanceId", "actions"],
+      properties: {
+        instanceId: { type: "string", description: "Target instance ID or unique instance name" },
+        actions: {
+          type: "array",
+          minItems: 1,
+          maxItems: 24,
+          description:
+            "Ordered GUI actions: pointer ({ type: 'pointer', action?: 'move'|'click'|'double_click'|'down'|'up'|'drag', x, y, toX?, toY?, button?: 'left'|'right'|'middle' }), key ({ type: 'key', key: 'Enter'|'Ctrl+C'|..., modifiers?: ['ctrl','shift','alt','meta'] }), type ({ type: 'type', text: '...' }), scroll ({ type: 'scroll', x?, y?, clicks?: number, deltaY?: number }), or wait ({ type: 'wait', ms: 100 }).",
+          items: { type: "object" }
+        },
+        observe: {
+          type: "boolean",
+          default: true,
+          description: "Capture and attach a post-action PNG screenshot (default true)"
+        },
+        settleMs: {
+          type: "integer",
+          minimum: 0,
+          maximum: 5000,
+          description: "Optional settle delay in milliseconds before capturing the post-action screenshot (default 60)"
+        }
+      }
+    }
   }
 ];
 
@@ -458,7 +514,7 @@ export function createMcpHandler(deps: McpDeps) {
           version: "0.17.7"
         },
         instructions:
-          "Kernbox provides isolated personal Linux 7.x sandboxes (Alpine/Debian/BusyBox). Use kernbox_list_instances or kernbox_create_instance, then kernbox_exec, kernbox_list_ports, kernbox_create_domain, kernbox_build_template, and kernbox_read_file/kernbox_write_file."
+          "Kernbox provides isolated personal Linux 7.x sandboxes (Alpine/Debian/BusyBox). Use kernbox_list_instances or kernbox_create_instance, then kernbox_exec, kernbox_screenshot, kernbox_desktop_input, kernbox_list_ports, kernbox_create_domain, kernbox_build_template, and kernbox_read_file/kernbox_write_file."
       });
       return;
     }
@@ -491,9 +547,9 @@ export function createMcpHandler(deps: McpDeps) {
 
       const userId = req.user!.id;
       try {
-        const resultText = await executeMcpTool(toolName, args, userId, req, deps);
+        const resultOut = await executeMcpTool(toolName, args, userId, req, deps);
         rpcResult(res, id, {
-          content: [{ type: "text", text: resultText }]
+          content: typeof resultOut === "string" ? [{ type: "text", text: resultOut }] : resultOut
         });
       } catch (err) {
         rpcResult(res, id, {
@@ -514,7 +570,7 @@ async function executeMcpTool(
   userId: string,
   req: AuthenticatedRequest,
   deps: McpDeps
-): Promise<string> {
+): Promise<string | McpContentBlock[]> {
   const { vmManager, storage, shares, domains, config } = deps;
 
   if (toolName === "kernbox_list_instances") {
@@ -600,6 +656,11 @@ async function executeMcpTool(
     const name = typeof args.name === "string" ? args.name : "";
     const distro = isValidDistroId(args.distro) ? args.distro : "alpine";
     const templateId = typeof args.template === "string" && args.template.trim() ? args.template.trim() : undefined;
+    const desktop = typeof args.desktop === "boolean" ? args.desktop : undefined;
+    const desktopSize =
+      args.desktopSize === "800x600" || args.desktopSize === "1024x640" || args.desktopSize === "1280x720"
+        ? args.desktopSize
+        : undefined;
     const sharedMount =
       args.sharedMount === "off" || args.sharedMount === "ro" || args.sharedMount === "rw"
         ? args.sharedMount
@@ -614,6 +675,8 @@ async function executeMcpTool(
       distro,
       templateId,
       includeTemplateWork: typeof args.includeTemplateWork === "boolean" ? args.includeTemplateWork : undefined,
+      desktop,
+      desktopSize,
       memoryMiB: typeof args.memoryMiB === "number" ? args.memoryMiB : undefined,
       cpus: typeof args.cpus === "number" ? args.cpus : undefined,
       swapMode,
@@ -808,6 +871,39 @@ async function executeMcpTool(
     if (!removed) throw new Error("Domain route not found");
     deps.onDomainRemoved?.(removed.hostname);
     return JSON.stringify({ deleted: true, routeId, hostname: removed.hostname });
+  }
+
+  if (toolName === "kernbox_screenshot") {
+    const { png, width, height } = await vmManager.captureScreenshotPng(userId, instanceId, {
+      autoStart: args.autoStart === true
+    });
+    return [
+      { type: "image", data: png.toString("base64"), mimeType: "image/png" },
+      { type: "text", text: JSON.stringify({ instanceId, width, height }) }
+    ];
+  }
+
+  if (toolName === "kernbox_desktop_input") {
+    if (!Array.isArray(args.actions) || args.actions.length === 0) {
+      throw new Error("actions must be a non-empty array");
+    }
+    const completed = await vmManager.injectDesktopActions(userId, instanceId, args.actions as DesktopAction[]);
+    const observe = args.observe !== false;
+    if (!observe) {
+      return JSON.stringify({ instanceId, completed });
+    }
+    const settleMs =
+      typeof args.settleMs === "number" && Number.isFinite(args.settleMs)
+        ? Math.max(0, Math.min(5000, Math.floor(args.settleMs)))
+        : 60;
+    if (settleMs > 0) {
+      await new Promise((r) => setTimeout(r, settleMs));
+    }
+    const { png, width, height } = await vmManager.captureScreenshotPng(userId, instanceId);
+    return [
+      { type: "image", data: png.toString("base64"), mimeType: "image/png" },
+      { type: "text", text: JSON.stringify({ instanceId, completed, width, height }) }
+    ];
   }
 
   throw new Error(`Unhandled tool: ${toolName}`);

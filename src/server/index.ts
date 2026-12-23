@@ -174,6 +174,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
   const distros = new DistroManager(config);
   const wisp = new SafeWispServer({
     allowPrivateNetwork: config.allowPrivateNetwork,
+    allowedPrivateHosts: config.allowedPrivateHosts,
     maxStreamsPerClient: config.wispMaxStreams,
     log: (m) => console.log(m)
   });
@@ -503,9 +504,46 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     res.json(buildOpenApiSpec(origin));
   });
 
-  // Streamable HTTP Model Context Protocol (MCP) server for AI agents (Bearer token auth)
+  // Streamable HTTP Model Context Protocol (MCP 2025-03-26) server for AI agents
+  const setMcpCorsHeaders = (res: express.Response) => {
+    // Allow cross-origin Bearer-token MCP clients without `Access-Control-Allow-Credentials`,
+    // so browser cookies are never exposed cross-origin.
+    res.setHeader("Access-Control-Allow-Origin", "*");
+    res.setHeader("Access-Control-Allow-Methods", "POST, DELETE, OPTIONS");
+    res.setHeader(
+      "Access-Control-Allow-Headers",
+      "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version"
+    );
+    res.setHeader("Access-Control-Expose-Headers", "Mcp-Session-Id, Allow");
+    res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
+  };
+
+  app.options("/mcp", (_req, res) => {
+    setMcpCorsHeaders(res);
+    res.setHeader("Allow", "POST, DELETE, OPTIONS");
+    res.setHeader("Access-Control-Max-Age", "86400");
+    res.status(204).end();
+  });
+
+  app.get("/mcp", (_req, res) => {
+    setMcpCorsHeaders(res);
+    res.setHeader("Allow", "POST, DELETE, OPTIONS");
+    res.status(405).json({
+      error: "Method Not Allowed: Kernbox MCP uses stateless Streamable HTTP POST /mcp"
+    });
+  });
+
+  app.delete("/mcp", (_req, res) => {
+    setMcpCorsHeaders(res);
+    res.status(204).end();
+  });
+
   app.post(
     "/mcp",
+    (_req, res, next) => {
+      setMcpCorsHeaders(res);
+      next();
+    },
     auth.requireAuth,
     express.json({ limit: "2mb" }),
     createMcpHandler({
@@ -596,7 +634,14 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
   // Protected API routes
   const api = express.Router();
   api.use(auth.requireAuth);
-  api.use(express.json({ limit: "2mb" }));
+  const defaultApiJsonParser = express.json({ limit: "2mb" });
+  api.use((req, res, next) => {
+    if (req.method === "POST" && /^\/instances\/[^/]+\/guest-files\/?$/.test(req.path)) {
+      next();
+      return;
+    }
+    defaultApiJsonParser(req, res, next);
+  });
 
   // Allow any /api/instances/:id/* route to accept either the full instance ID (e.g. devbox-1a2b3c4d)
   // or a unique case-insensitive instance name (e.g. devbox).
@@ -634,6 +679,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         previewWildcardDomain: config.previewWildcardDomain,
         cloudronAliasDomains: config.cloudronAliasDomains,
         allowedCustomDomains: config.allowedCustomDomains,
+        allowedPrivateHosts: config.allowedPrivateHosts,
         allowPublicDomainRoutes: config.allowPublicDomainRoutes,
         wispMaxStreams: config.wispMaxStreams
       }
@@ -1470,6 +1516,67 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
   });
 
+  api.post("/instances/:id/screenshot", auth.requireScope("read"), async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    if (!isValidInstanceId(id)) {
+      res.status(400).json({ error: "Invalid instance ID" });
+      return;
+    }
+    try {
+      const autoStart = req.body?.autoStart === true;
+      const { png, width, height } = await vmManager.captureScreenshotPng(req.user!.id, id, { autoStart });
+      res.json({
+        image: png.toString("base64"),
+        mimeType: "image/png",
+        width,
+        height
+      });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.post("/instances/:id/display/actions", auth.requireScope("exec"), async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    if (!isValidInstanceId(id)) {
+      res.status(400).json({ error: "Invalid instance ID" });
+      return;
+    }
+    if (!Array.isArray(req.body?.actions)) {
+      res.status(400).json({ error: "actions array is required" });
+      return;
+    }
+    try {
+      const completed = await vmManager.injectDesktopActions(req.user!.id, id, req.body.actions);
+      const observe = req.body?.observe !== false;
+      if (!observe) {
+        res.json({ completed });
+        return;
+      }
+      const settleMs =
+        typeof req.body?.settleMs === "number" && Number.isFinite(req.body.settleMs)
+          ? Math.max(0, Math.min(5000, Math.floor(req.body.settleMs)))
+          : req.body?.observe === true
+            ? 60
+            : 0;
+      if (settleMs > 0) {
+        await new Promise((r) => setTimeout(r, settleMs));
+      }
+      const { png, width, height } = await vmManager.captureScreenshotPng(req.user!.id, id);
+      res.json({
+        completed,
+        observation: {
+          image: png.toString("base64"),
+          mimeType: "image/png",
+          width,
+          height
+        }
+      });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
   api.post("/instances/:id/exec", auth.requireScope("exec"), async (req: AuthenticatedRequest, res) => {
     const id = paramStr(req.params.id);
     if (!isValidInstanceId(id)) {
@@ -1481,24 +1588,111 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       res.status(404).json({ error: "Instance not found" });
       return;
     }
+
+    let customArgv: string[] | undefined;
+    if (req.body?.argv !== undefined) {
+      if (!Array.isArray(req.body.argv) || req.body.argv.length === 0 || !String(req.body.argv[0] ?? "").trim()) {
+        res.status(400).json({ error: "argv must be a non-empty string array" });
+        return;
+      }
+      customArgv = req.body.argv.map((a: unknown) => String(a));
+    }
+
+    let customEnv: Record<string, string> | undefined;
+    if (req.body?.env !== undefined) {
+      if (!req.body.env || typeof req.body.env !== "object" || Array.isArray(req.body.env)) {
+        res.status(400).json({ error: "env must be a key-value string object" });
+        return;
+      }
+      const entries = Object.entries(req.body.env as Record<string, unknown>);
+      if (entries.length > 128) {
+        res.status(400).json({ error: "env cannot exceed 128 variables" });
+        return;
+      }
+      customEnv = {};
+      for (const [k, v] of entries) {
+        if (!/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(k) || typeof v !== "string" || v.includes("\0")) {
+          res.status(400).json({ error: `Invalid environment variable "${k}"` });
+          return;
+        }
+        customEnv[k] = v;
+      }
+    }
+
     const rawCommand = typeof req.body?.command === "string" ? req.body.command : "";
-    if (!rawCommand.trim()) {
-      res.status(400).json({ error: "command is required" });
+    if (!customArgv && !rawCommand.trim()) {
+      res.status(400).json({ error: "command or argv is required" });
       return;
     }
-    const useShell = req.body?.shell === true;
+    const useShell = !customArgv && req.body?.shell === true;
     const rawArgs = Array.isArray(req.body?.args) ? req.body.args.map((a: unknown) => String(a)) : [];
     const cwd = typeof req.body?.cwd === "string" && req.body.cwd.trim() ? req.body.cwd.trim() : undefined;
     const autoStart = req.body?.autoStart === true;
     const timeoutMs = typeof req.body?.timeoutMs === "number" ? req.body.timeoutMs : 30_000;
+    const acceptHeader = typeof req.headers.accept === "string" ? req.headers.accept.toLowerCase() : "";
+    const wantStream = req.body?.stream === true || acceptHeader.includes("application/x-ndjson");
 
     try {
-      const cmd = useShell ? "/bin/sh" : rawCommand;
-      const args = useShell ? ["-c", rawCommand] : rawArgs;
+      const cmd = customArgv ? customArgv[0] : useShell ? "/bin/sh" : rawCommand;
+      const args = customArgv ? customArgv.slice(1) : useShell ? ["-c", rawCommand] : rawArgs;
+
+      if (wantStream) {
+        if (!vmManager.getRunningVm(req.user!.id, id)) {
+          if (autoStart) {
+            await vmManager.startInstance(req.user!.id, id);
+          } else {
+            res.status(400).json({ error: "Instance is not running" });
+            return;
+          }
+        }
+        res.status(200);
+        res.setHeader("Content-Type", "application/x-ndjson; charset=utf-8");
+        res.setHeader("Cache-Control", "no-store");
+        res.setHeader("X-Accel-Buffering", "no");
+        res.flushHeaders?.();
+
+        let sawTimeoutMsg = false;
+        const writeNdjson = (event: Record<string, unknown>) => {
+          if (!res.writableEnded && !res.destroyed) {
+            res.write(JSON.stringify(event) + "\n");
+          }
+        };
+
+        try {
+          const result = await vmManager.execInInstance(req.user!.id, id, cmd, args, {
+            cwd,
+            autoStart: false,
+            timeoutMs,
+            argv: customArgv,
+            env: customEnv,
+            onStdout: (data) => writeNdjson({ type: "stdout", data }),
+            onStderr: (data) => {
+              if (data.includes("Command timed out")) sawTimeoutMsg = true;
+              writeNdjson({ type: "stderr", data });
+            }
+          });
+          if (result.timedOut && !sawTimeoutMsg) {
+            writeNdjson({ type: "stderr", data: `Command timed out after ${timeoutMs}ms\n` });
+          }
+          writeNdjson({
+            type: "exit",
+            code: result.exitCode ?? (result.timedOut ? 124 : 1)
+          });
+          res.end();
+        } catch (streamErr) {
+          writeNdjson({ type: "stderr", data: `${errorMessage(streamErr)}\n` });
+          writeNdjson({ type: "exit", code: 1 });
+          res.end();
+        }
+        return;
+      }
+
       const result = await vmManager.execInInstance(req.user!.id, id, cmd, args, {
         cwd,
         autoStart,
-        timeoutMs
+        timeoutMs,
+        argv: customArgv,
+        env: customEnv
       });
       res.json(result);
     } catch (err) {
@@ -2046,6 +2240,222 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       res.status(400).json({ error: errorMessage(err) });
     }
   });
+
+  // Binary-safe /work guest file API for agent & supervisor automation (up to 16 MiB)
+  const MAX_GUEST_FILE_BYTES = 16 * 1024 * 1024; // 16 MiB
+
+  api.get("/instances/:id/guest-files", auth.requireScope("read"), async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    if (!isValidInstanceId(id)) {
+      res.status(400).json({ error: "Invalid instance ID" });
+      return;
+    }
+    const meta = await storage.readMeta(req.user!.id, id);
+    if (!meta) {
+      res.status(404).json({ error: "Instance not found" });
+      return;
+    }
+    const rawPath = typeof req.query.path === "string" ? req.query.path : "";
+    const rawMode = typeof req.query.mode === "string" ? req.query.mode : "";
+    if (rawMode && rawMode !== "list" && rawMode !== "read") {
+      res.status(400).json({ error: 'Invalid mode query parameter (expected "list" or "read")' });
+      return;
+    }
+
+    try {
+      const { relPath, workPrefixed } = normalizeGuestWorkPath(rawPath);
+      const { workDir } = storage.instancePaths(req.user!.id, id);
+      await fsp.mkdir(workDir, { recursive: true });
+      const rootReal = await fsp.realpath(workDir);
+      const absPath = await storage.resolveSafeWorkPath(req.user!.id, id, relPath);
+      await assertNoSymlinkAncestors(rootReal, absPath);
+      const st = await fsp.lstat(absPath);
+      if (st.isSymbolicLink()) {
+        res.status(400).json({ error: "Refusing to operate through symbolic link" });
+        return;
+      }
+
+      const mode: "list" | "read" = rawMode ? (rawMode as "list" | "read") : st.isDirectory() ? "list" : "read";
+
+      if (mode === "list") {
+        if (!st.isDirectory()) {
+          res.status(400).json({ error: "Path is not a directory" });
+          return;
+        }
+        const entries = await fsp.readdir(absPath, { withFileTypes: true });
+        const list: Array<{ path: string; kind: "file" | "dir"; size: number; executable: boolean }> = [];
+        for (const entry of entries) {
+          const full = path.join(absPath, entry.name);
+          let est: fs.Stats;
+          try {
+            est = await fsp.lstat(full);
+          } catch {
+            continue;
+          }
+          if (est.isSymbolicLink()) {
+            continue;
+          }
+          if (!est.isFile() && !est.isDirectory()) {
+            continue;
+          }
+          const rel = path.relative(rootReal, full).split(path.sep).join("/");
+          list.push({
+            path: workPrefixed ? `/work/${rel}` : rel,
+            kind: est.isDirectory() ? "dir" : "file",
+            size: est.isFile() ? est.size : 0,
+            executable: est.isFile() ? (est.mode & 0o111) !== 0 : false
+          });
+        }
+        list.sort((a, b) => {
+          if (a.kind === "dir" && b.kind !== "dir") return -1;
+          if (a.kind !== "dir" && b.kind === "dir") return 1;
+          return a.path.localeCompare(b.path);
+        });
+        res.json(list);
+        return;
+      }
+
+      if (!relPath || !st.isFile()) {
+        res.status(400).json({ error: "Path is not a regular file" });
+        return;
+      }
+      let effectiveMax = MAX_GUEST_FILE_BYTES;
+      if (req.query.maxBytes !== undefined) {
+        const parsedMax = Number.parseInt(String(req.query.maxBytes), 10);
+        if (!Number.isFinite(parsedMax) || parsedMax <= 0) {
+          res.status(400).json({ error: "maxBytes must be a positive integer" });
+          return;
+        }
+        effectiveMax = Math.min(MAX_GUEST_FILE_BYTES, parsedMax);
+      }
+      if (st.size > effectiveMax) {
+        res.status(413).json({ error: `File size (${st.size} bytes) exceeds limit (${effectiveMax} bytes)` });
+        return;
+      }
+      const fh = await fsp.open(absPath, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW ?? 0));
+      let buf: Buffer;
+      try {
+        const fst = await fh.stat();
+        if (!fst.isFile()) {
+          res.status(400).json({ error: "Path is not a regular file" });
+          return;
+        }
+        if (fst.size > effectiveMax) {
+          res.status(413).json({ error: `File size (${fst.size} bytes) exceeds limit (${effectiveMax} bytes)` });
+          return;
+        }
+        buf = Buffer.allocUnsafe(fst.size);
+        let offset = 0;
+        while (offset < fst.size) {
+          const { bytesRead } = await fh.read(buf, offset, fst.size - offset, offset);
+          if (bytesRead <= 0) break;
+          offset += bytesRead;
+        }
+        if (offset < buf.byteLength) {
+          buf = buf.subarray(0, offset);
+        }
+      } finally {
+        await fh.close();
+      }
+      res.json({ content: buf.toString("base64") });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.post(
+    "/instances/:id/guest-files",
+    auth.requireScope("exec"),
+    express.json({ limit: "24mb" }),
+    async (req: AuthenticatedRequest, res) => {
+      const id = paramStr(req.params.id);
+      if (!isValidInstanceId(id)) {
+        res.status(400).json({ error: "Invalid instance ID" });
+        return;
+      }
+      const meta = await storage.readMeta(req.user!.id, id);
+      if (!meta) {
+        res.status(404).json({ error: "Instance not found" });
+        return;
+      }
+      const rawPath = typeof req.body?.path === "string" ? req.body.path : "";
+      const rawContent = req.body?.content;
+      if (!rawPath || rawPath.endsWith("/") || typeof rawContent !== "string") {
+        res.status(400).json({ error: "Valid file path and base64 string content are required" });
+        return;
+      }
+
+      let bytes: Buffer;
+      try {
+        bytes = decodeStrictBase64(rawContent);
+      } catch (err) {
+        res.status(400).json({ error: errorMessage(err) });
+        return;
+      }
+      if (bytes.byteLength > MAX_GUEST_FILE_BYTES) {
+        res.status(413).json({
+          error: `File size (${bytes.byteLength} bytes) exceeds 16 MiB guest-files limit`
+        });
+        return;
+      }
+
+      try {
+        const { relPath } = normalizeGuestWorkPath(rawPath);
+        if (!relPath) {
+          res.status(400).json({ error: "Valid target file path inside /work is required" });
+          return;
+        }
+        const { workDir } = storage.instancePaths(req.user!.id, id);
+        await fsp.mkdir(workDir, { recursive: true });
+        const rootReal = await fsp.realpath(workDir);
+        const absPath = await storage.resolveSafeWorkPath(req.user!.id, id, relPath, { allowMissing: true });
+        await assertNoSymlinkAncestors(rootReal, absPath);
+
+        const parentDir = path.dirname(absPath);
+        await fsp.mkdir(parentDir, { recursive: true });
+        await assertNoSymlinkAncestors(rootReal, absPath);
+
+        let fileMode = 0o644;
+        const existingStat = await fsp.lstat(absPath).catch(() => null);
+        if (existingStat) {
+          if (existingStat.isSymbolicLink()) {
+            throw new Error("Refusing to overwrite symbolic link");
+          }
+          if (!existingStat.isFile()) {
+            throw new Error("Target path is not a regular file");
+          }
+          fileMode = existingStat.mode & 0o777;
+        }
+        if (typeof req.body?.executable === "boolean") {
+          fileMode = req.body.executable ? 0o755 : 0o644;
+        }
+
+        const tmpPath = path.join(parentDir, `.kernbox-gf-${crypto.randomBytes(6).toString("hex")}.tmp`);
+        const flags =
+          fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW ?? 0);
+        const fh = await fsp.open(tmpPath, flags, fileMode);
+        try {
+          await fh.writeFile(bytes);
+          await fh.chmod(fileMode);
+        } catch (writeErr) {
+          await fh.close().catch(() => {});
+          await fsp.rm(tmpPath, { force: true }).catch(() => {});
+          throw writeErr;
+        }
+        await fh.close();
+        try {
+          await fsp.rename(tmpPath, absPath);
+        } catch (renameErr) {
+          await fsp.rm(tmpPath, { force: true }).catch(() => {});
+          throw renameErr;
+        }
+
+        res.json({ ok: true });
+      } catch (err) {
+        res.status(statusForError(err)).json({ error: errorMessage(err) });
+      }
+    }
+  );
 
   app.use("/api", api);
 
@@ -3530,12 +3940,69 @@ function errorMessage(err: unknown): string {
 }
 
 function statusForError(err: unknown): number {
+  if (err && typeof err === "object") {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") return 404;
+    const explicit = (err as { status?: unknown }).status;
+    if (typeof explicit === "number" && explicit >= 400 && explicit <= 599) return explicit;
+  }
   const msg = errorMessage(err).toLowerCase();
   if (msg.includes("ambiguous") || msg.includes("stop the instance before") || msg.includes("already in use")) return 409;
   if (msg.includes("disabled by administrator") || msg.includes("not permitted")) return 403;
   if (msg.includes("not found")) return 404;
   if (msg.includes("limit reached")) return 429;
   return 400;
+}
+
+function normalizeGuestWorkPath(rawPath: string): { relPath: string; workPrefixed: boolean } {
+  if (rawPath.includes("\0")) {
+    throw new Error("Invalid path");
+  }
+  const segments = rawPath.split("/");
+  if (segments.some((seg) => seg === "..")) {
+    throw new Error("Path escapes workspace root");
+  }
+  const workPrefixed = rawPath === "/work" || rawPath.startsWith("/work/");
+  if (rawPath === "" || rawPath === "." || rawPath === "/" || rawPath === "/work" || rawPath === "/work/") {
+    return { relPath: "", workPrefixed };
+  }
+  if (rawPath.startsWith("/work/")) {
+    return { relPath: rawPath.slice("/work/".length).replace(/^\/+/, ""), workPrefixed: true };
+  }
+  return { relPath: rawPath.replace(/^\/+/, ""), workPrefixed: false };
+}
+
+async function assertNoSymlinkAncestors(rootReal: string, absTarget: string): Promise<void> {
+  const rel = path.relative(rootReal, absTarget);
+  if (!rel || rel === ".") return;
+  if (rel.startsWith("..") || path.isAbsolute(rel)) {
+    throw new Error("Path escapes workspace root");
+  }
+  const parts = rel.split(path.sep).filter(Boolean);
+  let cur = rootReal;
+  for (const part of parts) {
+    cur = path.join(cur, part);
+    try {
+      const st = await fsp.lstat(cur);
+      if (st.isSymbolicLink()) {
+        throw new Error("Refusing to operate through symbolic link");
+      }
+    } catch (err: unknown) {
+      if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+        break;
+      }
+      throw err;
+    }
+  }
+}
+
+function decodeStrictBase64(raw: string): Buffer {
+  const cleaned = raw.replace(/\s+/g, "");
+  if (cleaned.length === 0) return Buffer.alloc(0);
+  if (cleaned.length % 4 !== 0 || !/^[A-Za-z0-9+/]+={0,2}$/.test(cleaned)) {
+    throw new Error("Invalid base64 content");
+  }
+  return Buffer.from(cleaned, "base64");
 }
 
 // Run directly when invoked as main entrypoint

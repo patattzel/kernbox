@@ -41,6 +41,8 @@ import { exportInstanceArchive, extractInstanceArchive } from "./archive.js";
 import { registerKernboxCompatCommand } from "./arm64-compat.js";
 import { getInstalledUnkernelVersion } from "./asset-compression.js";
 import type { AppConfig } from "./config.js";
+import { executeDesktopActionsOnEvdev } from "./desktop-input.js";
+import { encodeRgbaToPng } from "./display-png.js";
 import {
   DEFAULT_DISK_GIB,
   GIB_BYTES,
@@ -83,6 +85,7 @@ import {
 } from "./templates.js";
 import type {
   ComputeMode,
+  DesktopAction,
   DesktopSizePreset,
   DistroId,
   InstanceEgressPolicy,
@@ -2664,12 +2667,102 @@ export class VmManager {
     return rt.vm;
   }
 
+  async captureScreenshotPng(
+    userId: string,
+    instanceId: string,
+    opts?: { autoStart?: boolean }
+  ): Promise<{ png: Buffer; width: number; height: number }> {
+    const withStatus = (status: number, message: string): Error => {
+      const err = new Error(message) as Error & { status: number };
+      err.status = status;
+      return err;
+    };
+
+    const meta = await this.storage.readMeta(userId, instanceId);
+    if (!meta) throw withStatus(404, "Instance not found");
+    if (meta.computeMode === "browser") {
+      throw withStatus(409, "Server screenshot capture is only available for Server-Compute instances");
+    }
+    if (!meta.desktop) {
+      throw withStatus(409, `Graphical desktop (/dev/fb0) is not enabled on instance "${meta.name}" — enable desktop: true first`);
+    }
+
+    let rt = this.runtime.get(this.key(userId, instanceId));
+    if ((!rt || !rt.vm || rt.status !== "running") && opts?.autoStart) {
+      await this.startInstance(userId, instanceId);
+      rt = this.runtime.get(this.key(userId, instanceId));
+    }
+    if (!rt || !rt.vm || rt.status !== "running") {
+      throw withStatus(409, "Instance is not running");
+    }
+    if (!rt.vm.bootDisplay) {
+      throw withStatus(409, "Instance was started before desktop was enabled — restart the instance to initialize /dev/fb0");
+    }
+
+    rt.lastActivityMs = Date.now();
+    const frame = await rt.vm.readFrame();
+    if (frame && frame.width > 0 && frame.height > 0 && frame.data.byteLength >= frame.width * frame.height * 4) {
+      const png = encodeRgbaToPng(frame.data, frame.width, frame.height);
+      return { png, width: frame.width, height: frame.height };
+    }
+
+    // Freshly booted `desktop: true` VM before any guest client opens /dev/fb0:
+    // return an initialized dark RGBA frame matching the configured desktop size.
+    const { width, height } = parseDesktopSize(meta.desktopSize);
+    const blank = Buffer.alloc(width * height * 4);
+    for (let i = 3; i < blank.byteLength; i += 4) {
+      blank[i] = 255;
+    }
+    return { png: encodeRgbaToPng(blank, width, height), width, height };
+  }
+
+  async injectDesktopActions(
+    userId: string,
+    instanceId: string,
+    actions: DesktopAction[]
+  ): Promise<number> {
+    const withStatus = (status: number, message: string): Error => {
+      const err = new Error(message) as Error & { status: number };
+      err.status = status;
+      return err;
+    };
+
+    const meta = await this.storage.readMeta(userId, instanceId);
+    if (!meta) throw withStatus(404, "Instance not found");
+    if (meta.computeMode === "browser") {
+      throw withStatus(409, "Server desktop input injection is only available for Server-Compute instances");
+    }
+    if (!meta.desktop) {
+      throw withStatus(409, `Graphical desktop (/dev/fb0) is not enabled on instance "${meta.name}" — enable desktop: true first`);
+    }
+
+    const rt = this.runtime.get(this.key(userId, instanceId));
+    if (!rt || !rt.vm || rt.status !== "running") {
+      throw withStatus(409, "Instance is not running");
+    }
+    if (!rt.vm.evdev || !rt.vm.bootDisplay) {
+      throw withStatus(409, "Linux evdev input devices are unavailable — restart the instance with desktop: true");
+    }
+
+    rt.lastActivityMs = Date.now();
+    const displaySize = parseDesktopSize(meta.desktopSize);
+    return executeDesktopActionsOnEvdev(rt.vm.evdev, actions, displaySize);
+  }
+
   async execInInstance(
     userId: string,
     instanceId: string,
     command: string,
     args: string[] = [],
-    opts?: { autoStart?: boolean; timeoutMs?: number; cwd?: string }
+    opts?: {
+      autoStart?: boolean;
+      timeoutMs?: number;
+      cwd?: string;
+      argv?: string[];
+      env?: Record<string, string>;
+      onStdout?: (chunk: string) => void;
+      onStderr?: (chunk: string) => void;
+    }
   ): Promise<{
     stdout: string;
     stderr: string;
@@ -2687,18 +2780,30 @@ export class VmManager {
       throw new Error("Instance is not running");
     }
     rt.lastActivityMs = Date.now();
-    const secretEnv = this.buildRuntimeEnv(rt, await this.secrets.resolveEffectiveSecrets(userId, instanceId));
+    const baseEnv = this.buildRuntimeEnv(rt, await this.secrets.resolveEffectiveSecrets(userId, instanceId));
+    const mergedEnv: Record<string, string> = { ...baseEnv };
+    if (opts?.env && typeof opts.env === "object") {
+      for (const [k, v] of Object.entries(opts.env)) {
+        if (/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(k) && typeof v === "string" && !v.includes("\0")) {
+          mergedEnv[k] = v;
+        }
+      }
+    }
+
     const timeoutMs = Math.max(1000, Math.min(300_000, Math.floor(opts?.timeoutMs ?? 30_000)));
     const MAX_OUTPUT_CHARS = 1024 * 1024; // 1 MiB per stream
     const startedAt = Date.now();
 
-    let execCmd = command;
-    let execArgs = args;
+    const baseCmd = Array.isArray(opts?.argv) && opts.argv.length > 0 ? String(opts.argv[0]) : command;
+    const baseArgs = Array.isArray(opts?.argv) && opts.argv.length > 0 ? opts.argv.slice(1).map(String) : args;
+
+    let execCmd = baseCmd;
+    let execArgs = baseArgs;
     if (opts?.cwd) {
       // Run inside requested working directory via sh wrapper when cwd is provided
       const safeCwd = opts.cwd.replace(/'/g, "'\\''");
       execCmd = "/bin/sh";
-      execArgs = ["-c", `cd '${safeCwd}' && exec "$@"`, "--", command, ...args];
+      execArgs = ["-c", `cd '${safeCwd}' && exec "$@"`, "--", baseCmd, ...baseArgs];
     }
 
     let timer: NodeJS.Timeout | null = null;
@@ -2706,9 +2811,109 @@ export class VmManager {
       timer = setTimeout(() => resolve("__TIMEOUT__"), timeoutMs);
     });
 
+    if (opts?.onStdout || opts?.onStderr) {
+      const sub = await rt.vm.spawn(execCmd, execArgs, { pty: false, env: mergedEnv });
+      void sub.stdin.close().catch(() => {});
+
+      let stdout = "";
+      let stderr = "";
+      let truncated = false;
+
+      const appendChunk = (sink: "stdout" | "stderr", chunk: string, cb?: (c: string) => void): void => {
+        if (!chunk) return;
+        const currentLen = sink === "stdout" ? stdout.length : stderr.length;
+        const remaining = MAX_OUTPUT_CHARS - currentLen;
+        if (remaining <= 0) {
+          truncated = true;
+          return;
+        }
+        const slice = chunk.length > remaining ? chunk.slice(0, remaining) : chunk;
+        if (slice.length < chunk.length) {
+          truncated = true;
+        }
+        if (sink === "stdout") {
+          stdout += slice;
+        } else {
+          stderr += slice;
+        }
+        try {
+          cb?.(slice);
+        } catch {
+          // ignore callback errors so guest stream keeps draining
+        }
+      };
+
+      const pumpPipe = async (
+        stream: ReadableStream<Uint8Array>,
+        sink: "stdout" | "stderr",
+        cb?: (c: string) => void
+      ): Promise<void> => {
+        const reader = stream.getReader();
+        const decoder = new TextDecoder();
+        try {
+          while (true) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            if (!value || value.byteLength === 0) continue;
+            appendChunk(sink, decoder.decode(value, { stream: true }), cb);
+          }
+          const tail = decoder.decode();
+          if (tail) appendChunk(sink, tail, cb);
+        } catch {
+          // pipe terminated
+        } finally {
+          try {
+            reader.releaseLock();
+          } catch {
+            // ignore
+          }
+        }
+      };
+
+      const outPump = pumpPipe(sub.stdout, "stdout", opts.onStdout);
+      const errPump = pumpPipe(sub.stderr, "stderr", opts.onStderr);
+
+      try {
+        const raced = await Promise.race([
+          Promise.all([outPump, errPump, sub.ended]).then(([, , endInfo]) => endInfo),
+          timeoutPromise
+        ]);
+        const durationMs = Date.now() - startedAt;
+        if (raced === "__TIMEOUT__") {
+          try {
+            sub.kill("SIGKILL");
+          } catch {
+            // ignore
+          }
+          await sub.close().catch(() => {});
+          await Promise.race([Promise.allSettled([outPump, errPump]), new Promise((r) => setTimeout(r, 200))]);
+          const timeoutMsg = `Command timed out after ${timeoutMs}ms`;
+          return {
+            stdout,
+            stderr: stderr ? `${stderr}\n${timeoutMsg}` : timeoutMsg,
+            exitCode: 124,
+            durationMs,
+            timedOut: true,
+            truncated
+          };
+        }
+        const exitCode = raced.type === "exit" ? raced.code : sub.exitCode;
+        return {
+          stdout,
+          stderr,
+          exitCode,
+          durationMs,
+          timedOut: false,
+          truncated
+        };
+      } finally {
+        if (timer) clearTimeout(timer);
+      }
+    }
+
     try {
       const raced = await Promise.race([
-        rt.vm.exec(execCmd, execArgs, { env: secretEnv }),
+        rt.vm.exec(execCmd, execArgs, { env: mergedEnv }),
         timeoutPromise
       ]);
       const durationMs = Date.now() - startedAt;
