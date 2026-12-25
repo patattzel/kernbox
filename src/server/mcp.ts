@@ -511,7 +511,7 @@ export function createMcpHandler(deps: McpDeps) {
         },
         serverInfo: {
           name: "kernbox",
-          version: "0.18.0"
+          version: "0.18.1"
         },
         instructions:
           "Kernbox provides isolated personal Linux 7.x sandboxes (Alpine/Debian/BusyBox). Use kernbox_list_instances or kernbox_create_instance, then kernbox_exec, kernbox_screenshot, kernbox_desktop_input, kernbox_list_ports, kernbox_create_domain, kernbox_build_template, and kernbox_read_file/kernbox_write_file."

@@ -2,6 +2,15 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.18.1] - 2026-12-25
+
+### Fixed
+- **Stale Terminal Shell Output After Deleting or Switching Instances ([#11](https://github.com/patattzel/kernbox/pull/11))**:
+  - Dispose and clear `#xterm-host` immediately on instance deletion, stop, restart, clone, create, import, OS reset, and selection switch so a deleted instance's terminal output never reappears when starting a new instance.
+  - Reset xterm search decorations and screen buffer cleanly on disconnect without triggering `Viewport.syncScrollArea` errors on a disposed terminal.
+  - Automatically attach cleanly to a remaining running instance after deletion and defer `BrowserVmManager.start()` running-state rendering until the initial shell tab is spawned.
+  - Bumped Service Worker cache to `kernbox-shell-v40` and updated OpenAPI / MCP server versions to `0.18.1`.
+
 ## [0.18.0] - 2026-12-23
 
 ### Added
