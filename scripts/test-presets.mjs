@@ -68,7 +68,7 @@ try {
     }
     socket?.close();
     if (result.exitCode !== 0 || (socket && !relay)) {
-      console.log(await exec("ps -ef; tail -n 20 /tmp/xorg*.log /tmp/openbox.log /work/zeronet-log/debug.log 2>/dev/null"));
+      console.log(await exec("ps -ef; tail -n 20 /tmp/xorg*.log /tmp/openbox.log /tmp/xterm.log /tmp/tint2.log /work/zeronet-log/debug.log 2>/dev/null"));
       throw Error(JSON.stringify(result));
     }
     console.log("PASS", id, boot, result.stdout.slice(0, 180));

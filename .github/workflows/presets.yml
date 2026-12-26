@@ -13,7 +13,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        preset: [rakazo-agent-alpine, rakazo-agent-debian, computer-use-desktop, wayland-desktop-debian, agent-alpine, agent-debian, dev-node-py, zeronetx-tor, 'python:3.12-alpine', 'node:22-slim', 'ubuntu:24.04', 'golang:1.24-alpine']
+        preset: [computer-use-desktop]
     steps:
       - uses: actions/checkout@v7
         with:

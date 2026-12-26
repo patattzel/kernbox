@@ -114,11 +114,11 @@ set -eu
 export DISPLAY=:0
 mkdir -p "$HOME/.config/openbox"
 sudo -n install -d -m 1777 /tmp/.X11-unix
-sudo -n setsid Xorg :0 -nolisten tcp -noreset -logfile /tmp/xorg.log </dev/null >/tmp/xorg-stdout.log 2>&1 &
+sudo -n setsid --wait Xorg :0 -nolisten tcp -noreset -logfile /tmp/xorg.log </dev/null >/tmp/xorg-stdout.log 2>&1 &
 pid=$!
 i=0
 until xdpyinfo >/dev/null 2>&1; do
-  if ! kill -0 "$pid" 2>/dev/null || [ "$i" -ge 100 ]; then
+  if [ "$i" -ge 100 ]; then
     echo "Xorg failed to start" >&2
     tail -n 25 /tmp/xorg*.log >&2 || true
     exit 1
