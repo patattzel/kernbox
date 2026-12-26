@@ -18,11 +18,15 @@
 
 ---
 
-## Screenshots & Video Showcases
+## Kernbox v0.20.0 in action
 
-- **Desktop Video Showcase (22s, 1280×800 MP4):** [`docs/showcase.mp4`](docs/showcase.mp4)
-- **Custom Domains & ZeroNetX Blueprint Showcase (12s, 1280×760 MP4):** [`docs/showcase-domains.mp4`](docs/showcase-domains.mp4)
-- **Mobile PWA Video Showcase (14s, Termius-Style Portrait MP4):** [`docs/showcase-mobile.mp4`](docs/showcase-mobile.mp4)
+| Recording | Walkthrough | Duration |
+| --- | --- | --- |
+| [Desktop workspace](docs/showcase.mp4) | Start an Alpine web service, inspect `/work/serve.sh`, hibernate and verify the service after wake. | 26 s · 1366 × 864 |
+| [Domains and Blueprints](docs/showcase-domains.mp4) | Bind a private example alias to port 8080 and load the ZeroNetX + Tor preset. | 12 s · 1440 × 960 |
+| [Mobile terminal](docs/showcase-mobile.mp4) | Browse files, open the actions menu and inspect SSH setup. | 17 s · 390 × 844 |
+
+Recorded with a local demo account and a real Alpine VM. The mobile view uses Chromium device emulation.
 
 ### Multi-Instance Linux Playground, Live Terminal, `/shared` & `/work` Files
 
@@ -37,7 +41,7 @@
       <sub>Built-in Inline <code>/work</code> Code Editor (<code>Tab</code> indent, <code>Ctrl/Cmd+S</code> save)</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/screenshot-templates.png" alt="Kernbox Custom Templates & Blueprint Builder modal with reusable Alpine Agent Toolkit golden image" /><br/>
+      <img src="docs/screenshot-templates.png" alt="Kernbox OCI import with Python Alpine preset and Blueprint Builder" /><br/>
       <sub>Custom Templates, Blueprint Builder &amp; OCI <code>linux/arm64</code> Image Import</sub>
     </td>
   </tr>
@@ -48,7 +52,7 @@
 <table>
   <tr>
     <td width="34%" align="center">
-      <img src="docs/screenshot-mobile.png" alt="Kernbox Mobile PWA with Termius-style extra-keys bar" width="260" /><br/>
+      <img src="docs/screenshot-mobile.png" alt="Kernbox mobile terminal with extra keys and a live Alpine shell" width="260" /><br/>
       <sub>Installable Mobile PWA (iOS &amp; Android)</sub>
     </td>
     <td width="66%" align="center">

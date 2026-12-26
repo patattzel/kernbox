@@ -4,6 +4,10 @@ Kernbox runs first-class on **Cloudron** (using the dedicated root `Dockerfile`,
 
 ---
 
+::: tip Upgrading from v0.18.1 on Cloudron
+Keep your existing `/app/data` and `env.sh`. Cloudron OIDC stays active. Local accounts and automatic hibernation remain off by default. Existing desktop snapshots without a backend field restore with Framebuffer (`fbdev`). Before upgrading, make a backup and save any unsaved work in running VMs.
+:::
+
 ## 1. Install on Cloudron
 
 Kernbox is packaged as a standard Cloudron community app. It needs no root access, no host kernel tweaks, and configures **Cloudron OpenID Connect (SSO)** automatically on install (`LOCAL_AUTH_ENABLED=false` by default).

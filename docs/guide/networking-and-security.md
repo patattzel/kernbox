@@ -70,7 +70,7 @@ Never hardcode API keys inside `/work` scripts or `.env` files that might end up
 Open **🔑 Secrets** in the sidebar footer (for global secrets shared across all your VMs) or **⋯ → 🔑 Instance Secrets** (for overrides scoped to a single VM):
 
 ![Encrypted Secret Vault modal](../screenshot-secrets.png)
-<p class="kb-caption">Write-only AES-256-GCM Secret Vault with rotation, deletion, and bulk .env import.</p>
+<p class="kb-caption">Add a global secret by name or expand Bulk Import to enter several values. Saved values remain hidden.</p>
 
 - **Write-only UI**: Once saved, secret values can never be read back from the UI or REST API (you can only rotate or delete them).
 - **RAM-only injection**: Kernbox injects your secrets solely into memory inside running VMs:

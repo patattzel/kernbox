@@ -72,32 +72,32 @@ const showcaseTabs = [
     label: 'Desktop Workspace',
     src: showcaseVideo,
     poster: posterDesktop,
-    duration: '0:21',
-    caption: 'Multi-tab terminal, /work inline editor, auto-detected ports (:8080), in-guest kernbox CLI, and reusable Blueprint templates.'
+    duration: '0:26',
+    caption: 'Start an HTTP server on port 8080, inspect serve.sh in the /work editor, then hibernate and wake the VM. The same server answers the second request.'
   },
   {
     id: 'domains',
-    label: 'Custom Domains & ZeroNetX (v0.17)',
+    label: 'Domains & Blueprints',
     src: domainsVideo,
     poster: posterDomains,
     duration: '0:12',
-    caption: 'Auto-detected Cloudron aliases (CLOUDRON_ALIAS_DOMAINS), 1-click custom domain binding, and the built-in ZeroNetX + Tor (Debian) Blueprint preset.'
+    caption: 'Bind lab.example.org privately to port 8080, then load the ZeroNetX + Tor preset in the Blueprint Builder.'
   },
   {
     id: 'mobile',
-    label: 'Mobile PWA',
+    label: 'Mobile terminal',
     src: mobileVideo,
     poster: posterMobile,
-    duration: '0:14',
+    duration: '0:17',
     compact: true,
-    caption: 'Termius-style mobile PWA with sticky extra-keys bar (ESC, TAB, CTRL, ALT, Snippets) and persistent terminal scrollback replay.'
+    caption: 'Inspect /work from the mobile terminal, open the file drawer and find Hibernate and SSH in the actions menu.'
   }
 ]
 </script>
 
 ## See Kernbox in Action
 
-Switch between the three short clips below to see Kernbox running inside a standard, unprivileged Cloudron app (and identically via Standalone Docker) — on desktop, with custom alias domains, and on mobile.
+These recordings show Kernbox v0.20.0 with a local demo account and a live Alpine VM. The mobile clip uses a 390 × 844 browser viewport. The example domain is a private route in the demo environment.
 
 <DemoTabs :items="showcaseTabs" />
 

@@ -46,8 +46,8 @@ Open **📦 Templates & Blueprints** in the sidebar footer and expand **🔨 Bui
 Blueprint builds run in a temporary build VM (`1024 MiB` RAM by default for Debian recipes, `512 MiB` for Alpine) with a default timeout of **20 minutes** (configurable up to 60 minutes via `BLUEPRINT_BUILD_TIMEOUT_MINUTES` in `/app/data/env.sh` or `.env`). Live build logs automatically pause auto-scroll when you scroll up or select text (with **📋 Copy** and **↓ Jump to bottom** controls), and if a build ever times out, the temporary build VM is automatically stopped and cleaned up.
 :::
 
-![Templates & Blueprint Builder modal](../screenshot-templates.png)
-<p class="kb-caption">Saved templates (with Use, Update Preset, Edit, Rebuild, and Shared/Private toggles) alongside the declarative Blueprint Builder and OCI importer.</p>
+![OCI image import with the python:3.12-alpine preset and Blueprint Builder](../screenshot-templates.png)
+<p class="kb-caption">Select the Python preset to fill the OCI image reference. Check the ARM64 image, startup command and disk size before importing.</p>
 
 ![ZeroNetX + Tor Blueprint preset](../screenshot-zeronet.png)
 <p class="kb-caption">Selecting the built-in ZeroNetX + Tor (Debian) preset fills in the Debian 13 setup recipe and default startup command automatically.</p>
