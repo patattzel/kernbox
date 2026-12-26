@@ -3,7 +3,7 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
     openapi: "3.1.0",
     info: {
       title: "Kernbox API",
-      version: "0.20.8",
+      version: "0.21.0",
       description:
         "Self-hosted Linux playground & remote dev sandbox API powered by unkernel (Cloudron & Standalone Docker). Includes SSH-over-WebSocket (VS Code/Cursor Remote-SSH), OCI linux/arm64 image import, Wayland (wland) multi-window desktops, Scale-to-Zero Auto-Hibernate, and MCP 2026. Authenticate using `Authorization: Bearer kbx_...` Personal Access Tokens or MCP OAuth 2.1 tokens (`kbo_...` on `/mcp`). Path parameter `{id}` accepts either the full instance ID (e.g. `devbox-1a2b3c4d`) or a unique instance name (e.g. `devbox`)."
     },

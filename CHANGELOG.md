@@ -2,6 +2,14 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.21.0] - 2026-12-26
+
+### Added
+
+- Open an HTTPS Git repository in a server VM from the web interface, REST API or MCP using `kernbox_open_repo`. The checkout persists in `/work`.
+- Discover Dev Container settings. Import the ARM64 image and enable repository environment and lifecycle commands separately for trusted projects. Both options are off by default.
+- Run Kernbox with the standalone CLI. Add systemd and Proxmox LXC installers and a single-replica Helm chart for self-hosting.
+
 ## [0.20.8] - 2026-12-26
 
 ### Fixed
