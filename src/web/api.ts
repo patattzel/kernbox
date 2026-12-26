@@ -355,6 +355,26 @@ export interface TemplateBuildJob {
   log: string;
 }
 
+export interface WorkspaceImportJob {
+  id: string;
+  ownerId: string;
+  repoUrl: string;
+  branch?: string;
+  name: string;
+  status: "running" | "succeeded" | "failed";
+  startedAt: string;
+  finishedAt?: string;
+  instanceId?: string;
+  templateId?: string;
+  distro?: DistroId;
+  ociImage?: string;
+  devcontainerPath?: string;
+  forwardPorts: number[];
+  vscodeExtensions: string[];
+  error?: string;
+  log: string;
+}
+
 export interface SshInfoResponse {
   instanceId: string;
   instanceName: string;
@@ -543,6 +563,28 @@ export const api = {
     }),
   deleteTemplate: (id: string) =>
     requestJson<{ ok: boolean }>(`/api/templates/${encodeURIComponent(id)}`, { method: "DELETE" }),
+
+  importGitWorkspace: (payload: {
+    repoUrl: string;
+    branch?: string;
+    token?: string;
+    name?: string;
+    distro?: DistroId;
+    useDevcontainerImage?: boolean;
+    runPostCreate?: boolean;
+    memoryMiB?: number;
+    cpus?: number;
+    diskSizeGiB?: number;
+    autoHibernate?: boolean;
+    autoStart?: boolean;
+  }) =>
+    requestJson<{ job: WorkspaceImportJob }>("/api/workspaces/import-git", {
+      method: "POST",
+      body: JSON.stringify(payload)
+    }),
+  listWorkspaceImports: () => requestJson<{ jobs: WorkspaceImportJob[] }>("/api/workspaces/imports"),
+  getWorkspaceImport: (jobId: string) =>
+    requestJson<{ job: WorkspaceImportJob }>(`/api/workspaces/imports/${encodeURIComponent(jobId)}`),
 
   listInstances: () => requestJson<{ instances: InstanceView[] }>("/api/instances"),
   migrateInstances: (opts?: {

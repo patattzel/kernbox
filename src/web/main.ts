@@ -30,7 +30,8 @@ import {
   type TemplateView,
   type TokenScope,
   type UserLimits,
-  type WorkFileEntry
+  type WorkFileEntry,
+  type WorkspaceImportJob
 } from "./api";
 import { STARTER_BLUEPRINT_PRESETS as BLUEPRINT_PRESETS } from "../server/blueprints";
 import { revision } from "./work-sync";
@@ -301,8 +302,10 @@ interface AppState {
     | "paste"
     | "copy"
     | "migrate"
-    | "ssh";
+    | "ssh"
+    | "git-import";
   sshInfo: SshInfoResponse | null;
+  activeWorkspaceImport: WorkspaceImportJob | null;
   userSecrets: SecretSummary[];
   instanceSecrets: EffectiveSecretSummary[];
   instanceShares: PublicShare[];
@@ -353,6 +356,7 @@ const state: AppState = {
   installPrompt: null,
   modal: null,
   sshInfo: null,
+  activeWorkspaceImport: null,
   userSecrets: [],
   instanceSecrets: [],
   instanceShares: [],
@@ -5566,6 +5570,193 @@ function renderModal(): void {
         btn.textContent = "🔧 Install & Start sshd";
       }
     });
+  } else if (state.modal === "git-import") {
+    const job = state.activeWorkspaceImport;
+    const isRunning = job?.status === "running";
+    const statusBadge = job
+      ? job.status === "succeeded"
+        ? `<span class="badge-chip" style="color:var(--green);border-color:var(--green);">✓ Ready</span>`
+        : job.status === "failed"
+          ? `<span class="badge-chip" style="color:var(--red);border-color:var(--red);">✕ Failed</span>`
+          : `<span class="badge-chip" style="color:var(--accent);">⏳ Importing…</span>`
+      : "";
+    layer.innerHTML = `
+      <div class="modal-backdrop" id="modal-backdrop">
+        <div class="modal modal-wide">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
+            <h3 style="margin:0;">📂 Open Git Repository / Devcontainer</h3>
+            ${statusBadge}
+          </div>
+          <p class="modal-desc">
+            Clone any HTTPS Git repository (or <code>github:owner/repo</code>) straight into an isolated Server-VM.
+            Only enable images or setup for repositories you trust. Code running in this VM can read your VM secrets.
+          </p>
+          <form id="git-import-form">
+            <div class="form-group">
+              <label for="gi-repo">Git Repository URL or <code>github:owner/repo</code></label>
+              <input id="gi-repo" type="text" required placeholder="https://github.com/owner/repo" value="${escapeHtml(job?.repoUrl || "")}" ${isRunning ? "disabled" : ""} />
+            </div>
+            <div class="form-row">
+              <div class="form-group">
+                <label for="gi-name">Workspace Name (optional)</label>
+                <input id="gi-name" type="text" placeholder="Auto from repo name" value="${escapeHtml(job?.name || "")}" ${isRunning ? "disabled" : ""} />
+              </div>
+              <div class="form-group">
+                <label for="gi-branch">Branch / Tag (optional)</label>
+                <input id="gi-branch" type="text" placeholder="Default branch" value="${escapeHtml(job?.branch || "")}" ${isRunning ? "disabled" : ""} />
+              </div>
+            </div>
+            <div class="form-row">
+              <div class="form-group">
+                <label for="gi-distro">Fallback Base Distro</label>
+                <select id="gi-distro" ${isRunning ? "disabled" : ""}>
+                  <option value="debian" selected>Debian 13 (recommended)</option>
+                  <option value="alpine">Alpine Linux (lightweight)</option>
+                </select>
+              </div>
+              <div class="form-group">
+                <label for="gi-token">Private Repo Token (optional, never saved)</label>
+                <input id="gi-token" type="password" autocomplete="off" placeholder="ghp_... / glpat-..." ${isRunning ? "disabled" : ""} />
+              </div>
+            </div>
+            <div style="display:flex;flex-wrap:wrap;gap:14px;margin:8px 0 12px;">
+              <label class="checkbox-label"><input type="checkbox" id="gi-use-oci" ${isRunning ? "disabled" : ""} /> Auto-import <code>devcontainer.json</code> OCI image (<code>linux/arm64</code>)</label>
+              <label class="checkbox-label"><input type="checkbox" id="gi-post-create" ${isRunning ? "disabled" : ""} /> Apply repository environment and run <code>postCreateCommand</code> and <code>postStartCommand</code></label>
+              <label class="checkbox-label"><input type="checkbox" id="gi-hibernate" ${state.limits?.defaultAutoHibernate ? "checked" : ""} ${isRunning ? "disabled" : ""} /> Enable Scale-to-Zero Auto-Hibernate</label>
+            </div>
+            ${
+              job
+                ? `
+                  <div class="build-log-box" style="margin-bottom:12px;">
+                    <div class="build-log-head">
+                      <span>${escapeHtml(job.devcontainerPath ? `Devcontainer: ${job.devcontainerPath}` : "Workspace Import Log")}${job.ociImage ? ` · 🐳 ${escapeHtml(job.ociImage)}` : ""}${job.forwardPorts.length > 0 ? ` · Ports: ${job.forwardPorts.join(", ")}` : ""}</span>
+                      ${job.status !== "running" ? `<button type="button" class="btn btn-sm" id="gi-clear-job">Clear</button>` : ""}
+                    </div>
+                    <pre class="build-log-pre" id="gi-log-pre">${escapeHtml(job.log)}</pre>
+                  </div>
+                `
+                : ""
+            }
+            <div class="modal-actions">
+              <button type="button" class="btn" id="modal-cancel">Close</button>
+              ${
+                job?.status !== "running" && job?.instanceId
+                  ? `
+                    <button type="button" class="btn" id="gi-open-ssh">💻 Setup SSH / VS Code</button>
+                    <button type="button" class="btn btn-primary" id="gi-open-workspace">Open Workspace →</button>
+                  `
+                  : `<button type="submit" class="btn btn-primary" id="gi-submit" ${isRunning ? "disabled" : ""}>${isRunning ? "Provisioning…" : "🚀 Clone & Boot Workspace"}</button>`
+              }
+            </div>
+          </form>
+        </div>
+      </div>
+    `;
+    document.getElementById("modal-backdrop")?.addEventListener("click", (e) => {
+      if (e.target === e.currentTarget) {
+        state.modal = null;
+        renderModal();
+      }
+    });
+    document.getElementById("modal-cancel")?.addEventListener("click", () => {
+      state.modal = null;
+      renderModal();
+    });
+    const logPre = document.getElementById("gi-log-pre");
+    if (logPre) logPre.scrollTop = logPre.scrollHeight;
+
+    document.getElementById("gi-clear-job")?.addEventListener("click", () => {
+      state.activeWorkspaceImport = null;
+      renderModal();
+    });
+    document.getElementById("gi-open-workspace")?.addEventListener("click", async () => {
+      const targetId = state.activeWorkspaceImport?.instanceId;
+      state.modal = null;
+      renderModal();
+      await refreshInstances(false);
+      if (targetId) {
+        await selectInstance(targetId);
+      }
+    });
+    document.getElementById("gi-open-ssh")?.addEventListener("click", async () => {
+      const targetId = state.activeWorkspaceImport?.instanceId;
+      await refreshInstances(false);
+      if (targetId) {
+        await selectInstance(targetId);
+        await openSshModal(targetId);
+      }
+    });
+
+    if (job?.status === "running") {
+      const pollId = job.id;
+      const form = document.getElementById("git-import-form");
+      const poll = async () => {
+        if (!form?.isConnected || state.modal !== "git-import" || state.activeWorkspaceImport?.id !== pollId) return;
+        try {
+          const { job: latest } = await api.getWorkspaceImport(pollId);
+          if (!form.isConnected || state.activeWorkspaceImport?.id !== pollId) return;
+          state.activeWorkspaceImport = latest;
+          if (latest.status !== "running") {
+            await refreshInstances(false);
+          }
+          if (state.modal === "git-import") {
+            renderModal();
+          }
+        } catch (err) {
+          if (!form.isConnected) return;
+          if (err instanceof Error && err.message === "Workspace import job not found") {
+            state.activeWorkspaceImport = null;
+            toast("Import status expired. Check your instances before retrying.", "error");
+            renderModal();
+            return;
+          }
+          window.setTimeout(poll, 2500);
+        }
+      };
+      window.setTimeout(poll, 900);
+    }
+
+    document.getElementById("git-import-form")!.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const repoUrl = (document.getElementById("gi-repo") as HTMLInputElement).value.trim();
+      if (!repoUrl) {
+        toast("Enter an HTTPS Git repository URL or github:owner/repo", "error");
+        return;
+      }
+      const name = (document.getElementById("gi-name") as HTMLInputElement).value.trim() || undefined;
+      const branch = (document.getElementById("gi-branch") as HTMLInputElement).value.trim() || undefined;
+      const distro = (document.getElementById("gi-distro") as HTMLSelectElement).value as DistroId;
+      const token = (document.getElementById("gi-token") as HTMLInputElement).value.trim() || undefined;
+      const useDevcontainerImage = (document.getElementById("gi-use-oci") as HTMLInputElement).checked;
+      const runPostCreate = (document.getElementById("gi-post-create") as HTMLInputElement).checked;
+      const autoHibernate = (document.getElementById("gi-hibernate") as HTMLInputElement).checked;
+      const submitBtn = document.getElementById("gi-submit") as HTMLButtonElement | null;
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = "Starting…";
+      }
+      try {
+        const { job: started } = await api.importGitWorkspace({
+          repoUrl,
+          name,
+          branch,
+          distro,
+          token,
+          useDevcontainerImage,
+          runPostCreate,
+          autoHibernate,
+          autoStart: true
+        });
+        state.activeWorkspaceImport = started;
+        if (state.modal === "git-import") renderModal();
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), "error");
+        if (submitBtn) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = "🚀 Clone & Boot Workspace";
+        }
+      }
+    });
   } else if (state.modal === "mobile-actions" && inst) {
     const isRunning = inst.status === "running";
     layer.innerHTML = `
@@ -6385,6 +6576,10 @@ function renderApp(connectIfRunning: boolean): void {
         <span>📦 Templates &amp; Blueprints</span>
         ${tplCountBadge}
       </button>
+      <button class="sidebar-tool-btn sidebar-tool-full" id="btn-git-import" title="Open a Git Repository / devcontainer.json Workspace">
+        <span>📂 Open Git Repo / Devcontainer</span>
+        <span class="sidebar-tool-count">${state.activeWorkspaceImport?.status === "running" ? "Cloning…" : "Git"}</span>
+      </button>
       <button class="sidebar-tool-btn" id="btn-user-secrets" title="Encrypted Secret Vault">🔑 Secrets</button>
       <button class="sidebar-tool-btn" id="btn-api-tokens" title="REST API Tokens &amp; MCP">🔌 API &amp; MCP</button>
     </div>
@@ -6402,6 +6597,19 @@ function renderApp(connectIfRunning: boolean): void {
     setSidebarOpen(false);
     await refreshTemplates();
     state.modal = "templates";
+    renderModal();
+  });
+  document.getElementById("btn-git-import")!.addEventListener("click", async () => {
+    setSidebarOpen(false);
+    try {
+      const { jobs } = await api.listWorkspaceImports();
+      if (jobs[0] && (!state.activeWorkspaceImport || jobs[0].status === "running")) {
+        state.activeWorkspaceImport = jobs[0];
+      }
+    } catch {
+      // ignore
+    }
+    state.modal = "git-import";
     renderModal();
   });
   document.getElementById("btn-api-tokens")!.addEventListener("click", async () => {

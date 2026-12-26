@@ -332,6 +332,26 @@ export interface TemplateBuildJob {
   log: string;
 }
 
+export interface WorkspaceImportJob {
+  id: string;
+  ownerId: string;
+  repoUrl: string;
+  branch?: string;
+  name: string;
+  status: "running" | "succeeded" | "failed";
+  startedAt: string;
+  finishedAt?: string;
+  instanceId?: string;
+  templateId?: string;
+  distro?: DistroId;
+  ociImage?: string;
+  devcontainerPath?: string;
+  forwardPorts: number[];
+  vscodeExtensions: string[];
+  error?: string;
+  log: string;
+}
+
 export type DesktopPointerSubAction = "move" | "click" | "double_click" | "doubleClick" | "down" | "up" | "drag";
 
 export type DesktopAction =

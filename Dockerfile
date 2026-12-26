@@ -21,8 +21,8 @@ RUN set -eux; \
     fi; \
     export PATH="/usr/local/node-24/bin:${PATH}"; \
     node -v; \
-    if ! command -v resize2fs >/dev/null 2>&1 || ! command -v e2fsck >/dev/null 2>&1; then \
-      apt-get update && apt-get install -y --no-install-recommends e2fsprogs && rm -rf /var/lib/apt/lists/*; \
+    if ! command -v resize2fs >/dev/null 2>&1 || ! command -v e2fsck >/dev/null 2>&1 || ! command -v git >/dev/null 2>&1; then \
+      apt-get update && apt-get install -y --no-install-recommends e2fsprogs git && rm -rf /var/lib/apt/lists/*; \
     fi
 
 ENV PATH="/usr/local/node-24/bin:${PATH}" \

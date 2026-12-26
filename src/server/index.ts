@@ -949,6 +949,87 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     res.json({ job });
   });
 
+  // Open a Git repository (with optional .devcontainer/devcontainer.json) directly as a ready-to-code Server-VM workspace
+  api.post("/workspaces/import-git", auth.requireScope("full"), async (req: AuthenticatedRequest, res) => {
+    try {
+      const repoUrl = typeof req.body?.repoUrl === "string" ? req.body.repoUrl.trim() : "";
+      if (!repoUrl) {
+        res.status(400).json({ error: "repoUrl is required (e.g. https://github.com/owner/repo or github:owner/repo)" });
+        return;
+      }
+      const branch = typeof req.body?.branch === "string" ? req.body.branch : undefined;
+      const token = typeof req.body?.token === "string" ? req.body.token : undefined;
+      const name = typeof req.body?.name === "string" ? req.body.name : undefined;
+      const distro =
+        req.body?.distro === "alpine" || req.body?.distro === "debian" || req.body?.distro === "base"
+          ? req.body.distro
+          : undefined;
+      const useDevcontainerImage = req.body?.useDevcontainerImage === true;
+      const strictDevcontainerImage = req.body?.strictDevcontainerImage === true;
+      const runPostCreate = req.body?.runPostCreate === true;
+      const memoryMiB = typeof req.body?.memoryMiB === "number" ? req.body.memoryMiB : undefined;
+      const cpus = typeof req.body?.cpus === "number" ? req.body.cpus : undefined;
+      const diskSizeGiB = typeof req.body?.diskSizeGiB === "number" ? req.body.diskSizeGiB : undefined;
+      const desktop = req.body?.desktop === true;
+      const desktopSize =
+        req.body?.desktopSize === "800x600" || req.body?.desktopSize === "1024x640" || req.body?.desktopSize === "1280x720"
+          ? req.body.desktopSize
+          : undefined;
+      const desktopBackend =
+        req.body?.desktopBackend === "wayland" || req.body?.desktopBackend === "fbdev"
+          ? req.body.desktopBackend
+          : undefined;
+      const network = req.body?.network !== false;
+      const autoHibernate = typeof req.body?.autoHibernate === "boolean" ? req.body.autoHibernate : undefined;
+      const startupCommand = typeof req.body?.startupCommand === "string" ? req.body.startupCommand : undefined;
+      const autoStart = req.body?.autoStart !== false;
+      const allowInsecureHttp = req.body?.allowInsecureHttp === true && config.allowPrivateNetwork;
+
+      const job = await vmManager.startGitWorkspaceImport(
+        req.user!.id,
+        req.user!.name || req.user!.username || req.user!.id,
+        {
+          repoUrl,
+          branch,
+          token,
+          name,
+          distro,
+          useDevcontainerImage,
+          strictDevcontainerImage,
+          runPostCreate,
+          allowInsecureHttp,
+          memoryMiB,
+          cpus,
+          diskSizeGiB,
+          desktop,
+          desktopSize,
+          desktopBackend,
+          network,
+          autoHibernate,
+          startupCommand,
+          autoStart
+        }
+      );
+      res.status(202).json({ job });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.get("/workspaces/imports", auth.requireScope("full"), (req: AuthenticatedRequest, res) => {
+    res.json({ jobs: vmManager.listWorkspaceImports(req.user!.id) });
+  });
+
+  api.get("/workspaces/imports/:jobId", auth.requireScope("full"), (req: AuthenticatedRequest, res) => {
+    const jobId = paramStr(req.params.jobId);
+    const job = vmManager.getWorkspaceImport(req.user!.id, jobId);
+    if (!job) {
+      res.status(404).json({ error: "Workspace import job not found" });
+      return;
+    }
+    res.json({ job });
+  });
+
   api.post("/templates/:id/rebuild", auth.requireScope("full"), async (req: AuthenticatedRequest, res) => {
     try {
       const id = paramStr(req.params.id);

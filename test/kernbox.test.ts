@@ -2178,7 +2178,7 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
 
     const toolsList = await mcpPost("tools/list");
     const toolNames = ((toolsList.result.tools as Array<{ name: string }>) || []).map((t) => t.name);
-    assert.equal(toolNames.length, 30, `Expected 30 MCP tools, got ${toolNames.length}: ${toolNames.join(", ")}`);
+    assert.equal(toolNames.length, 31, `Expected 31 MCP tools, got ${toolNames.length}: ${toolNames.join(", ")}`);
     assert.ok(toolNames.includes("kernbox_resize_disk"));
     assert.ok(toolNames.includes("kernbox_build_template"));
     assert.ok(toolNames.includes("kernbox_rebuild_template"));
@@ -2191,6 +2191,7 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
     assert.ok(toolNames.includes("kernbox_hibernate_instance"));
     assert.ok(toolNames.includes("kernbox_setup_ssh"));
     assert.ok(toolNames.includes("kernbox_import_oci_image"));
+    assert.ok(toolNames.includes("kernbox_open_repo"));
 
     const callMcp = async (name: string, args: Record<string, unknown>) => {
       const resp = await mcpPost("tools/call", { name, arguments: args });

@@ -67,6 +67,7 @@ const LONG_RUNNING_TOOLS = new Set([
   "kernbox_build_template",
   "kernbox_rebuild_template",
   "kernbox_import_oci_image",
+  "kernbox_open_repo",
   "kernbox_setup_ssh",
   "kernbox_exec",
   "kernbox_create_snapshot",
@@ -593,6 +594,46 @@ const MCP_TOOLS: McpToolDef[] = [
         username: { type: "string", description: "Optional registry username for private images" },
         password: { type: "string", description: "Optional registry password or access token for private images" },
         wait: { type: "boolean", default: true, description: "Wait for the OCI import job to finish (default true)" }
+      }
+    }
+  },
+  {
+    name: "kernbox_open_repo",
+    description:
+      "Clone an HTTPS Git repository into /work and boot a Server-VM. Enable images and lifecycle scripts only with explicit user consent for trusted repositories.",
+    requiredScope: "full",
+    inputSchema: {
+      type: "object",
+      required: ["repoUrl"],
+      properties: {
+        repoUrl: {
+          type: "string",
+          description: "HTTPS Git URL (e.g. 'https://github.com/owner/repo') or shorthand 'github:owner/repo'"
+        },
+        branch: { type: "string", description: "Optional Git branch or tag" },
+        token: { type: "string", description: "Optional Git HTTPS access token for private repositories (never stored)" },
+        name: { type: "string", description: "Optional workspace instance name override" },
+        distro: {
+          type: "string",
+          enum: ["alpine", "debian", "base"],
+          default: "debian",
+          description: "Fallback base distro if repo has no devcontainer.json OCI image"
+        },
+        useDevcontainerImage: {
+          type: "boolean",
+          default: false,
+          description: "Import a trusted repository's linux/arm64 image or reuse your cached template"
+        },
+        runPostCreate: {
+          type: "boolean",
+          default: false,
+          description: "Trust repository environment, postCreateCommand and postStartCommand. Commands can read VM secrets."
+        },
+        autoHibernate: { type: "boolean", description: "Enable scale-to-zero auto-hibernate on idle" },
+        memoryMiB: { type: "integer", description: "Guest RAM in MiB" },
+        cpus: { type: "integer", description: "vCPU count (1-4)" },
+        diskSizeGiB: { type: "integer", description: "Sparse ext4 overlay disk size in GiB" },
+        wait: { type: "boolean", default: true, description: "Wait for workspace provisioning to finish (default true)" }
       }
     }
   }
@@ -1378,6 +1419,31 @@ async function executeMcpTool(
     const job = wait ? await vmManager.waitForTemplateBuild(userId, started.id) : started;
     const template = job.templateId ? await vmManager.getTemplate(userId, job.templateId) : null;
     return JSON.stringify({ job, template }, null, 2);
+  }
+
+  if (toolName === "kernbox_open_repo") {
+    const repoUrl = typeof args.repoUrl === "string" ? args.repoUrl.trim() : "";
+    if (!repoUrl) throw new Error("repoUrl is required (e.g. 'https://github.com/owner/repo' or 'github:owner/repo')");
+    const ownerName = req.user?.name || req.user?.username || userId;
+    const started = await vmManager.startGitWorkspaceImport(userId, ownerName, {
+      repoUrl,
+      branch: typeof args.branch === "string" ? args.branch : undefined,
+      token: typeof args.token === "string" ? args.token : undefined,
+      name: typeof args.name === "string" ? args.name : undefined,
+      distro:
+        args.distro === "alpine" || args.distro === "debian" || args.distro === "base" ? args.distro : undefined,
+      useDevcontainerImage: args.useDevcontainerImage === true,
+      runPostCreate: args.runPostCreate === true,
+      autoHibernate: typeof args.autoHibernate === "boolean" ? args.autoHibernate : undefined,
+      memoryMiB: typeof args.memoryMiB === "number" ? args.memoryMiB : undefined,
+      cpus: typeof args.cpus === "number" ? args.cpus : undefined,
+      diskSizeGiB: typeof args.diskSizeGiB === "number" ? args.diskSizeGiB : undefined,
+      allowInsecureHttp: args.allowInsecureHttp === true && config.allowPrivateNetwork
+    });
+    const wait = args.wait !== false;
+    const job = wait ? await vmManager.waitForWorkspaceImport(userId, started.id) : started;
+    const instance = job.instanceId ? await vmManager.getView(userId, job.instanceId) : null;
+    return JSON.stringify({ job, instance }, null, 2);
   }
 
   if (toolName === "kernbox_list_domains") {

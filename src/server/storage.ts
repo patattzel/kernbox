@@ -365,7 +365,7 @@ export class InstanceStorage {
     startupCommand?: string;
     tailscale?: Partial<InstanceTailscaleConfig>;
     netbird?: Partial<InstanceNetBirdConfig>;
-  }): Promise<InstanceMeta> {
+  }, workspace?: { repoDir: string; setup?: { envScript: string; command?: string } }): Promise<InstanceMeta> {
     const now = new Date().toISOString();
     const id = generateInstanceId(params.name);
     const desktop = Boolean(params.desktop);
@@ -415,6 +415,15 @@ export class InstanceStorage {
       updatedAt: now,
       lastStartedAt: null
     };
+    if (workspace) {
+      // Install the checkout before publishing meta.json to concurrent readers.
+      const paths = this.instancePaths(meta.userId, meta.id);
+      await fsp.mkdir(paths.dir, { recursive: true });
+      await fsp.rename(workspace.repoDir, paths.workDir);
+      if (workspace.setup) {
+        await fsp.writeFile(path.join(paths.dir, "devcontainer-setup.json"), JSON.stringify(workspace.setup), { flag: "wx", mode: 0o600 });
+      }
+    }
     await this.writeMeta(meta);
     return meta;
   }
