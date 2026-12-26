@@ -25,14 +25,14 @@ Need a quick Debian box to test a Python script, build a Go tool, or develop rem
 - Pick your RAM, vCPUs (SMP multi-core), sparse OS disk size (`4 GiB` – `32 GiB+`, expandable later without losing data), and compressed `zram` swap.
 - Connect **VS Code or Cursor Remote-SSH** (or standard `ssh` / local port forwarding) right over HTTPS WebSockets using the zero-dependency **`kernbox-ssh`** CLI (`GET /cli/kernbox-ssh`) and 1-click **💻 SSH** key-only OpenSSH setup — even waking hibernated VMs transparently.
 - Enable **Auto-Hibernate (Scale-to-Zero)** so idle Server-VMs drop clean page caches into a live RAM checkpoint and release **100% of guest RAM (0 B in use)** without duplicating `kwdata.img` — then wake transparently in ~1 second with running processes and `/tmp` intact on the next HTTP, WebSocket, SSH, MCP, terminal, or mesh request.
-- Drop files into `/work` via drag-and-drop or edit them right in the browser with the built-in code editor (`Ctrl/Cmd+S`). Everything in `/work` lives in `/app/data` (Cloudron) or `/data` (Docker) and is backed up automatically.
+- Drop files into `/work` via drag-and-drop or edit them right in the browser with the built-in code editor (`Ctrl/Cmd+S`). Server files live in `/app/data` on Cloudron or `/data` in Docker. Cloudron includes them in its backups. On standalone Docker, back up the data volume separately.
 - Start a server on any port (say `8080`) — Kernbox automatically detects it via `/proc/net/tcp` and pops a **`🌐 :8080`** preview chip right into your topbar.
 
 <DemoVideo
   :src="showcaseVideo"
   :poster="posterDesktop"
-  duration="0:21"
-  caption="Desktop walkthrough: multi-tab terminal, /work inline editor, auto-detected port :8080, in-guest kernbox CLI, and Blueprint templates."
+  duration="0:26"
+  caption="Start an HTTP server on port 8080, inspect serve.sh in the /work editor, then hibernate and wake the VM. The same server answers the second request."
 />
 
 ---
@@ -52,7 +52,7 @@ With Kernbox's Cloudron `multiDomain: true` support (and `ALIAS_DOMAINS` on Stan
   :src="domainsVideo"
   :poster="posterDomains"
   duration="0:12"
-  caption="v0.17.0 walkthrough: auto-detected Cloudron aliases, 1-click domain binding, and the built-in ZeroNetX + Tor (Debian) Blueprint preset."
+  caption="Bind lab.example.org privately to port 8080, then load the ZeroNetX + Tor preset in the Blueprint Builder."
 />
 
 👉 See the full walkthrough in [Custom Domains & Port Previews](./custom-domains) or jump to [Recipes & Examples](./recipes).
@@ -68,7 +68,7 @@ Open **📦 Templates & Blueprints** in the sidebar and choose:
 - **🔨 Build from a recipe**: Write a short `/bin/sh -e` setup script (or click one of the **8 built-in presets**, including **🪟 Wayland Desktop (Debian + wland)**, **🖥️ Computer-Use Desktop (Debian)**, **🚀 Rakazo Agent Sandbox (Alpine & Debian)**, **🤖 Agent Toolkit**, and **🧅 ZeroNetX + Tor**) and watch live build logs as Kernbox compiles a reusable sparse golden image.
 - **📦 Save an existing VM**: Configure a VM interactively, then click **⋯ → 📦 Save as Template**. Secrets and VPN keys are **never** copied into templates.
 
-![Templates & Blueprint Builder modal](../screenshot-templates.png)
+![OCI image import with the python:3.12-alpine preset and Blueprint Builder](../screenshot-templates.png)
 <p class="kb-caption">Click any screenshot in the docs to zoom in. Build reusable golden images from shell recipes, import linux/arm64 OCI images, or save an existing VM.</p>
 
 👉 Read more in [Templates, Blueprints & OCI Import](./templates-and-blueprints).
@@ -119,7 +119,7 @@ And whenever you don't want a heavy build, experiment, or desktop session using 
 <DemoVideo
   :src="mobileVideo"
   :poster="posterMobile"
-  duration="0:14"
+  duration="0:17"
   compact
-  caption="Kernbox installed as a mobile PWA with sticky extra-keys bar, slide-over instance drawer, and persistent terminal replay."
+  caption="Inspect /work from the mobile terminal, open the file drawer and find Hibernate and SSH in the actions menu."
 />

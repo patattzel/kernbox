@@ -3228,3 +3228,28 @@ textarea.input {
 #new-summary { flex: 1 1 220px; color: var(--text-secondary); font-size: 12px; }
 #ma-reset { margin-top: 12px; color: var(--amber); }
 #modal-layer:has(#oci-import-details[open]) #tpl-save-current { display: none; }
+
+#desktop-options:not([hidden]) {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 6px 12px;
+  align-items: center;
+  max-width: 100%;
+}
+#desktop-options select { min-width: 0; max-width: 100%; }
+.search-bar { position: static; flex: none; box-shadow: none; }
+.search-bar input { flex: 1; min-width: 0; }
+.files-hint { overflow-wrap: anywhere; }
+@media (max-width: 768px) {
+  #desktop-options:not([hidden]) { width: 100%; grid-template-columns: 1fr; }
+  #topbar .topbar-actions, #tabbar .tabbar-tools { gap: 8px; }
+  #topbar .btn, #tabbar .btn-ghost, #search-bar button, .files-header button {
+    min-height: 38px;
+    min-width: 36px;
+  }
+  #tabbar { height: 46px; min-height: 46px; }
+  #act-stop { margin-right: 4px; }
+  .files-header { flex-wrap: wrap; gap: 6px; }
+}
+
+#editor-error:not(:empty) { color: var(--red); padding-block: 8px; overflow-wrap: anywhere; }

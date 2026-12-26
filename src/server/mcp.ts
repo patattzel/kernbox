@@ -947,7 +947,7 @@ export function createMcpServer(deps: McpDeps): McpServerBundle {
         },
         serverInfo: {
           name: "kernbox",
-          version: "0.20.0"
+          version: "0.20.8"
         },
         instructions:
           "Kernbox provides isolated personal Linux 7.x sandboxes (Alpine/Debian/BusyBox + imported linux/arm64 OCI images) with SSH-over-WebSocket (VS Code/Cursor Remote-SSH), Scale-to-Zero Auto-Hibernate, Computer-Use (/dev/fb0 screenshots + evdev input), Wayland (wland) multi-window desktops, MCP Tasks, Resources, Prompts, and Custom Domains. Use kernbox_list_instances, kernbox_import_oci_image, or kernbox_create_instance, then kernbox_exec, kernbox_setup_ssh, kernbox_hibernate_instance, kernbox_screenshot, kernbox_desktop_input, kernbox_list_ports, kernbox_create_domain, kernbox_build_template, and kernbox_read_file/kernbox_write_file."
@@ -1489,6 +1489,7 @@ async function executeMcpTool(
         ? args.swapMode
         : undefined;
     let instance = await vmManager.createInstance({
+      autoStart: args.autoStart !== false,
       userId,
       name,
       distro,
@@ -1516,8 +1517,12 @@ async function executeMcpTool(
       wakeOnRequest: typeof args.wakeOnRequest === "boolean" ? args.wakeOnRequest : undefined,
       startupCommand: typeof args.startupCommand === "string" ? args.startupCommand : undefined
     });
-    if (args.autoStart !== false) {
-      instance = await vmManager.startInstance(userId, instance.id);
+    if (args.autoStart !== false && instance.computeMode === "server") {
+      try {
+        instance = await vmManager.startInstance(userId, instance.id);
+      } catch (err) {
+        return JSON.stringify({ instance, startError: err instanceof Error ? err.message : String(err) }, null, 2);
+      }
     }
     return JSON.stringify({ instance }, null, 2);
   }

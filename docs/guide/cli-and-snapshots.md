@@ -14,6 +14,9 @@ Click **`💻 SSH`** in the topbar of any Server-Compute VM (or call `POST /api/
 - Paste one or more SSH public keys (e.g. `~/.ssh/id_ed25519.pub`).
 - Kernbox installs `openssh-server` (plus VS Code/Cursor Remote-SSH helper deps like `bash`, `curl`, `tar`, `libstdc++`/`gcompat`), enforces **key-only authentication** (`PasswordAuthentication no`), writes `~/.ssh/authorized_keys`, persists SSH host keys on `kwdata.img`, optionally persists boot startup via `/usr/local/bin/kernbox-sshd-ensure`, and starts loopback-only `sshd` on port `22`.
 
+![SSH setup with public key input, guest user, loopback port and connection instructions](../screenshot-ssh.png)
+<p class="kb-caption">Open SSH from the top bar or the mobile actions menu. After setup, expand Connection instructions for the CLI and editor commands.</p>
+
 ### 2. Install the Zero-Dependency `kernbox-ssh` CLI (Node >= 18)
 Download `bin/kernbox-ssh.mjs` directly from your Kernbox server — **no `npm install` needed** (uses only Node.js built-ins):
 

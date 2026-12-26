@@ -300,6 +300,8 @@ export class DesktopViewController {
   }
 
   unmount(): void {
+    // The framebuffer and Wayland controllers share one host. Only its owner may clear it.
+    if (!this.activeInstanceId) return;
     if (this.rafId !== null) {
       cancelAnimationFrame(this.rafId);
       this.rafId = null;

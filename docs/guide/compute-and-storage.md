@@ -45,6 +45,9 @@ Instead of choosing between keeping a VM burning RAM 24/7 or cold-booting it fro
   - Terminal, `/dev/fb0` Display, and Wayland (`wland`) WebSocket connections
   - Private `*.kernbox.local` mesh peer connections from your sibling VMs
 
+![Hibernated Alpine VM with a saved RAM checkpoint and Wake Instance and Cold Boot controls](../screenshot-hibernate.png)
+<p class="kb-caption">Choose Wake Instance to resume the saved session. Cold Boot discards its RAM, including unsaved work.</p>
+
 ---
 
 ## Configurable & Expandable Sparse OS Disks
@@ -80,7 +83,7 @@ Package builds (`pip`, `cargo`, `npm`), `apt-get`, and desktop apps can spike me
 - **Inline `/work` Code Editor**: Open the **`/work`** drawer, click any text or code file (or **`+ File`**), edit directly in the browser with `Tab` 2-space indentation and `Ctrl/Cmd+S` atomic save, or download/upload files.
 
 ![Inline /work code editor](../screenshot-editor.png)
-<p class="kb-caption">Editing /work/agent.py directly in the browser with live line/byte counters and Ctrl/Cmd+S save.</p>
+<p class="kb-caption">Open /work/serve.sh in the file drawer. Press Ctrl+S or Cmd+S to save changes.</p>
 
 ---
 
@@ -130,7 +133,12 @@ Open Kernbox on iOS Safari or Android Chrome and tap **Add to Home Screen / Inst
 <DemoVideo
   :src="mobileVideo"
   :poster="posterMobile"
-  duration="0:14"
+  duration="0:17"
   compact
-  caption="Switching instances, inspecting /work, and using the sticky extra-keys bar on mobile."
+  caption="Inspect /work from the mobile terminal, open the file drawer and find Hibernate and SSH in the actions menu."
 />
+
+
+On a running server VM, tap **⋯** and choose **Hibernate · save RAM** to pause the session or **Connect via SSH** to open the connection guide.
+
+<img src="../screenshot-actions.png" alt="Mobile actions menu with Hibernate and Connect via SSH at the top" width="320" />
