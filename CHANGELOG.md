@@ -2,6 +2,44 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.20.0] - 2026-12-26
+
+### Added
+- **SSH-over-WebSocket CLI (`kernbox-ssh`) for VS Code & Cursor Remote-SSH**:
+  - Added zero-dependency Node.js >= 18 CLI [`bin/kernbox-ssh.mjs`](bin/kernbox-ssh.mjs) (also served directly from `GET /cli/kernbox-ssh` and declared as `"bin": { "kernbox-ssh": "./bin/kernbox-ssh.mjs" }`) with built-in RFC 6455 WebSocket client (`Authorization: Bearer` header, zero `ws` dependency), `proxy` (`ProxyCommand` stdin/stdout bridge), `forward` (local TCP port forwarding `127.0.0.1:localPort -> guest:port`), and `config` (`~/.ssh/config` generator for VS Code / Cursor Remote-SSH).
+  - Added authenticated raw TCP-over-WebSocket tunnel endpoint `WS /ws/instances/:idOrName/tcp/:port` with scoped PAT (`exec`/`full`), session cookie + CSWSH `Origin` validation, and transparent auto-start / auto-wake of hibernated VMs.
+  - Added 1-click guest OpenSSH server setup (`POST /api/instances/:id/ssh/setup`, `GET /api/instances/:id/ssh/info`, MCP tool `kernbox_setup_ssh` with MCP Task support, and the topbar **💻 SSH** modal) that installs `openssh-server` on Alpine/Debian, configures hardened key-only authentication (`PasswordAuthentication no`), validates/writes SSH public keys (`~/.ssh/authorized_keys`), persists host keys on `kwdata.img`, and starts `sshd` on port `22`.
+- **OCI Image Import (`linux/arm64`) Without Docker Daemon or Privileges**:
+  - Added pure-Node, SSRF-safe OCI Distribution v2 registry puller & ext4 builder (`src/server/oci-importer.ts`) supporting Docker Hub (`library/...` short names), GHCR, Quay, MCR, GCR, and private registries (Bearer token + Basic auth), multi-arch Image Index `linux/arm64` resolution (rejecting `amd64`-only images cleanly), per-layer SHA-256 verification, PAX/GNU tar extraction, OCI whiteouts (`.wh.<name>` & `.wh..wh..opq`), and unprivileged `mkfs.ext4 -L kwroot -d` rootfs creation (100% Cloudron & read-only rootfs compatible — no Docker daemon, no root, no loop/FUSE mounts).
+  - Automatically injects unkernel boot metadata (`/usr/lib/kw-distro`, `/usr/lib/kw-image`), universal `/usr/local/sbin/kw-init` PID 1, `user` account, and `/etc/profile.d/kernbox-oci-env.sh` from OCI `Config.Env`, while recording `ExposedPorts` and default startup command.
+  - Added `POST /api/templates/import-oci` (async job with live log streaming), MCP tool `kernbox_import_oci_image` (with MCP Task support), configurable `MAX_OCI_IMPORT_MB` limit (default `1536` MiB), **🐳 Import OCI Image (linux/arm64)** UI panel inside Templates, and custom `distro.ext4` support across instance creation, cloning, template saving, and `createKernel`.
+- **Native Multi-Window Wayland Desktop Compositor (`wland`)**:
+  - Integrated `wland@0.1.0-261208-e72f4c9` (`wland/client` WebAssembly compositor + `wland/keymaps`) alongside the existing `/dev/fb0` framebuffer desktop via per-instance `desktopBackend: "fbdev" | "wayland"`.
+  - Added `WlandBinaryManager` (`src/server/wland-binary.ts`) to extract and cache the bundled offline static Linux ARM64 `wlandr` relay (`wlandr-linux-arm64.br`) into `<DATA_DIR>/cache/bin/wlandr-<ver>/wlandr` and mount it read-only into Wayland VMs at `/usr/lib/kw/wlandr` with `/dev/kwshm` (`shm: true`).
+  - Added multiplexed Server-Compute Wayland bridge `WS /ws/instances/:id/wayland` (`src/server/wayland-bridge.ts`: `vsock:1023` + async `vm.shm` buffer reads with `deflate-raw` compression) plus direct zero-copy Browser-Compute `createStreamLink` + `vm.shm` transport (`src/web/wayland-view.ts`), live multi-window taskbar, XKB keymap switcher, and a built-in **🪟 Wayland Desktop (Debian)** Blueprint preset.
+- **MCP 2026 & OpenAPI 3.1 Expansion (30 Tools)**:
+  - Upgraded `/mcp` and `/api/openapi.json` to `0.20.0` with **30 scope-filtered MCP tools** (adding `kernbox_setup_ssh`, `kernbox_import_oci_image`, and `desktopBackend` on `kernbox_create_instance`), bumped Service Worker cache to `kernbox-shell-v42` (bypassing `/cli/`), and updated `Dockerfile` & `Dockerfile.standalone` to ship `bin/kernbox-ssh.mjs`.
+
+## [0.19.0] - 2026-12-25
+
+### Added
+- **Standalone Docker Compose, Generic OIDC & Built-In Local Auth (100% Cloudron-Compatible)**:
+  - Added multi-stage `Dockerfile.standalone`, hardened `docker-compose.yml` (`no-new-privileges:true`, non-root `node` user, `/data` volume, `/health` healthcheck), and `.env.standalone.example` for deploying Kernbox anywhere (Docker Compose, Coolify, Dokploy, Unraid, Kubernetes) without modifying the dedicated Cloudron `Dockerfile` or `CloudronManifest.json`.
+  - Added built-in **Local Auth** (`src/server/local-auth.ts`, `LOCAL_AUTH_ENABLED=true` in standalone; defaults to `false` on Cloudron via `start.sh`) with first-run admin setup (`/auth/local/setup`), `crypto.scrypt` password hashing, constant-time verification, brute-force rate limiting (10 attempts / 15 min), password changes (`/auth/local/password`), admin user management (`/auth/local/users`), optional self-signup (`LOCAL_AUTH_ALLOW_SIGNUP`), and env seeding (`LOCAL_AUTH_ADMIN_USER`/`LOCAL_AUTH_ADMIN_PASSWORD`/`LOCAL_AUTH_USERS`).
+  - Expanded **Generic OIDC** (`OIDC_ISSUER`, `OIDC_CLIENT_ID`, `OIDC_CLIENT_SECRET`, `OIDC_SCOPES`, `OIDC_CLIENT_AUTH_METHOD=client_secret_post|client_secret_basic|none`, `OIDC_USERNAME_CLAIM`, `OIDC_GROUPS_CLAIM`, `OIDC_ALLOWED_GROUPS`) to work seamlessly with Authentik, Authelia, Keycloak, Pocket ID, Zitadel, Google, and Cloudron OIDC.
+- **Auto-Hibernate (Scale-to-Zero) & Transparent Wake-on-Request**:
+  - Added live RAM checkpoint hibernation (`POST /api/instances/:id/hibernate`, `POST /api/instances/:id/wake`, MCP tool `kernbox_hibernate_instance`, UI `💤 Hibernate` & `⚡ Wake` buttons, and per-instance `autoHibernate`, `idleTimeoutMinutes`, `wakeOnRequest` settings).
+  - Uses `unkernel`'s atomic `vm.snapshot({ dropCaches: true, commit, hold: () => "stop" })` in-place on `kwdata.img` (zero disk duplication) to release 100% of guest RAM while preserving running processes, sockets, and `/tmp` RAM state.
+  - Transparent single-flight coalesced wake on custom domains, wildcard previews, `/preview/`, `/preview-cap/`, `/share/`, MCP/REST (`exec`, `screenshot`, `desktop_input`), terminal/display WebSockets, and inter-VM mesh peer traffic, with per-instance public wake rate limiting (`PUBLIC_WAKE_RATE_LIMIT`).
+- **Computer-Use Desktop Blueprint Preset & Auto-Wake**:
+  - Added built-in **`🖥️ Computer-Use Desktop (Debian)`** Blueprint preset (Xorg `fbdev` + Openbox + `tint2` + `xterm` + `xdotool` + `xclip` + Python 3, `desktop: true`, `1024x640`) across both server templates and the Web UI Blueprint Builder.
+  - Enabled automatic wake of hibernated VMs on `kernbox_screenshot`, `kernbox_desktop_input`, and REST screenshot/action calls.
+- **MCP 2026 Upgrade (OAuth 2.1, Tasks, Elicitation, Resources, Prompts & 28 Tools)**:
+  - Upgraded `/mcp` to Streamable HTTP protocol negotiation (`2026-07-28`, `2025-11-25`, `2025-06-18`, `2025-03-26`) with `Mcp-Session-Id` session management, `MCP-Protocol-Version`, and `28` scope-filtered tools (adding `kernbox_hibernate_instance`).
+  - Added native **OAuth 2.1 Authorization Server** (`src/server/mcp-oauth.ts`) for MCP clients: RFC 9728 Protected Resource Metadata (`/.well-known/oauth-protected-resource`), RFC 8414 Auth Server Metadata (`/.well-known/oauth-authorization-server`), RFC 7591 Dynamic Client Registration (`/oauth/register`), PKCE `S256` Authorization Code + Consent UI (`/oauth/authorize`), Refresh Token Rotation (`/oauth/token`), RFC 7009 Revocation (`/oauth/revoke`), and RFC 9728 `401 WWW-Authenticate` discovery on `/mcp` (`kbo_` OAuth tokens are strictly isolated to `/mcp` while `kbx_` PATs remain 100% supported).
+  - Added **MCP Tasks** (`src/server/mcp-tasks.ts`: `params.task`, `tasks/get`, `tasks/list`, `tasks/result`, `tasks/cancel`), stateless **MCP Elicitation** (`inputRequired` confirmation for destructive/public-domain actions when clients advertise `capabilities.elicitation`), **MCP Resources** (`kernbox://instances`, `kernbox://templates`, `kernbox://domains`, `kernbox://instances/{id}`, `/ports`, `/snapshots`, `/work/{path}`), and **MCP Prompts** (4 built-in agent playbooks).
+  - Bumped Service Worker cache to `kernbox-shell-v41` (bypassing `/oauth/`, `/.well-known/`, `/preview-cap/`, and `/mcp`) and updated OpenAPI / MCP / package / CloudronManifest versions to `0.19.0`.
+
 ## [0.18.1] - 2026-12-25
 
 ### Fixed

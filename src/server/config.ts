@@ -41,17 +41,32 @@ function parseCloudronAliasDomains(raw: string | undefined, primaryHostname: str
   return out;
 }
 
+export type OidcClientAuthMethod = "client_secret_post" | "client_secret_basic" | "none";
+
 export interface OidcConfig {
   issuer: string;
   clientId: string;
   clientSecret: string;
   providerName: string;
+  scopes?: string;
+  clientAuthMethod?: OidcClientAuthMethod;
+  usernameClaim?: string;
+  groupsClaim?: string;
+  allowedGroups?: string[];
   discoveryUrl?: string;
   authEndpoint?: string;
   tokenEndpoint?: string;
   keysEndpoint?: string;
   profileEndpoint?: string;
   logoutEndpoint?: string;
+}
+
+export interface LocalAuthConfig {
+  enabled: boolean;
+  allowSignup: boolean;
+  adminUser?: string;
+  adminPassword?: string;
+  extraUsers: Array<{ username: string; password: string }>;
 }
 
 export interface AppConfig {
@@ -64,6 +79,7 @@ export interface AppConfig {
   webDistDir: string;
   sessionSecret: Uint8Array;
   oidc: OidcConfig | null;
+  localAuth: LocalAuthConfig;
   allowDevAuth: boolean;
   defaultDevUser: string;
   allowPrivateNetwork: boolean;
@@ -79,8 +95,12 @@ export interface AppConfig {
   defaultDiskGiB: number;
   maxDiskGiB: number;
   idleTimeoutMs: number;
+  defaultAutoHibernate: boolean;
+  wakeTimeoutMs: number;
+  publicWakeRateLimitPerMin: number;
   maxUploadBytes: number;
   maxImportBytes: number;
+  maxOciImportBytes: number;
   maxSnapshotsPerInstance: number;
   maxTemplatesPerUser: number;
   blueprintBuildTimeoutMs: number;
@@ -107,6 +127,23 @@ function boolEnv(name: string, fallback: boolean): boolean {
   if (raw === "1" || raw === "true" || raw === "yes") return true;
   if (raw === "0" || raw === "false" || raw === "no") return false;
   return fallback;
+}
+
+function parseLocalAuthUsersEnv(raw: string | undefined): Array<{ username: string; password: string }> {
+  if (!raw) return [];
+  const out: Array<{ username: string; password: string }> = [];
+  for (const part of raw.split(/[\n,]+/)) {
+    const trimmed = part.trim();
+    if (!trimmed) continue;
+    const colon = trimmed.indexOf(":");
+    if (colon <= 0) continue;
+    const username = trimmed.slice(0, colon).trim();
+    const password = trimmed.slice(colon + 1);
+    if (username && password) {
+      out.push({ username, password });
+    }
+  }
+  return out;
 }
 
 function loadOrCreateSessionSecret(dataDir: string): Uint8Array {
@@ -146,27 +183,57 @@ export function loadConfig(): AppConfig {
     primaryHostname = "";
   }
 
+  const isCloudronOidc = Boolean(process.env.CLOUDRON_OIDC_ISSUER);
   const oidcIssuer = process.env.CLOUDRON_OIDC_ISSUER || process.env.OIDC_ISSUER || "";
   const oidcClientId = process.env.CLOUDRON_OIDC_CLIENT_ID || process.env.OIDC_CLIENT_ID || "";
   const oidcClientSecret = process.env.CLOUDRON_OIDC_CLIENT_SECRET || process.env.OIDC_CLIENT_SECRET || "";
+  const oidcPublicClient = boolEnv("OIDC_PUBLIC_CLIENT", false);
+  const rawAuthMethod = (process.env.OIDC_CLIENT_AUTH_METHOD || "").trim().toLowerCase();
+  const oidcClientAuthMethod: OidcClientAuthMethod =
+    rawAuthMethod === "client_secret_basic"
+      ? "client_secret_basic"
+      : rawAuthMethod === "none" || (oidcPublicClient && !oidcClientSecret)
+        ? "none"
+        : "client_secret_post";
+
+  const oidcAllowedGroups = (process.env.OIDC_ALLOWED_GROUPS || "")
+    .split(/[\s,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
 
   const oidc: OidcConfig | null =
-    oidcIssuer && oidcClientId && oidcClientSecret
+    oidcIssuer && oidcClientId && (oidcClientSecret || oidcClientAuthMethod === "none")
       ? {
           issuer: oidcIssuer.replace(/\/+$/, ""),
           clientId: oidcClientId,
           clientSecret: oidcClientSecret,
-          providerName: process.env.CLOUDRON_OIDC_PROVIDER_NAME || process.env.OIDC_PROVIDER_NAME || "Cloudron",
+          providerName:
+            process.env.CLOUDRON_OIDC_PROVIDER_NAME ||
+            process.env.OIDC_PROVIDER_NAME ||
+            (isCloudronOidc ? "Cloudron" : "SSO"),
+          scopes: (process.env.OIDC_SCOPES || "openid profile email").trim() || "openid profile email",
+          clientAuthMethod: oidcClientAuthMethod,
+          usernameClaim: process.env.OIDC_USERNAME_CLAIM?.trim() || undefined,
+          groupsClaim: process.env.OIDC_GROUPS_CLAIM?.trim() || undefined,
+          allowedGroups: oidcAllowedGroups.length > 0 ? oidcAllowedGroups : undefined,
           discoveryUrl: process.env.CLOUDRON_OIDC_DISCOVERY_URL || process.env.OIDC_DISCOVERY_URL,
-          authEndpoint: process.env.CLOUDRON_OIDC_AUTH_ENDPOINT,
-          tokenEndpoint: process.env.CLOUDRON_OIDC_TOKEN_ENDPOINT,
-          keysEndpoint: process.env.CLOUDRON_OIDC_KEYS_ENDPOINT,
-          profileEndpoint: process.env.CLOUDRON_OIDC_PROFILE_ENDPOINT,
-          logoutEndpoint: process.env.CLOUDRON_OIDC_LOGOUT_ENDPOINT
+          authEndpoint: process.env.CLOUDRON_OIDC_AUTH_ENDPOINT || process.env.OIDC_AUTH_ENDPOINT,
+          tokenEndpoint: process.env.CLOUDRON_OIDC_TOKEN_ENDPOINT || process.env.OIDC_TOKEN_ENDPOINT,
+          keysEndpoint: process.env.CLOUDRON_OIDC_KEYS_ENDPOINT || process.env.OIDC_KEYS_ENDPOINT,
+          profileEndpoint: process.env.CLOUDRON_OIDC_PROFILE_ENDPOINT || process.env.OIDC_PROFILE_ENDPOINT,
+          logoutEndpoint: process.env.CLOUDRON_OIDC_LOGOUT_ENDPOINT || process.env.OIDC_LOGOUT_ENDPOINT
         }
       : null;
 
-  const allowDevAuth = boolEnv("ALLOW_DEV_AUTH", oidc === null);
+  const localAuth: LocalAuthConfig = {
+    enabled: boolEnv("LOCAL_AUTH_ENABLED", false),
+    allowSignup: boolEnv("LOCAL_AUTH_ALLOW_SIGNUP", false),
+    adminUser: process.env.LOCAL_AUTH_ADMIN_USER?.trim() || undefined,
+    adminPassword: process.env.LOCAL_AUTH_ADMIN_PASSWORD || undefined,
+    extraUsers: parseLocalAuthUsersEnv(process.env.LOCAL_AUTH_USERS)
+  };
+
+  const allowDevAuth = boolEnv("ALLOW_DEV_AUTH", oidc === null && !localAuth.enabled);
   const defaultDevUser = process.env.DEV_USER || "developer";
 
   const minMemoryMiB = intEnv("MIN_MEMORY_MIB", 128, 64, 512);
@@ -179,10 +246,13 @@ export function loadConfig(): AppConfig {
   const maxDiskGiB = intEnv("MAX_DISK_GIB", 32, minDiskGiB, 256);
   const defaultDiskGiB = Math.min(maxDiskGiB, Math.max(minDiskGiB, intEnv("DEFAULT_DISK_GIB", 4, minDiskGiB, maxDiskGiB)));
 
-  const cloudronAliasDomains = parseCloudronAliasDomains(process.env.CLOUDRON_ALIAS_DOMAINS, primaryHostname);
+  const cloudronAliasDomains = parseCloudronAliasDomains(
+    process.env.CLOUDRON_ALIAS_DOMAINS || process.env.ALIAS_DOMAINS,
+    primaryHostname
+  );
   const cloudronProxyIps = Array.from(
     new Set(
-      (process.env.CLOUDRON_PROXY_IP || "")
+      (process.env.CLOUDRON_PROXY_IP || process.env.TRUST_PROXY_IPS || "")
         .split(/[\s,]+/)
         .map((s) => s.trim())
         .filter((s) => s.length > 0 && net.isIP(s) !== 0)
@@ -221,6 +291,7 @@ export function loadConfig(): AppConfig {
     webDistDir,
     sessionSecret: loadOrCreateSessionSecret(dataDir),
     oidc,
+    localAuth,
     allowDevAuth,
     defaultDevUser,
     allowPrivateNetwork: boolEnv("ALLOW_PRIVATE_NETWORK", false),
@@ -236,8 +307,12 @@ export function loadConfig(): AppConfig {
     defaultDiskGiB,
     maxDiskGiB,
     idleTimeoutMs: intEnv("IDLE_TIMEOUT_MINUTES", 30, 0, 1440) * 60_000,
+    defaultAutoHibernate: boolEnv("DEFAULT_AUTO_HIBERNATE", false),
+    wakeTimeoutMs: intEnv("WAKE_TIMEOUT_MS", 30_000, 5_000, 120_000),
+    publicWakeRateLimitPerMin: intEnv("PUBLIC_WAKE_RATE_LIMIT", 10, 1, 120),
     maxUploadBytes: intEnv("MAX_UPLOAD_MB", 50, 1, 500) * 1024 * 1024,
     maxImportBytes: intEnv("MAX_IMPORT_MB", 500, 10, 2048) * 1024 * 1024,
+    maxOciImportBytes: intEnv("MAX_OCI_IMPORT_MB", 1536, 64, 8192) * 1024 * 1024,
     maxSnapshotsPerInstance: intEnv("MAX_SNAPSHOTS_PER_INSTANCE", 8, 1, 50),
     maxTemplatesPerUser: intEnv("MAX_TEMPLATES_PER_USER", 16, 1, 100),
     blueprintBuildTimeoutMs: intEnv("BLUEPRINT_BUILD_TIMEOUT_MINUTES", 20, 1, 60) * 60_000,

@@ -9,21 +9,23 @@ import posterMobile from '../screenshot-mobile.png'
 
 # What Can Kernbox Do?
 
-If you just found Kernbox on Cloudron, the easiest way to think about it is: **your own self-hosted fleet of lightweight, disposable-or-persistent Linux machines inside a single normal Cloudron app.**
+Whether you run it on **Cloudron** or self-host it anywhere via **Standalone Docker Compose**, the easiest way to think about Kernbox is: **your own self-hosted fleet of lightweight, disposable-or-persistent Linux machines inside a single normal, unprivileged app.**
 
-Under the hood, each VM runs a real Linux 7.x kernel compiled to WebAssembly via [unkernel](https://github.com/pithings/unkernel). That means **no privileged Docker container**, **no KVM requirement**, and **sub-second boot times** — even on modest Cloudron servers. Every Cloudron user logs in with their existing Cloudron account (OIDC) and gets their own strictly isolated space.
+Under the hood, each VM runs a real Linux 7.x kernel compiled to WebAssembly via [unkernel](https://github.com/pithings/unkernel). That means **no privileged Docker container**, **no KVM requirement**, and **sub-second boot times** — even on modest VPS hosts. On Cloudron, every user logs in automatically with their Cloudron account (OIDC); on Standalone Docker, Kernbox includes built-in **Local Accounts** and **Generic OIDC SSO** (Authentik, Authelia, Keycloak, Pocket ID, Zitadel, Google, and more) with strict per-user isolation.
 
 Here is a plain-English tour of what you can actually *do* with it today.
 
 ---
 
-## 1. Spin Up Clean Dev Boxes & Web Apps in Seconds
+## 1. Spin Up Clean Dev Boxes, Connect VS Code/Cursor Remote-SSH & Scale to Zero
 
-Need a quick Debian box to test a Python script, build a Go tool, or run a Next.js / Vite dev server without polluting your laptop or your Cloudron server?
+Need a quick Debian box to test a Python script, build a Go tool, or develop remotely from VS Code or Cursor without polluting your laptop or host server?
 
-- Choose **Alpine Linux** (~4 MB, boots almost instantly), **Debian 13** (full `apt` + `glibc`), or **BusyBox**.
+- Choose **Alpine Linux** (~4 MB, boots almost instantly), **Debian 13** (full `apt` + `glibc`), **BusyBox**, or any imported **`linux/arm64` OCI/Docker image**.
 - Pick your RAM, vCPUs (SMP multi-core), sparse OS disk size (`4 GiB` – `32 GiB+`, expandable later without losing data), and compressed `zram` swap.
-- Drop files into `/work` via drag-and-drop or edit them right in the browser with the built-in code editor (`Ctrl/Cmd+S`). Everything in `/work` lives in Cloudron's `/app/data` and is automatically backed up by Cloudron.
+- Connect **VS Code or Cursor Remote-SSH** (or standard `ssh` / local port forwarding) right over HTTPS WebSockets using the zero-dependency **`kernbox-ssh`** CLI (`GET /cli/kernbox-ssh`) and 1-click **💻 SSH** key-only OpenSSH setup — even waking hibernated VMs transparently.
+- Enable **Auto-Hibernate (Scale-to-Zero)** so idle Server-VMs drop clean page caches into a live RAM checkpoint and release **100% of guest RAM (0 B in use)** without duplicating `kwdata.img` — then wake transparently in ~1 second with running processes and `/tmp` intact on the next HTTP, WebSocket, SSH, MCP, terminal, or mesh request.
+- Drop files into `/work` via drag-and-drop or edit them right in the browser with the built-in code editor (`Ctrl/Cmd+S`). Everything in `/work` lives in `/app/data` (Cloudron) or `/data` (Docker) and is backed up automatically.
 - Start a server on any port (say `8080`) — Kernbox automatically detects it via `/proc/net/tcp` and pops a **`🌐 :8080`** preview chip right into your topbar.
 
 <DemoVideo
@@ -39,12 +41,12 @@ Need a quick Debian box to test a Python script, build a Go tool, or run a Next.
 
 Normal subpath proxies (`/preview/<id>/<port>/`) run inside a strict `CSP: sandbox` so untrusted guest apps can't touch Kernbox. That's great for quick dev previews, but apps like **ZeroNetX**, **Grafana**, **code-server**, **JupyterLab**, or **Next.js** expect to live at `/` with cookies, iframes, and WebSockets.
 
-With Kernbox's Cloudron `multiDomain: true` support (added in `v0.17.0`):
+With Kernbox's Cloudron `multiDomain: true` support (and `ALIAS_DOMAINS` on Standalone Docker reverse proxies):
 
-1. Add any alias domain (`zeronet.yourdomain.com`) or a wildcard alias (`*.apps.yourdomain.com`) in **Cloudron → Kernbox → Location → Aliases**.
-2. Kernbox detects your Cloudron aliases automatically (`CLOUDRON_ALIAS_DOMAINS`).
+1. Add any alias domain (`zeronet.yourdomain.com`) or a wildcard alias (`*.apps.yourdomain.com`) in **Cloudron → Kernbox → Location → Aliases** (or via `ALIAS_DOMAINS` in `.env`).
+2. Kernbox detects your aliases automatically (`CLOUDRON_ALIAS_DOMAINS` / `ALIAS_DOMAINS`).
 3. Click **🌐 Domains & Preview**, pick your alias chip with one click, and bind it to your VM's Web UI port (e.g. `43110` for ZeroNetX or `3000` for Grafana).
-4. Open `https://zeronet.yourdomain.com/` — full HTTP + WebSockets at `/`, private owner-only auth by default (or switchable to Public), completely isolated from your Kernbox session.
+4. Open `https://zeronet.yourdomain.com/` — full HTTP + WebSockets at `/` (including unbuffered SSE/NDJSON streaming and transparent **Wake-on-Request** if the VM is hibernated), private owner-only auth by default (or switchable to Public), completely isolated from your Kernbox session.
 
 <DemoVideo
   :src="domainsVideo"
@@ -57,51 +59,53 @@ With Kernbox's Cloudron `multiDomain: true` support (added in `v0.17.0`):
 
 ---
 
-## 3. Stamp Out Golden Images with Blueprints (Mini-Dockerfile)
+## 3. Stamp Out Golden Images with Blueprints & Zero-Daemon OCI Image Import
 
-Tired of installing `git`, `uv`, `ripgrep`, `go`, or `tor` every time you create a new box?
+Tired of installing `git`, `uv`, `ripgrep`, `go`, `tor`, or a desktop every time you create a new box — or want to boot an existing Docker Hub / GHCR container image directly as a Kernbox VM?
 
-Open **📦 Templates & Blueprints** in the sidebar and either:
-- **Build from a recipe**: Write a short `/bin/sh -e` setup script (or click one of the 4 built-in presets, including **🤖 Agent Toolkit** and **🧅 ZeroNetX + Tor**) and watch live build logs as Kernbox compiles a reusable sparse golden image.
-- **Save an existing VM**: Configure a VM interactively, then click **⋯ → 📦 Save as Template**. Secrets and VPN keys are **never** copied into templates.
+Open **📦 Templates & Blueprints** in the sidebar and choose:
+- **🐳 Import OCI Image (`linux/arm64`)**: Pull any `linux/arm64` image from Docker Hub, GHCR, Quay, MCR, GCR, or private registries (`python:3.12-alpine`, `node:22-slim`, `ghcr.io/...`) with **zero Docker daemon, zero root, and zero FUSE/loop mounts** — 100% Cloudron-safe.
+- **🔨 Build from a recipe**: Write a short `/bin/sh -e` setup script (or click one of the **8 built-in presets**, including **🪟 Wayland Desktop (Debian + wland)**, **🖥️ Computer-Use Desktop (Debian)**, **🚀 Rakazo Agent Sandbox (Alpine & Debian)**, **🤖 Agent Toolkit**, and **🧅 ZeroNetX + Tor**) and watch live build logs as Kernbox compiles a reusable sparse golden image.
+- **📦 Save an existing VM**: Configure a VM interactively, then click **⋯ → 📦 Save as Template**. Secrets and VPN keys are **never** copied into templates.
 
 ![Templates & Blueprint Builder modal](../screenshot-templates.png)
-<p class="kb-caption">Click any screenshot in the docs to zoom in. Build reusable golden images from shell recipes or save an existing VM.</p>
+<p class="kb-caption">Click any screenshot in the docs to zoom in. Build reusable golden images from shell recipes, import linux/arm64 OCI images, or save an existing VM.</p>
 
-👉 Read more in [Templates & Blueprint Builder](./templates-and-blueprints).
+👉 Read more in [Templates, Blueprints & OCI Import](./templates-and-blueprints).
 
 ---
 
-## 4. Give AI Agents (Claude, Cursor, Antigravity, n8n) Real Linux Sandboxes
+## 4. Give AI Agents (Claude, Cursor, Antigravity, Rakazo, n8n) Real Linux & Computer-Use Sandboxes
 
-Instead of letting an AI agent run shell commands directly on your laptop or server, hand it a scoped Kernbox Personal Access Token (`kbx_...`) pointed at `https://kernbox.yourdomain.com/mcp`.
+Instead of letting an AI agent run shell commands or GUI automation directly on your laptop or server, connect it to `https://kernbox.yourdomain.com/mcp` using either **OAuth 2.1 for MCP** (automatic discovery + PKCE `S256` browser login, issuing `/mcp`-only `kbo_...` tokens) or a scoped Personal Access Token (`kbx_...`).
 
-Your AI assistant gets **25 built-in MCP tools** to:
-- Create isolated VMs from a golden template (e.g. `VpTechops`, `VpSecurity`, `build-runner`)
-- Execute commands via `kernbox_exec` (auto-starting stopped VMs on demand)
-- Read and write code in `/work`
+Kernbox speaks **MCP 2026** (Streamable HTTP `2026-07-28`, async **Tasks**, **Elicitation** safety confirmations, **Resources**, **Prompts**) and exposes **30 built-in MCP tools** so agents can:
+- Import any `linux/arm64` OCI image (`kernbox_import_oci_image`) or create isolated VMs from golden templates (`rakazo-agent-sandbox`, `computer-use-desktop`, `wayland-desktop-debian`)
+- Configure key-only OpenSSH for Remote-SSH (`kernbox_setup_ssh`) or execute commands via `kernbox_exec` (or streaming NDJSON `POST /api/instances/:id/exec`), auto-starting or waking hibernated VMs on demand
+- Hibernate idle VMs to 0 B RAM (`kernbox_hibernate_instance`) and read/write `/work` files (up to 16 MiB binary via `guest-files`)
+- Drive a full graphical **Computer-Use Desktop** (`/dev/fb0` PNG screenshots via `kernbox_screenshot` + virtual Linux `evdev` mouse/keyboard/scroll batches via `kernbox_desktop_input` with `observe: true`)
 - Capture a **live RAM + disk snapshot** before making risky edits — and roll back in ~1 second if something breaks
 - Inspect listening ports, create temporary `/share/` links, or map custom domains
 
 ![REST API & MCP Access modal](../screenshot-mcp.png)
-<p class="kb-caption">Scoped Personal Access Tokens (kbx_...) and built-in MCP server with 25 tools.</p>
+<p class="kb-caption">Scoped Personal Access Tokens (kbx_...) and built-in MCP 2026 server with 30 tools (plus OAuth 2.1 discovery).</p>
 
-👉 Full setup configs for Claude, Cursor, Antigravity & n8n in [REST API & MCP Server](./api-and-mcp).
+👉 Full setup configs for Claude, Cursor, Antigravity, Rakazo & n8n in [REST API & MCP 2026 Server](./api-and-mcp).
 
 ---
 
-## 5. Run Zero-Load Linux + Graphical Desktop Right in Your Browser
+## 5. Run Native Wayland (`wland`) Multi-Window & Zero-Load Browser Desktops
 
-Don't want a heavy build, experiment, or desktop session using RAM on your Cloudron VPS?
+Choose between two graphical desktop backends per instance — **🖥️ Framebuffer (`/dev/fb0` · Xorg)** (great for Openbox & AI Computer-Use) or **🪟 Wayland (`wland` Multi-Window Compositor)** (renders real Wayland app windows natively in the browser with a live taskbar & XKB keymap switcher across both **☁️ Server** and **💻 Browser** VMs!).
 
-Flip the toggle from **☁️ Server** to **💻 Browser** when creating an instance. The entire Linux 7.x kernel and userland now run inside your browser tab via `unkernel/web`:
+And whenever you don't want a heavy build, experiment, or desktop session using RAM on your server, flip **☁️ Server** → **💻 Browser** when creating an instance:
 
-- **0% Cloudron server CPU & RAM** (only static Wasm/distro downloads and optional `/work` sync touch your server).
-- **Smooth 60 FPS Linux Desktop** (`/dev/fb0` + 1-click Xorg + Openbox + `tint2` taskbar).
+- **0% server CPU & RAM** (only static Wasm/distro downloads and optional `/work` sync touch your server).
+- **Smooth 60 FPS Linux Desktop** (native multi-window **Wayland `wland`** with zero-copy `vm.shm` or `/dev/fb0` Xorg + Openbox + `tint2`).
 - **Optional hardware passthrough** in Chromium browsers: WebGL2 / Vulkan GPU, Web Audio + microphone, V4L2 webcam (`/dev/video0`), Web Serial (`/dev/ttyACM0` for microcontrollers/ESP32), WebUSB, and Web Bluetooth LE (`hci0`).
 - **Local OPFS/IndexedDB checkpoints** so you can suspend and resume your browser VM later.
 
-👉 Compare both modes in [Compute Modes, Disks & Desktop](./compute-and-storage).
+👉 Compare both modes and desktop backends in [Compute, Auto-Hibernate, Wayland & Desktop](./compute-and-storage).
 
 ---
 

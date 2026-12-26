@@ -4,8 +4,10 @@ import type { NextFunction, Request, Response, Router } from "express";
 import express from "express";
 import { createRemoteJWKSet, jwtVerify, SignJWT } from "jose";
 import type { AppConfig, OidcConfig } from "./config.js";
+import { LocalAuthError, LocalUserStore, localUserToAuthUser } from "./local-auth.js";
+import { buildWwwAuthenticateHeader, type McpOAuthService, OAUTH_ACCESS_TOKEN_PREFIX } from "./mcp-oauth.js";
 import type { ApiTokenStore } from "./tokens.js";
-import type { AuthUser, TokenScope } from "./types.js";
+import type { AuthUser, TokenScope, UserRole } from "./types.js";
 
 const SESSION_COOKIE = "kernbox_session";
 const HOST_SESSION_COOKIE = "__Host-kernbox_session";
@@ -78,16 +80,32 @@ function createPkcePair(): { verifier: string; challenge: string } {
 export class AuthService {
   private readonly config: AppConfig;
   private readonly tokens: ApiTokenStore | null;
+  readonly localUsers: LocalUserStore;
+  private mcpOAuth: McpOAuthService | null = null;
   private discoveryCache: OidcDiscoveryDoc | null = null;
   private jwksCache: ReturnType<typeof createRemoteJWKSet> | null = null;
 
-  constructor(config: AppConfig, tokens?: ApiTokenStore) {
+  constructor(config: AppConfig, tokens?: ApiTokenStore, localUsers?: LocalUserStore, mcpOAuth?: McpOAuthService) {
     this.config = config;
     this.tokens = tokens ?? null;
+    this.localUsers = localUsers ?? new LocalUserStore(config.dataDir);
+    this.mcpOAuth = mcpOAuth ?? null;
+  }
+
+  setMcpOAuth(service: McpOAuthService): void {
+    this.mcpOAuth = service;
   }
 
   get isOidcEnabled(): boolean {
     return this.config.oidc !== null;
+  }
+
+  get isLocalAuthEnabled(): boolean {
+    return this.config.localAuth.enabled;
+  }
+
+  get isLocalSignupEnabled(): boolean {
+    return this.config.localAuth.enabled && this.config.localAuth.allowSignup;
   }
 
   get isDevAuthEnabled(): boolean {
@@ -95,7 +113,7 @@ export class AuthService {
   }
 
   get providerName(): string {
-    return this.config.oidc?.providerName || "Local Dev";
+    return this.config.oidc?.providerName || (this.isLocalAuthEnabled ? "Local Account" : "Local Dev");
   }
 
   private get isHttpsOrigin(): boolean {
@@ -132,7 +150,8 @@ export class AuthService {
       username: user.username,
       name: user.name,
       email: user.email,
-      authMode: user.authMode
+      authMode: user.authMode,
+      ...(user.role ? { role: user.role } : {})
     })
       .setProtectedHeader({ alg: "HS256" })
       .setSubject(user.id)
@@ -147,12 +166,17 @@ export class AuthService {
         algorithms: ["HS256"]
       });
       if (!payload.sub || typeof payload.username !== "string") return null;
+      const authMode: AuthUser["authMode"] =
+        payload.authMode === "oidc" ? "oidc" : payload.authMode === "local" ? "local" : "dev";
+      const role: UserRole | undefined =
+        payload.role === "admin" ? "admin" : payload.role === "user" ? "user" : undefined;
       return {
         id: payload.sub,
         username: payload.username,
         name: typeof payload.name === "string" ? payload.name : payload.username,
         email: typeof payload.email === "string" ? payload.email : undefined,
-        authMode: payload.authMode === "oidc" ? "oidc" : "dev"
+        authMode,
+        ...(role ? { role } : {})
       };
     } catch {
       return null;
@@ -160,18 +184,32 @@ export class AuthService {
   }
 
   async authenticateRequestContext(
-    req: IncomingMessage
+    req: IncomingMessage,
+    opts?: { allowMcpOAuth?: boolean }
   ): Promise<{ user: AuthUser; authKind: "session" | "token"; tokenScope?: TokenScope } | null> {
     const authHeader = req.headers.authorization;
-    if (authHeader && authHeader.startsWith("Bearer ") && this.tokens) {
+    if (authHeader && authHeader.startsWith("Bearer ")) {
       const rawToken = authHeader.slice("Bearer ".length).trim();
-      const verified = this.tokens.verifyBearer(rawToken);
-      if (verified) {
-        return {
-          user: verified.user,
-          authKind: "token",
-          tokenScope: verified.scope
-        };
+      if (rawToken.startsWith(OAUTH_ACCESS_TOKEN_PREFIX) && this.mcpOAuth && opts?.allowMcpOAuth) {
+        const verifiedOAuth = await this.mcpOAuth.verifyAccessToken(rawToken, this.mcpOAuth.resourceUrl);
+        if (verifiedOAuth) {
+          return {
+            user: verifiedOAuth.user,
+            authKind: "token",
+            tokenScope: verifiedOAuth.scope
+          };
+        }
+        return null;
+      }
+      if (this.tokens) {
+        const verified = this.tokens.verifyBearer(rawToken);
+        if (verified) {
+          return {
+            user: verified.user,
+            authKind: "token",
+            tokenScope: verified.scope
+          };
+        }
       }
       // Explicit invalid Bearer header must not silently fall back to session cookie
       return null;
@@ -193,6 +231,31 @@ export class AuthService {
   requireAuth = async (req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> => {
     const ctx = await this.authenticateRequestContext(req);
     if (!ctx) {
+      res.status(401).json({ error: "Authentication required" });
+      return;
+    }
+    req.user = ctx.user;
+    req.authKind = ctx.authKind;
+    req.tokenScope = ctx.tokenScope;
+    next();
+  };
+
+  /**
+   * MCP-specific authentication middleware accepting Personal Access Tokens (`kbx_...`),
+   * OAuth 2.1 MCP access tokens (`kbo_...`), or browser session cookies, and emitting
+   * RFC 9728 `WWW-Authenticate` challenges on `401` so MCP 2026 clients auto-discover OAuth.
+   */
+  requireMcpAuth = async (req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> => {
+    const ctx = await this.authenticateRequestContext(req, { allowMcpOAuth: true });
+    if (!ctx) {
+      const hasBearer = typeof req.headers.authorization === "string" && req.headers.authorization.startsWith("Bearer ");
+      res.setHeader(
+        "WWW-Authenticate",
+        buildWwwAuthenticateHeader(this.config.appOrigin, {
+          ...(hasBearer ? { error: "invalid_token" as const, errorDescription: "Invalid or expired Bearer token" } : {}),
+          scope: "mcp:exec"
+        })
+      );
       res.status(401).json({ error: "Authentication required" });
       return;
     }
@@ -275,10 +338,14 @@ export class AuthService {
 
     router.get("/status", async (req, res) => {
       const user = await this.authenticateRequest(req);
+      const needsLocalSetup = this.isLocalAuthEnabled ? await this.localUsers.needsSetup() : false;
       res.json({
         authenticated: user !== null,
         user,
         oidcEnabled: this.isOidcEnabled,
+        localAuthEnabled: this.isLocalAuthEnabled,
+        localSignupEnabled: this.isLocalSignupEnabled,
+        needsLocalSetup,
         devAuthEnabled: this.isDevAuthEnabled,
         providerName: this.providerName,
         defaultDevUser: this.isDevAuthEnabled ? this.config.defaultDevUser : undefined
@@ -318,7 +385,7 @@ export class AuthService {
         authUrl.searchParams.set("response_type", "code");
         authUrl.searchParams.set("client_id", this.config.oidc.clientId);
         authUrl.searchParams.set("redirect_uri", redirectUri);
-        authUrl.searchParams.set("scope", "openid profile email");
+        authUrl.searchParams.set("scope", this.config.oidc.scopes || "openid profile email");
         authUrl.searchParams.set("state", state);
         authUrl.searchParams.set("nonce", nonce);
         authUrl.searchParams.set("code_challenge", pkce.challenge);
@@ -327,7 +394,7 @@ export class AuthService {
         res.redirect(authUrl.toString());
       } catch (err) {
         console.error("[auth] OIDC login init failed:", err);
-        res.status(502).send("Failed to start OIDC login flow. Check Cloudron OIDC configuration.");
+        res.status(502).send("Failed to start OIDC login flow. Check OIDC configuration.");
       }
     });
 
@@ -374,17 +441,32 @@ export class AuthService {
           grant_type: "authorization_code",
           code,
           redirect_uri: redirectUri,
-          client_id: this.config.oidc.clientId,
-          client_secret: this.config.oidc.clientSecret,
           code_verifier: tx.verifier
         });
 
+        const tokenHeaders: Record<string, string> = {
+          "content-type": "application/x-www-form-urlencoded",
+          accept: "application/json"
+        };
+
+        const authMethod =
+          this.config.oidc.clientAuthMethod ?? (this.config.oidc.clientSecret ? "client_secret_post" : "none");
+        if (authMethod === "client_secret_basic") {
+          const basic = Buffer.from(
+            `${encodeURIComponent(this.config.oidc.clientId)}:${encodeURIComponent(this.config.oidc.clientSecret)}`,
+            "utf8"
+          ).toString("base64");
+          tokenHeaders.authorization = `Basic ${basic}`;
+        } else {
+          tokenBody.set("client_id", this.config.oidc.clientId);
+          if (authMethod === "client_secret_post" && this.config.oidc.clientSecret) {
+            tokenBody.set("client_secret", this.config.oidc.clientSecret);
+          }
+        }
+
         const tokenRes = await fetch(discovery.token_endpoint, {
           method: "POST",
-          headers: {
-            "content-type": "application/x-www-form-urlencoded",
-            accept: "application/json"
-          },
+          headers: tokenHeaders,
           body: tokenBody.toString()
         });
 
@@ -413,7 +495,14 @@ export class AuthService {
         }
 
         let profile: Record<string, unknown> = { ...idClaims };
-        if (tokens.access_token && discovery.userinfo_endpoint && (!profile.preferred_username || !profile.name)) {
+        const needsGroups = Boolean(this.config.oidc.allowedGroups?.length);
+        const groupsClaimName = this.config.oidc.groupsClaim || "groups";
+        const needsUserinfo =
+          !profile.preferred_username ||
+          !profile.name ||
+          (needsGroups && profile[groupsClaimName] === undefined);
+
+        if (tokens.access_token && discovery.userinfo_endpoint && needsUserinfo) {
           try {
             const uiRes = await fetch(discovery.userinfo_endpoint, {
               headers: {
@@ -430,11 +519,30 @@ export class AuthService {
           }
         }
 
+        if (this.config.oidc.allowedGroups && this.config.oidc.allowedGroups.length > 0) {
+          const rawGroups = profile[groupsClaimName];
+          const userGroups: string[] = Array.isArray(rawGroups)
+            ? rawGroups.filter((g): g is string => typeof g === "string")
+            : typeof rawGroups === "string"
+              ? rawGroups.split(/[\s,]+/).filter(Boolean)
+              : [];
+          const allowedSet = new Set(this.config.oidc.allowedGroups);
+          if (!userGroups.some((g) => allowedSet.has(g))) {
+            res.status(403).send("Your account is not in an allowed OIDC group for Kernbox.");
+            return;
+          }
+        }
+
         const sub = typeof profile.sub === "string" && profile.sub ? profile.sub : "";
         if (!sub) {
           throw new Error("OIDC claims missing sub");
         }
+        const customUsername =
+          this.config.oidc.usernameClaim && typeof profile[this.config.oidc.usernameClaim] === "string"
+            ? String(profile[this.config.oidc.usernameClaim]).trim()
+            : "";
         const username =
+          customUsername ||
           (typeof profile.preferred_username === "string" && profile.preferred_username) ||
           (typeof profile.email === "string" && profile.email.split("@")[0]) ||
           sub;
@@ -455,6 +563,136 @@ export class AuthService {
       } catch (err) {
         console.error("[auth] OIDC callback error:", err);
         res.status(401).send("OIDC authentication failed. Please try logging in again.");
+      }
+    });
+
+    // Built-in Local Account Authentication (for standalone Docker / self-hosting without OIDC)
+    router.post("/local/setup", async (req, res) => {
+      if (!this.isLocalAuthEnabled) {
+        res.status(403).json({ error: "Local account authentication is disabled" });
+        return;
+      }
+      try {
+        if (!(await this.localUsers.needsSetup())) {
+          res.status(409).json({ error: "Initial admin account has already been configured" });
+          return;
+        }
+        const summary = await this.localUsers.createUser({
+          username: req.body?.username,
+          password: req.body?.password,
+          displayName: req.body?.name,
+          email: req.body?.email,
+          role: "admin"
+        });
+        const rec = await this.localUsers.getById(summary.id);
+        const user = rec ? localUserToAuthUser(rec) : { id: summary.id, username: summary.username, name: summary.displayName, email: summary.email, authMode: "local" as const, role: "admin" as const };
+        const sessionToken = await this.signSession(user);
+        this.setSessionCookie(res, sessionToken);
+        res.status(201).json({ user });
+      } catch (err) {
+        const status = err instanceof LocalAuthError ? err.statusCode : 400;
+        res.status(status).json({ error: err instanceof Error ? err.message : String(err) });
+      }
+    });
+
+    router.post("/local/login", async (req, res) => {
+      if (!this.isLocalAuthEnabled) {
+        res.status(403).json({ error: "Local account authentication is disabled" });
+        return;
+      }
+      try {
+        const ip = req.ip || req.socket.remoteAddress || "unknown";
+        const user = await this.localUsers.verifyLogin(req.body?.username, req.body?.password, ip);
+        const sessionToken = await this.signSession(user);
+        this.setSessionCookie(res, sessionToken);
+        res.json({ user });
+      } catch (err) {
+        const status = err instanceof LocalAuthError ? err.statusCode : 401;
+        res.status(status).json({ error: err instanceof Error ? err.message : String(err) });
+      }
+    });
+
+    router.post("/local/register", async (req, res) => {
+      if (!this.isLocalSignupEnabled) {
+        res.status(403).json({ error: "Self-service local account registration is disabled" });
+        return;
+      }
+      try {
+        const summary = await this.localUsers.createUser({
+          username: req.body?.username,
+          password: req.body?.password,
+          displayName: req.body?.name,
+          email: req.body?.email
+        });
+        const rec = await this.localUsers.getById(summary.id);
+        const user = rec ? localUserToAuthUser(rec) : { id: summary.id, username: summary.username, name: summary.displayName, email: summary.email, authMode: "local" as const, role: summary.role };
+        const sessionToken = await this.signSession(user);
+        this.setSessionCookie(res, sessionToken);
+        res.status(201).json({ user });
+      } catch (err) {
+        const status = err instanceof LocalAuthError ? err.statusCode : 400;
+        res.status(status).json({ error: err instanceof Error ? err.message : String(err) });
+      }
+    });
+
+    router.post("/local/password", this.requireAuth, this.requireScope("session"), async (req: AuthenticatedRequest, res) => {
+      if (!this.isLocalAuthEnabled || req.user?.authMode !== "local") {
+        res.status(403).json({ error: "Password changes are only available for local accounts" });
+        return;
+      }
+      try {
+        await this.localUsers.changePassword(req.user.id, req.body?.currentPassword, req.body?.newPassword);
+        res.json({ ok: true });
+      } catch (err) {
+        const status = err instanceof LocalAuthError ? err.statusCode : 400;
+        res.status(status).json({ error: err instanceof Error ? err.message : String(err) });
+      }
+    });
+
+    router.get("/local/users", this.requireAuth, this.requireScope("session"), async (req: AuthenticatedRequest, res) => {
+      if (!this.isLocalAuthEnabled || req.user?.authMode !== "local" || req.user?.role !== "admin") {
+        res.status(403).json({ error: "Admin local session required" });
+        return;
+      }
+      res.json({ users: await this.localUsers.listUsers() });
+    });
+
+    router.post("/local/users", this.requireAuth, this.requireScope("session"), async (req: AuthenticatedRequest, res) => {
+      if (!this.isLocalAuthEnabled || req.user?.authMode !== "local" || req.user?.role !== "admin") {
+        res.status(403).json({ error: "Admin local session required" });
+        return;
+      }
+      try {
+        const role: UserRole = req.body?.role === "admin" ? "admin" : "user";
+        const user = await this.localUsers.createUser({
+          username: req.body?.username,
+          password: req.body?.password,
+          displayName: req.body?.name,
+          email: req.body?.email,
+          role
+        });
+        res.status(201).json({ user });
+      } catch (err) {
+        const status = err instanceof LocalAuthError ? err.statusCode : 400;
+        res.status(status).json({ error: err instanceof Error ? err.message : String(err) });
+      }
+    });
+
+    router.delete("/local/users/:username", this.requireAuth, this.requireScope("session"), async (req: AuthenticatedRequest, res) => {
+      if (!this.isLocalAuthEnabled || req.user?.authMode !== "local" || req.user?.role !== "admin") {
+        res.status(403).json({ error: "Admin local session required" });
+        return;
+      }
+      try {
+        const deleted = await this.localUsers.deleteUser(String(req.params.username || ""), req.user.id);
+        if (!deleted) {
+          res.status(404).json({ error: "User not found" });
+          return;
+        }
+        res.json({ ok: true });
+      } catch (err) {
+        const status = err instanceof LocalAuthError ? err.statusCode : 400;
+        res.status(status).json({ error: err instanceof Error ? err.message : String(err) });
       }
     });
 
@@ -482,10 +720,11 @@ export class AuthService {
       res.json({ user });
     });
 
-    router.post("/logout", async (_req, res) => {
+    router.post("/logout", async (req, res) => {
+      const currentUser = await this.authenticateRequest(req);
       this.clearSessionCookie(res);
       let logoutUrl: string | null = null;
-      if (this.config.oidc) {
+      if (this.config.oidc && currentUser?.authMode === "oidc") {
         try {
           const discovery = await this.getOidcDiscovery(this.config.oidc);
           if (discovery.end_session_endpoint) {

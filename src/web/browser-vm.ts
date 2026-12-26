@@ -388,6 +388,14 @@ export class BrowserVmManager {
     return rec.vm.evdev;
   }
 
+  getWaylandTargets(instanceId: string): {
+    vm: WorkerKernel;
+  } | null {
+    const rec = this.records.get(instanceId);
+    if (!rec?.vm || rec.status !== "running") return null;
+    return { vm: rec.vm };
+  }
+
   async exec(
     instanceId: string,
     cmd: string,
@@ -739,6 +747,7 @@ export class BrowserVmManager {
         const requestedCpus = Math.max(1, Math.min(4, inst.cpus || 2));
         const compiledKernel = await this.getCompiledKernel(uk, kernelUrl, requestedCpus > 1);
 
+        const enableWayland = Boolean(inst.desktop && inst.desktopBackend === "wayland");
         const vm = await uk.createKernel({
           worker: true,
           kernel: compiledKernel,
@@ -760,7 +769,8 @@ export class BrowserVmManager {
           cpus: requestedCpus,
           ...(inst.swapMode === "zram" ? { zram: true } : inst.swapMode === "zswap" ? { zswap: true } : {}),
           jit: true,
-          display: inst.desktop ? parseDesktopSize(inst.desktopSize) : false,
+          shm: enableWayland,
+          display: inst.desktop && !enableWayland ? parseDesktopSize(inst.desktopSize) : false,
           ...(inst.browserSerial ? { serial: true } : {}),
           ...(inst.browserUsb ? { usb: true } : {}),
           ...(inst.browserBluetooth ? { bluetooth: true } : {}),

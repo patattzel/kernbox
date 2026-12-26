@@ -1,9 +1,12 @@
 {
   "name": "kernbox",
-  "version": "0.18.1",
+  "version": "0.20.0",
   "description": "Multi-user personal Linux playgrounds powered by unkernel, packaged as a Cloudron community app.",
   "license": "MIT",
   "type": "module",
+  "bin": {
+    "kernbox-ssh": "./bin/kernbox-ssh.mjs"
+  },
   "engines": {
     "node": ">=24.20.0"
   },
@@ -28,6 +31,7 @@
     "express": "^5.1.0",
     "jose": "^6.0.10",
     "unkernel": "0.3.0-261211-8c60aa6",
+    "wland": "0.1.0-261208-e72f4c9",
     "ws": "^8.18.1"
   },
   "devDependencies": {

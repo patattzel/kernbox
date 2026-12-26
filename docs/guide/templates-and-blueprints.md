@@ -1,39 +1,67 @@
-# Templates & Blueprint Builder
+# Templates, Blueprint Builder & OCI Image Import
 
-Instead of re-running `apk add` or `apt-get install` every time you create a new box, Kernbox lets you build **reusable golden images** — either by writing a short shell recipe (**Blueprint Builder**) or by saving an existing VM you already configured.
+Instead of re-running `apk add` or `apt-get install` every time you create a new box, Kernbox gives you **three ways** to create reusable golden images:
+
+1. **🐳 Import an OCI / Docker Image (`linux/arm64`)** directly from Docker Hub, GHCR, Quay, MCR, GCR, or any private registry — **with zero Docker daemon, zero root, and zero FUSE/loop mounts**.
+2. **🔨 Build from a Blueprint Recipe** (short `/bin/sh -e` setup script or one of 8 built-in starter presets).
+3. **📦 Save an existing configured VM** as a template.
 
 Golden images work on **both** **☁️ Server-Compute** (instant sparse `ext4` copy) and **💻 Browser-Compute** (automatically exported & cached as gzipped `kwsparse`).
 
 ::: info Zero Secret Leakage
-Saving or building a template **never** copies your Secret Vault entries, Tailscale/Headscale auth keys, or NetBird node identities. Every instance stamped from a template starts cleanly isolated.
+Saving, building, or importing a template **never** copies your Secret Vault entries, Tailscale/Headscale auth keys, or NetBird node identities. Every instance stamped from a template starts cleanly isolated.
 :::
+
+---
+
+## 🐳 Import OCI Images (`linux/arm64`) — Zero Docker Daemon
+
+Want to spin up `python:3.12-alpine`, `node:22-slim`, `golang:1.24-alpine`, or a private `ghcr.io/org/app:v1` container image as a persistent Kernbox VM?
+
+Open **📦 Templates & Blueprints → 🐳 Import OCI Image (`linux/arm64`)** (or call `POST /api/templates/import-oci` / MCP tool **`kernbox_import_oci_image`** with optional MCP Task support):
+
+- **100% Cloudron & Standalone Docker safe**: Powered by a pure-Node, SSRF-safe OCI Distribution v2 registry puller (`src/server/oci-importer.ts`) supporting Docker Hub, GHCR, Quay, MCR, GCR, and private registries (Bearer + Basic auth).
+- **Verified `linux/arm64` extraction**: Resolves multi-arch manifest indexes for `linux/arm64` (cleanly rejecting `amd64`-only images), verifies every layer's SHA-256 digest, applies OCI whiteouts (`.wh.*` and `.wh..wh..opq`), and packs an unprivileged sparse `ext4` image via `mkfs.ext4 -L kwroot -d` (no Docker daemon, no root, no loop/FUSE mounts).
+- **Ready-to-boot `unkernel` integration**: Automatically injects `/usr/lib/kw-distro`, `/usr/lib/kw-image`, a universal `/usr/local/sbin/kw-init`, a default `user` account, and `/etc/profile.d/kernbox-oci-env.sh` (from OCI `Config.Env`), while preserving `ExposedPorts` and default `ENTRYPOINT`/`CMD` startup commands.
+- **Streaming job progress & configurable cap**: Runs asynchronously with live progress logs and respects `MAX_OCI_IMPORT_MB` (default `1536` MiB, configurable `64`–`8192` in `/app/data/env.sh` or `.env`).
 
 ---
 
 ## Built-In Blueprint Presets
 
-Open **📦 Templates & Blueprints** in the sidebar footer and expand **🔨 Build New Template from Setup Recipe**. Four ready-to-use presets are one click away:
+Open **📦 Templates & Blueprints** in the sidebar footer and expand **🔨 Build New Template from Setup Recipe**. Eight ready-to-use presets are one click away:
 
 | Preset | Distro | What it installs |
 | --- | --- | --- |
+| **🚀 Rakazo Agent Sandbox (Alpine)** | Alpine | `git`, `python3`, `py3-pip`, `nodejs`, `npm`, `curl`, `jq`, `ripgrep`, `bash`, `openssh-client`, `ca-certificates` — lightweight sandbox tuned for Rakazo & AI agents |
+| **🚀 Rakazo Agent Sandbox (Debian)** | Debian 13 | Full Debian 13 `glibc` Rakazo AI agent sandbox with `git`, `python3`, `python3-venv`, `python3-pip`, `nodejs`, `npm`, `curl`, `jq`, `ripgrep`, `bash`, `openssh-client` |
+| **🖥️ Computer-Use Desktop (Debian)** | Debian 13 | Ready-to-use Xorg `/dev/fb0` (`xserver-xorg-video-fbdev`, `evdev`) + Openbox + `tint2` + `xterm` + `xdotool` + `xclip` + Python 3 desktop (`desktopBackend: "fbdev"`, auto-starts via `/usr/local/bin/start-computer-use-desktop`) for AI Computer-Use agents |
+| **🪟 Wayland Desktop (Debian + wland)** *(v0.20.0)* | Debian 13 | Native multi-window Wayland compositor (`desktopBackend: "wayland"`) with `foot` terminal, `mousepad` editor, `xwayland`, `wl-clipboard`, and Mesa/Vulkan (`startupCommand: "wland foot"`) |
 | **🤖 Agent Toolkit (Alpine)** | Alpine | `git`, `uv` (auto-patched with `kernbox-compat`), `go`, `python3`, `ripgrep`, `jq`, `curl`, `bash`, `openssh-client` |
 | **🤖 Agent Toolkit (Debian)** | Debian 13 | Same full agent toolchain on Debian 13 `glibc` with `python3-venv` & `golang-go` |
 | **🌐 Node + Python (Alpine)** | Alpine | `nodejs`, `npm`, `python3`, `uv`, `git`, `ripgrep`, `jq`, `bash` |
 | **🧅 ZeroNetX + Tor (Debian)** | Debian 13 | Tor hidden service + writable `/home/user/ZeroNetX` with full plugins (prebuilt wheels, no compiler) + auto-launcher on `:43110` (`--tor enable`) |
 
 ::: tip Build timeouts, logs & resources
-Blueprint builds run in a temporary build VM (`1024 MiB` RAM by default for Debian recipes, `512 MiB` for Alpine) with a default timeout of **20 minutes** (configurable up to 60 minutes via `BLUEPRINT_BUILD_TIMEOUT_MINUTES` in `/app/data/env.sh`). Live build logs automatically pause auto-scroll when you scroll up or select text (with **📋 Copy** and **↓ Jump to bottom** controls), and if a build ever times out, the temporary build VM is automatically stopped and cleaned up.
+Blueprint builds run in a temporary build VM (`1024 MiB` RAM by default for Debian recipes, `512 MiB` for Alpine) with a default timeout of **20 minutes** (configurable up to 60 minutes via `BLUEPRINT_BUILD_TIMEOUT_MINUTES` in `/app/data/env.sh` or `.env`). Live build logs automatically pause auto-scroll when you scroll up or select text (with **📋 Copy** and **↓ Jump to bottom** controls), and if a build ever times out, the temporary build VM is automatically stopped and cleaned up.
 :::
 
 ![Templates & Blueprint Builder modal](../screenshot-templates.png)
-<p class="kb-caption">Saved templates (with Use, Update Preset, Edit, Rebuild, and Shared/Private toggles) alongside the declarative Blueprint Builder.</p>
+<p class="kb-caption">Saved templates (with Use, Update Preset, Edit, Rebuild, and Shared/Private toggles) alongside the declarative Blueprint Builder and OCI importer.</p>
 
 ![ZeroNetX + Tor Blueprint preset](../screenshot-zeronet.png)
 <p class="kb-caption">Selecting the built-in ZeroNetX + Tor (Debian) preset fills in the Debian 13 setup recipe and default startup command automatically.</p>
 
 ---
 
-## Example 1: Build a Custom Multi-Agent Golden Image
+## Example 1: Launch a Wayland (`wland`), Computer-Use, or Rakazo Sandbox
+
+1. Open **📦 Templates & Blueprints** and click **`🪟 Wayland Desktop (Debian + wland)`**, **`🖥️ Computer-Use Desktop (Debian)`**, or **`🚀 Rakazo Agent Sandbox (Alpine)`** / **`(Debian)`**.
+2. Click **Build Template** — Kernbox configures the matching desktop backend (`wayland` or `fbdev`), startup command, and packages automatically.
+3. Click **`🚀 Use`** to launch an isolated desktop or agent box (pair it with **Auto-Hibernate** so it drops to 0 B RAM when idle!).
+4. For `computer-use-desktop`, your AI agent can immediately observe `/dev/fb0` via **`kernbox_screenshot`** (`POST /api/instances/:id/screenshot`) and drive GUI actions via **`kernbox_desktop_input`** (`POST /api/instances/:id/display/actions`). For `wayland-desktop-debian`, switch to the **🖥️ Desktop** tab to open multiple native Wayland windows (`foot`, `mousepad`, etc.) directly in your browser.
+
+## Example 2: Build a Custom Multi-Agent Golden Image
 
 Suppose you want to spin up three isolated AI agent sandboxes (`VpTechops`, `VpLegal`, `VpSecurity`) that all start with the exact same CLI tools and boot script:
 
@@ -45,11 +73,11 @@ Suppose you want to spin up three isolated AI agent sandboxes (`VpTechops`, `VpL
    curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh
    kernbox-compat /usr/local/bin/uv >/dev/null 2>&1 || true
    ```
-3. Optional: Set a **Default Startup Command** (e.g. `sh /work/boot.sh`) and toggle **Share with all Cloudron users** if your team should be able to launch from it too (read-only for non-owners).
+3. Optional: Set a **Default Startup Command** (e.g. `sh /work/boot.sh`) and toggle **Share with all users** if your team should be able to launch from it too (read-only for non-owners).
 4. Click **Build Template** — Kernbox boots a temporary build VM, streams the build logs live, cleans package caches, and saves the sparse golden image.
 5. Click **`🚀 Use`** (or **`+ New` → 📦 Custom Templates**) to stamp out `VpTechops`, `VpLegal`, and `VpSecurity` in under a second each!
 
-## Example 2: Save an Existing Configured VM
+## Example 3: Save an Existing Configured VM
 
 Prefer configuring things interactively in the terminal first?
 
@@ -62,4 +90,4 @@ Prefer configuring things interactively in the terminal first?
 Whenever a recipe-based template needs fresh upstream packages, a tweak to its setup script, or an updated built-in preset after a Kernbox release:
 - **`✨ Preset update` / `↻ Update Preset`**: If an owned template matches a built-in preset whose recipe was updated in a newer Kernbox version, click **`↻ Update Preset`** on the template card to load the new recipe and rebuild in place without creating duplicates.
 - **`✎ Edit`**: Load the saved recipe into the editor to tweak packages, disk size, description, or default startup command (clicking a matching-distro starter preset pill while editing updates that template in place).
-- **`🔨 Rebuild`** (or `kernbox_rebuild_template` via MCP): Rebuild the golden image cleanly from scratch using its currently saved recipe without disturbing any existing running instances.
+- **`🔨 Rebuild`** (or `kernbox_rebuild_template` via MCP — supports MCP async **Tasks**!): Rebuild the golden image cleanly from scratch using its currently saved recipe without disturbing any existing running instances.

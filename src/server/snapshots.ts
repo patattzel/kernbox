@@ -292,4 +292,75 @@ export class SnapshotStore {
   async removeAll(instanceDir: string): Promise<void> {
     await fsp.rm(this.snapshotsRoot(instanceDir), { recursive: true, force: true });
   }
+
+  // --- Dedicated Auto-Hibernate Checkpoint Store (<instanceDir>/hibernate/) ---
+  // Uses kwdata.img in-place (zero disk image duplication) guarded by unkernel's .kwsnap
+  // generation/mtime check and exact device/CPU/version compatibility checks.
+
+  hibernatePaths(instanceDir: string): { dir: string; metaPath: string; vmSnapPath: string } {
+    const dir = path.join(instanceDir, "hibernate");
+    return {
+      dir,
+      metaPath: path.join(dir, "meta.json"),
+      vmSnapPath: path.join(dir, "vm.snap")
+    };
+  }
+
+  async readHibernateMeta(instanceDir: string): Promise<StoredSnapshotMeta | null> {
+    const { metaPath, vmSnapPath } = this.hibernatePaths(instanceDir);
+    try {
+      const raw = await fsp.readFile(metaPath, "utf8");
+      const parsed = JSON.parse(raw) as StoredSnapshotMeta;
+      if (parsed.id !== "hibernate") return null;
+      if (!fs.existsSync(vmSnapPath)) return null;
+      return parsed;
+    } catch {
+      return null;
+    }
+  }
+
+  async writeHibernateCheckpoint(params: {
+    instanceDir: string;
+    encodedVmSnap: Uint8Array;
+    meta: Omit<StoredSnapshotMeta, "id" | "name" | "createdAt" | "sizeBytes" | "ramSnapBytes" | "diskSnapBytes">;
+  }): Promise<StoredSnapshotMeta> {
+    const hp = this.hibernatePaths(params.instanceDir);
+    await fsp.mkdir(hp.dir, { recursive: true, mode: 0o700 });
+    try {
+      // Level 1 gzip for fast suspend/wake latency while shrinking RAM pages 3–5x
+      const compressedSnap = await gzipAsync(params.encodedVmSnap, { level: 1 });
+      const tmpSnap = `${hp.vmSnapPath}.tmp-${crypto.randomBytes(4).toString("hex")}`;
+      await fsp.writeFile(tmpSnap, compressedSnap, { mode: 0o600 });
+      await fsp.rename(tmpSnap, hp.vmSnapPath);
+
+      const ramSnapBytes = compressedSnap.byteLength;
+      const stored: StoredSnapshotMeta = {
+        ...params.meta,
+        id: "hibernate",
+        name: "hibernate",
+        createdAt: new Date().toISOString(),
+        ramSnapBytes,
+        diskSnapBytes: 0,
+        sizeBytes: ramSnapBytes
+      };
+      const tmpMeta = `${hp.metaPath}.tmp-${crypto.randomBytes(4).toString("hex")}`;
+      await fsp.writeFile(tmpMeta, JSON.stringify(stored, null, 2) + "\n", { mode: 0o600 });
+      await fsp.rename(tmpMeta, hp.metaPath);
+      return stored;
+    } catch (err) {
+      await fsp.rm(hp.dir, { recursive: true, force: true }).catch(() => {});
+      throw err;
+    }
+  }
+
+  async readHibernateSnapBytes(instanceDir: string): Promise<Uint8Array> {
+    const hp = this.hibernatePaths(instanceDir);
+    const raw = await fsp.readFile(hp.vmSnapPath);
+    const buf = raw.byteLength >= 2 && raw[0] === 0x1f && raw[1] === 0x8b ? await gunzipAsync(raw) : raw;
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  }
+
+  async clearHibernateCheckpoint(instanceDir: string): Promise<void> {
+    await fsp.rm(this.hibernatePaths(instanceDir).dir, { recursive: true, force: true });
+  }
 }

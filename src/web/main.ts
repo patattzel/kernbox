@@ -11,6 +11,7 @@ import {
   type ApiTokenSummary,
   type AuthStatus,
   type ComputeMode,
+  type DesktopBackend,
   type DesktopSizePreset,
   type DistroId,
   type DistroOption,
@@ -23,6 +24,7 @@ import {
   type PublicShare,
   type SecretSummary,
   type SharedMountMode,
+  type SshInfoResponse,
   type SwapMode,
   type TemplateBuildJob,
   type TemplateView,
@@ -38,6 +40,7 @@ import {
   type DesktopKeyboardLayout
 } from "./desktop-keys";
 import { DesktopViewController } from "./desktop-view";
+import { WaylandViewController } from "./wayland-view";
 
 const DESKTOP_TAB_ID = "__desktop__";
 
@@ -52,6 +55,11 @@ interface BlueprintPreset {
   description: string;
   recipe: string;
   startupCommand?: string;
+  desktop?: boolean;
+  desktopBackend?: DesktopBackend;
+  memoryMiB?: number;
+  cpus?: number;
+  diskSizeGiB?: number;
 }
 
 const BLUEPRINT_PRESETS: BlueprintPreset[] = [
@@ -78,6 +86,61 @@ const BLUEPRINT_PRESETS: BlueprintPreset[] = [
       "apt-get install -y --no-install-recommends git python3 python3-venv python3-pip nodejs npm curl jq ripgrep bash openssh-client ca-certificates",
       "apt-get clean && rm -rf /var/lib/apt/lists/*",
       "git --version && python3 --version && node -v && rg --version && jq --version"
+    ].join("\n")
+  },
+  {
+    id: "computer-use-desktop",
+    label: "🖥️ Computer-Use Desktop (Debian)",
+    name: "computer-use-desktop",
+    distro: "debian",
+    desktop: true,
+    desktopBackend: "fbdev",
+    memoryMiB: 1024,
+    cpus: 2,
+    diskSizeGiB: 8,
+    description: "AI Computer-Use GUI sandbox (Xorg fbdev + Openbox + xterm + xdotool + Python 3) ready for MCP screenshot & evdev input",
+    startupCommand: "/usr/local/bin/start-computer-use-desktop",
+    recipe: [
+      "export DEBIAN_FRONTEND=noninteractive",
+      "apt-get update -q",
+      "apt-get install -y --no-install-recommends xserver-xorg-core xserver-xorg-video-fbdev xserver-xorg-input-evdev xinit openbox tint2 xterm xdotool xclip x11-xkb-utils fonts-dejavu-core python3 python3-pip curl jq git ca-certificates",
+      "cat > /usr/local/bin/start-computer-use-desktop <<'EOF'",
+      "#!/bin/sh",
+      "set -e",
+      "export DISPLAY=:0",
+      "mkdir -p /root/.config/openbox",
+      "if ! pgrep -x Xorg >/dev/null 2>&1; then",
+      "  Xorg :0 -nolisten tcp -noreset >/tmp/xorg.log 2>&1 &",
+      "  for i in $(seq 1 30); do [ -S /tmp/.X11-unix/X0 ] && break; sleep 0.2; done",
+      "fi",
+      "pgrep -x openbox >/dev/null 2>&1 || openbox >/tmp/openbox.log 2>&1 &",
+      "pgrep -x tint2 >/dev/null 2>&1 || tint2 >/tmp/tint2.log 2>&1 &",
+      "pgrep -x xterm >/dev/null 2>&1 || xterm -fa 'DejaVu Sans Mono' -fs 11 -geometry 96x28+24+24 >/tmp/xterm.log 2>&1 &",
+      "echo 'Computer-Use Desktop ready on DISPLAY=:0'",
+      "sleep infinity",
+      "EOF",
+      "chmod 755 /usr/local/bin/start-computer-use-desktop",
+      "apt-get clean && rm -rf /var/lib/apt/lists/*"
+    ].join("\n")
+  },
+  {
+    id: "wayland-desktop-debian",
+    label: "🪟 Wayland Desktop (Debian + wland)",
+    name: "wayland-desktop-debian",
+    distro: "debian",
+    desktop: true,
+    desktopBackend: "wayland",
+    memoryMiB: 1024,
+    cpus: 2,
+    diskSizeGiB: 8,
+    description: "Native multi-window Wayland compositor (wland) with foot terminal, Mousepad editor, XWayland & Mesa",
+    startupCommand: "wland foot",
+    recipe: [
+      "export DEBIAN_FRONTEND=noninteractive",
+      "apt-get update -q",
+      "apt-get install -y --no-install-recommends foot mousepad xwayland wl-clipboard libwayland-client0 libwayland-egl1 libegl1 libgles2 libvulkan1 mesa-vulkan-drivers dbus-x11 fonts-dejavu-core fonts-liberation git curl jq ca-certificates",
+      "apt-get clean && rm -rf /var/lib/apt/lists/*",
+      "foot --version && which wland || true"
     ].join("\n")
   },
   {
@@ -363,7 +426,9 @@ interface AppState {
     | "mobile-actions"
     | "paste"
     | "copy"
-    | "migrate";
+    | "migrate"
+    | "ssh";
+  sshInfo: SshInfoResponse | null;
   userSecrets: SecretSummary[];
   instanceSecrets: EffectiveSecretSummary[];
   instanceShares: PublicShare[];
@@ -413,6 +478,7 @@ const state: AppState = {
   snippets: loadSnippets(),
   installPrompt: null,
   modal: null,
+  sshInfo: null,
   userSecrets: [],
   instanceSecrets: [],
   instanceShares: [],
@@ -458,6 +524,7 @@ let activeWsKey: string | null = null;
 let activeLocalTermKey: string | null = null;
 let activeLocalUnsub: (() => void) | null = null;
 let desktopCtrl: DesktopViewController | null = null;
+let waylandCtrl: WaylandViewController | null = null;
 let pollTimer: number | null = null;
 
 const browserVms = new BrowserVmManager(
@@ -566,6 +633,7 @@ function disconnectWs(resetTerm = true): void {
   }
   activeLocalTermKey = null;
   desktopCtrl?.unmount();
+  waylandCtrl?.unmount();
   searchAddon?.clearDecorations();
   if (resetTerm && term) {
     term.reset();
@@ -652,6 +720,12 @@ function statusLabel(status: InstanceView["status"]): string {
       return "Running";
     case "starting":
       return "Starting…";
+    case "waking":
+      return "Waking…";
+    case "hibernating":
+      return "Hibernating…";
+    case "hibernated":
+      return "Hibernated";
     case "stopping":
       return "Stopping…";
     case "error":
@@ -663,10 +737,13 @@ function statusLabel(status: InstanceView["status"]): string {
 
 const STATUS_SORT_RANK: Record<InstanceView["status"], number> = {
   running: 0,
-  starting: 1,
-  stopping: 2,
-  error: 3,
-  stopped: 4
+  waking: 1,
+  starting: 2,
+  hibernating: 3,
+  hibernated: 4,
+  stopping: 5,
+  error: 6,
+  stopped: 7
 };
 
 function sortInstancesForSidebar(list: InstanceView[]): InstanceView[] {
@@ -1072,8 +1149,9 @@ async function selectInstance(id: string): Promise<void> {
   }
 }
 
-async function handleStart(id: string): Promise<void> {
+async function handleStart(id: string, opts?: { cold?: boolean }): Promise<void> {
   const raw = state.instances.find((i) => i.id === id);
+  const wasHibernated = raw?.status === "hibernated" && !opts?.cold;
   state.busyAction = `start:${id}`;
   renderApp(false);
   try {
@@ -1084,11 +1162,11 @@ async function handleStart(id: string): Promise<void> {
       state.activeTabId = raw.desktop ? DESKTOP_TAB_ID : tabs[0]?.id ?? null;
       toast("Local Browser-VM booted (0% server load)", "success");
     } else {
-      await api.startInstance(id);
+      await api.startInstance(id, opts);
       state.selectedId = id;
       state.activeTabId = "default";
       await refreshInstances(true);
-      toast("Instance booted", "success");
+      toast(wasHibernated ? "Instance woke from hibernation" : "Instance booted", "success");
     }
   } catch (err) {
     toast(err instanceof Error ? err.message : String(err), "error");
@@ -1096,6 +1174,23 @@ async function handleStart(id: string): Promise<void> {
   } finally {
     state.busyAction = null;
     renderApp(true);
+  }
+}
+
+async function handleHibernate(id: string): Promise<void> {
+  state.busyAction = `hibernate:${id}`;
+  disposeTerminal();
+  renderApp(false);
+  try {
+    await api.hibernateInstance(id);
+    await refreshInstances(false);
+    toast("Instance hibernated (RAM checkpoint saved, 0 B RAM in use)", "success");
+  } catch (err) {
+    toast(err instanceof Error ? err.message : String(err), "error");
+    await refreshInstances(false);
+  } finally {
+    state.busyAction = null;
+    renderApp(false);
   }
 }
 
@@ -1285,6 +1380,61 @@ async function launchDesktopSession(
   }
 }
 
+async function launchWaylandSession(inst: InstanceView, install: boolean, appCmd = "foot"): Promise<void> {
+  const safeCmd = appCmd.replace(/[\r\n\0]/g, " ").trim() || "foot";
+  const installScript =
+    inst.distro === "alpine"
+      ? [
+          'grep -q "/community" /etc/apk/repositories || sed -n "s#/main#/community#p" /etc/apk/repositories >> /etc/apk/repositories',
+          "sudo apk add --no-cache foot mousepad xwayland wl-clipboard font-dejavu mesa-dri-gallium",
+          "echo 'Wayland apps installed — starting foot...'",
+          "wland foot"
+        ].join(" && ")
+      : [
+          "sudo env DEBIAN_FRONTEND=noninteractive apt-get update -q",
+          "sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends foot mousepad xwayland wl-clipboard libwayland-client0 libwayland-egl1 libegl1 libgles2 fonts-dejavu-core",
+          "echo 'Wayland apps installed — starting foot...'",
+          "wland foot"
+        ].join(" && ");
+  const launchCmd = safeCmd.startsWith("wland ") ? safeCmd : `wland ${safeCmd}`;
+  const script = install ? installScript : `${launchCmd} >/tmp/wland-app.log 2>&1 &`;
+  try {
+    if (inst.computeMode === "browser") {
+      if (install) {
+        const tab = await browserVms.runCommandInNewTab(inst, "🪟 Wayland", script);
+        state.activeTabId = tab.id;
+        renderApp(true);
+        toast("Installing Wayland apps — switch back to 🪟 Desktop once foot opens!", "info");
+      } else {
+        await browserVms.runCommandInNewTab(inst, `🪟 ${safeCmd.split(/\s+/)[0]}`, launchCmd);
+        toast(`Launched \`${launchCmd}\` — window will appear in Wayland Desktop`, "success");
+      }
+    } else {
+      const { terminal } = await api.spawnTerminal(inst.id, 100, 30);
+      if (install) {
+        state.activeTabId = terminal.id;
+        await refreshInstances(true);
+        window.setTimeout(() => {
+          sendTerminalBytes(`${script}\n`);
+        }, 450);
+        toast("Installing Wayland apps in Shell — switch back to 🪟 Desktop when foot opens!", "info");
+      } else {
+        const proto = location.protocol === "https:" ? "wss:" : "ws:";
+        const tmpWs = new WebSocket(
+          `${proto}//${location.host}/ws/instances/${encodeURIComponent(inst.id)}/terminals/${encodeURIComponent(terminal.id)}?cols=100&rows=30`
+        );
+        tmpWs.onopen = () => {
+          tmpWs.send(new TextEncoder().encode(`${launchCmd}\n`));
+          window.setTimeout(() => tmpWs.close(), 600);
+        };
+        toast(`Launched \`${launchCmd}\` in Wayland Desktop`, "success");
+      }
+    }
+  } catch (err) {
+    toast(err instanceof Error ? err.message : String(err), "error");
+  }
+}
+
 async function handleLogout(): Promise<void> {
   disposeTerminal();
   if (pollTimer) {
@@ -1305,9 +1455,30 @@ async function handleLogout(): Promise<void> {
   renderApp(false);
 }
 
-function renderLogin(): void {
+function completePostLoginRedirect(): boolean {
+  const params = new URLSearchParams(window.location.search);
+  const returnTo = params.get("returnTo");
+  if (returnTo && returnTo.startsWith("/") && !returnTo.startsWith("//") && !returnTo.includes("\\")) {
+    window.location.assign(returnTo);
+    return true;
+  }
+  return false;
+}
+
+function renderLogin(localMode: "login" | "register" = "login"): void {
   disposeTerminal();
   const auth = state.auth!;
+  const params = new URLSearchParams(window.location.search);
+  const rawReturnTo = params.get("returnTo");
+  const safeReturnTo =
+    rawReturnTo && rawReturnTo.startsWith("/") && !rawReturnTo.startsWith("//") && !rawReturnTo.includes("\\")
+      ? rawReturnTo
+      : "";
+  const oidcHref = safeReturnTo ? `/auth/login?returnTo=${encodeURIComponent(safeReturnTo)}` : "/auth/login";
+  const showLocal = Boolean(auth.localAuthEnabled);
+  const showSetup = showLocal && Boolean(auth.needsLocalSetup);
+  const showRegister = showLocal && !showSetup && Boolean(auth.localSignupEnabled) && localMode === "register";
+
   rootEl.innerHTML = `
     <div class="login-shell">
       <div class="login-card">
@@ -1315,24 +1486,103 @@ function renderLogin(): void {
           ${BRAND_SVG}
           <div>
             <div class="brand-title">Kernbox</div>
-            <div class="brand-subtitle">Personal Linux Playgrounds on Cloudron</div>
+            <div class="brand-subtitle">Self-Hosted Linux Playgrounds &amp; AI Sandboxes</div>
           </div>
         </div>
         <p class="login-desc">
           Boot isolated Alpine, Debian, or BusyBox Linux instances in under a second — with persistent
-          server-side storage in Cloudron and automatic backups.
+          storage, live snapshots, auto-hibernate, and MCP 2026 agent access.
         </p>
 
         ${
           auth.oidcEnabled
-            ? `<a href="/auth/login" class="btn btn-primary" style="width:100%;padding:10px 14px;text-decoration:none;">
+            ? `<a href="${escapeHtml(oidcHref)}" class="btn btn-primary" style="width:100%;padding:10px 14px;text-decoration:none;">
                  Sign in with ${escapeHtml(auth.providerName)}
                </a>`
             : ""
         }
 
         ${
-          auth.oidcEnabled && auth.devAuthEnabled
+          auth.oidcEnabled && showLocal
+            ? `<div class="login-divider">or local account</div>`
+            : ""
+        }
+
+        ${
+          showSetup
+            ? `<form id="local-setup-form">
+                 <div style="font-size:12.5px;color:var(--accent);margin-bottom:10px;font-weight:600;">
+                   First-run setup: create your local administrator account
+                 </div>
+                 <div class="field">
+                   <label for="setup-username">Admin Username</label>
+                   <input id="setup-username" class="input" type="text" required minlength="2" maxlength="32"
+                     autocomplete="username" placeholder="admin" value="admin" />
+                 </div>
+                 <div class="field">
+                   <label for="setup-display-name">Display Name (optional)</label>
+                   <input id="setup-display-name" class="input" type="text" maxlength="64" placeholder="Administrator" />
+                 </div>
+                 <div class="field">
+                   <label for="setup-password">Password (min 8 characters)</label>
+                   <input id="setup-password" class="input" type="password" required minlength="8" maxlength="256"
+                     autocomplete="new-password" placeholder="••••••••" />
+                 </div>
+                 <button type="submit" class="btn btn-primary" style="width:100%;padding:10px 14px;">
+                   Create Admin Account
+                 </button>
+               </form>`
+            : showRegister
+              ? `<form id="local-register-form">
+                   <div class="field">
+                     <label for="reg-username">Username</label>
+                     <input id="reg-username" class="input" type="text" required minlength="2" maxlength="32"
+                       autocomplete="username" placeholder="alice" />
+                   </div>
+                   <div class="field">
+                     <label for="reg-display-name">Display Name (optional)</label>
+                     <input id="reg-display-name" class="input" type="text" maxlength="64" placeholder="Alice" />
+                   </div>
+                   <div class="field">
+                     <label for="reg-password">Password (min 8 characters)</label>
+                     <input id="reg-password" class="input" type="password" required minlength="8" maxlength="256"
+                       autocomplete="new-password" placeholder="••••••••" />
+                   </div>
+                   <button type="submit" class="btn btn-primary" style="width:100%;padding:10px 14px;">
+                     Create Account
+                   </button>
+                   <div style="margin-top:8px;text-align:center;">
+                     <button type="button" class="btn btn-sm btn-ghost" id="btn-switch-local-login">Already have an account? Sign in</button>
+                   </div>
+                 </form>`
+              : showLocal
+                ? `<form id="local-login-form">
+                     <div class="field">
+                       <label for="local-username">Username</label>
+                       <input id="local-username" class="input" type="text" required minlength="2" maxlength="32"
+                         autocomplete="username" placeholder="admin" />
+                     </div>
+                     <div class="field">
+                       <label for="local-password">Password</label>
+                       <input id="local-password" class="input" type="password" required minlength="1" maxlength="256"
+                         autocomplete="current-password" placeholder="••••••••" />
+                     </div>
+                     <button type="submit" class="btn ${auth.oidcEnabled ? "" : "btn-primary"}" style="width:100%;padding:10px 14px;">
+                       Sign in
+                     </button>
+                     ${
+                       auth.localSignupEnabled
+                         ? `<div style="margin-top:8px;text-align:center;">
+                              <button type="button" class="btn btn-sm btn-ghost" id="btn-switch-local-register">Create a local account</button>
+                            </div>`
+                         : ""
+                     }
+                   </form>`
+                : ""
+        }
+
+        ${
+          (auth.oidcEnabled || showLocal) && auth.devAuthEnabled
             ? `<div class="login-divider">or local dev login</div>`
             : ""
         }
@@ -1365,6 +1615,53 @@ function renderLogin(): void {
     </div>
   `;
 
+  document.getElementById("btn-switch-local-register")?.addEventListener("click", () => renderLogin("register"));
+  document.getElementById("btn-switch-local-login")?.addEventListener("click", () => renderLogin("login"));
+
+  (document.getElementById("local-setup-form") as HTMLFormElement | null)?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const username = (document.getElementById("setup-username") as HTMLInputElement).value.trim();
+    const displayName = (document.getElementById("setup-display-name") as HTMLInputElement).value.trim() || undefined;
+    const password = (document.getElementById("setup-password") as HTMLInputElement).value;
+    try {
+      await api.localSetup({ username, password, displayName });
+      if (!completePostLoginRedirect()) {
+        await bootstrapAuthenticated();
+      }
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), "error");
+    }
+  });
+
+  (document.getElementById("local-login-form") as HTMLFormElement | null)?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const username = (document.getElementById("local-username") as HTMLInputElement).value.trim();
+    const password = (document.getElementById("local-password") as HTMLInputElement).value;
+    try {
+      await api.localLogin(username, password);
+      if (!completePostLoginRedirect()) {
+        await bootstrapAuthenticated();
+      }
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), "error");
+    }
+  });
+
+  (document.getElementById("local-register-form") as HTMLFormElement | null)?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const username = (document.getElementById("reg-username") as HTMLInputElement).value.trim();
+    const displayName = (document.getElementById("reg-display-name") as HTMLInputElement).value.trim() || undefined;
+    const password = (document.getElementById("reg-password") as HTMLInputElement).value;
+    try {
+      await api.localRegister({ username, password, displayName });
+      if (!completePostLoginRedirect()) {
+        await bootstrapAuthenticated();
+      }
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), "error");
+    }
+  });
+
   const form = document.getElementById("dev-login-form") as HTMLFormElement | null;
   form?.addEventListener("submit", async (e) => {
     e.preventDefault();
@@ -1382,13 +1679,9 @@ function renderLogin(): void {
 async function doDevLogin(username: string): Promise<void> {
   try {
     await api.devLogin(username);
-    const params = new URLSearchParams(window.location.search);
-    const returnTo = params.get("returnTo");
-    if (returnTo && returnTo.startsWith("/") && !returnTo.startsWith("//") && !returnTo.includes("\\")) {
-      window.location.assign(returnTo);
-      return;
+    if (!completePostLoginRedirect()) {
+      await bootstrapAuthenticated();
     }
-    await bootstrapAuthenticated();
   } catch (err) {
     toast(err instanceof Error ? err.message : String(err), "error");
   }
@@ -1811,16 +2104,22 @@ function renderModal(): void {
                 </select>
               </div>
 
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin:2px 0 6px;flex-wrap:wrap;">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin:2px 0 6px;flex-wrap:wrap;">
                 <label class="checkbox-row" style="margin:0;">
                   <input type="checkbox" id="new-desktop" ${initialTpl?.desktop ? "checked" : ""} />
-                  <span>🖥️ Graphical Desktop (<code>/dev/fb0</code>)</span>
+                  <span>🖥️ Graphical Desktop</span>
                 </label>
-                <select id="new-desktop-size" class="input" style="width:auto;padding:4px 8px;font-size:12px;">
-                  <option value="800x600" ${initialTpl?.desktopSize === "800x600" ? "selected" : ""}>800×600</option>
-                  <option value="1024x640" ${!initialTpl || initialTpl.desktopSize === "1024x640" ? "selected" : ""}>1024×640</option>
-                  <option value="1280x720" ${initialTpl?.desktopSize === "1280x720" ? "selected" : ""}>1280×720</option>
-                </select>
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  <select id="new-desktop-backend" class="input" style="width:auto;padding:4px 8px;font-size:12px;" title="Display backend: Framebuffer (/dev/fb0 Xorg + Computer-Use) or Wayland (wland multi-window compositor)">
+                    <option value="fbdev" ${!initialTpl || initialTpl.desktopBackend !== "wayland" ? "selected" : ""}>Framebuffer (/dev/fb0 · Xorg)</option>
+                    <option value="wayland" ${initialTpl?.desktopBackend === "wayland" ? "selected" : ""}>🪟 Wayland (wland Multi-Window)</option>
+                  </select>
+                  <select id="new-desktop-size" class="input" style="width:auto;padding:4px 8px;font-size:12px;">
+                    <option value="800x600" ${initialTpl?.desktopSize === "800x600" ? "selected" : ""}>800×600</option>
+                    <option value="1024x640" ${!initialTpl || initialTpl.desktopSize === "1024x640" ? "selected" : ""}>1024×640</option>
+                    <option value="1280x720" ${initialTpl?.desktopSize === "1280x720" ? "selected" : ""}>1280×720</option>
+                  </select>
+                </div>
               </div>
               <label class="checkbox-row">
                 <input type="checkbox" id="new-net" ${initialTpl ? (initialTpl.network ? "checked" : "") : "checked"} />
@@ -1875,11 +2174,23 @@ function renderModal(): void {
                     </label>
                     <label class="checkbox-row">
                       <input type="checkbox" id="new-keepalive" ${initialTpl?.keepAlive ? "checked" : ""} />
-                      <span>Keep running (never auto-stop while idle)</span>
+                      <span>Keep running (never auto-stop or hibernate while idle)</span>
                     </label>
                     <label class="checkbox-row">
+                      <input type="checkbox" id="new-autohibernate" ${state.limits?.defaultAutoHibernate ? "checked" : ""} />
+                      <span>💤 Auto-hibernate on idle (RAM checkpoint + 0 B RAM when idle)</span>
+                    </label>
+                    <label class="checkbox-row">
+                      <input type="checkbox" id="new-wake-on-request" checked />
+                      <span>⚡ Wake automatically on HTTP / WebSocket / MCP traffic</span>
+                    </label>
+                    <div class="field" style="margin-top:6px;margin-bottom:6px;">
+                      <label for="new-idle-timeout">Idle Timeout Override (minutes, optional)</label>
+                      <input id="new-idle-timeout" class="input" type="number" min="1" max="1440" placeholder="Server default (${state.limits?.idleTimeoutMinutes ?? 30} min)" />
+                    </div>
+                    <label class="checkbox-row">
                       <input type="checkbox" id="new-autostart-boot" />
-                      <span>Auto-start after app / Cloudron restart</span>
+                      <span>Auto-start after app / container restart</span>
                     </label>
                     <div class="field" style="margin-top:8px;margin-bottom:0;">
                       <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px;flex-wrap:wrap;">
@@ -1953,6 +2264,8 @@ function renderModal(): void {
       }
       (document.getElementById("new-desktop") as HTMLInputElement).checked = tpl.desktop;
       (document.getElementById("new-desktop-size") as HTMLSelectElement).value = tpl.desktopSize;
+      const backendSel = document.getElementById("new-desktop-backend") as HTMLSelectElement | null;
+      if (backendSel) backendSel.value = tpl.desktopBackend === "wayland" ? "wayland" : "fbdev";
       (document.getElementById("new-net") as HTMLInputElement).checked = tpl.network;
       (document.getElementById("new-keepalive") as HTMLInputElement).checked = tpl.keepAlive;
       (document.getElementById("new-startup-cmd") as HTMLTextAreaElement).value = tpl.startupCommand || "";
@@ -2091,6 +2404,7 @@ function renderModal(): void {
           : undefined;
       const desktop = (document.getElementById("new-desktop") as HTMLInputElement).checked;
       const desktopSize = (document.getElementById("new-desktop-size") as HTMLSelectElement).value as DesktopSizePreset;
+      const desktopBackend = ((document.getElementById("new-desktop-backend") as HTMLSelectElement)?.value || "fbdev") as DesktopBackend;
       const browserGpu = (document.getElementById("new-browser-gpu") as HTMLInputElement).checked;
       const browserAudio = (document.getElementById("new-browser-audio") as HTMLInputElement).checked;
       const browserCamera = (document.getElementById("new-browser-camera") as HTMLInputElement).checked;
@@ -2106,6 +2420,18 @@ function renderModal(): void {
         chosenCompute === "server" &&
         Boolean((document.getElementById("new-allow-guest-share") as HTMLInputElement | null)?.checked);
       const keepAlive = chosenCompute === "server" && (document.getElementById("new-keepalive") as HTMLInputElement).checked;
+      const autoHibernate =
+        chosenCompute === "server" && Boolean((document.getElementById("new-autohibernate") as HTMLInputElement | null)?.checked);
+      const wakeOnRequest =
+        chosenCompute === "server"
+          ? ((document.getElementById("new-wake-on-request") as HTMLInputElement | null)?.checked ?? true)
+          : false;
+      const rawIdleTimeout = (document.getElementById("new-idle-timeout") as HTMLInputElement | null)?.value.trim() || "";
+      const parsedIdleTimeout = rawIdleTimeout ? Number.parseInt(rawIdleTimeout, 10) : NaN;
+      const idleTimeoutMinutes =
+        chosenCompute === "server" && Number.isFinite(parsedIdleTimeout) && parsedIdleTimeout >= 1
+          ? Math.min(1440, parsedIdleTimeout)
+          : undefined;
       const autoStartOnBoot = chosenCompute === "server" && (document.getElementById("new-autostart-boot") as HTMLInputElement).checked;
       const startupCommand = chosenCompute === "server" ? (document.getElementById("new-startup-cmd") as HTMLTextAreaElement).value.trim() : "";
       const autoStart = (document.getElementById("new-autostart") as HTMLInputElement).checked;
@@ -2122,6 +2448,7 @@ function renderModal(): void {
           computeMode: chosenCompute,
           desktop,
           desktopSize,
+          desktopBackend,
           browserGpu,
           browserAudio,
           browserCamera,
@@ -2136,6 +2463,9 @@ function renderModal(): void {
           sharedMount,
           allowGuestShare,
           keepAlive,
+          autoHibernate,
+          ...(idleTimeoutMinutes !== undefined ? { idleTimeoutMinutes } : {}),
+          wakeOnRequest,
           autoStartOnBoot,
           startupCommand,
           autoStart: chosenCompute === "server" ? autoStart : false
@@ -2824,16 +3154,22 @@ function renderModal(): void {
                     </div>`
                   : ""
               }
-              <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;margin:4px 0 8px;flex-wrap:wrap;">
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin:4px 0 8px;flex-wrap:wrap;">
                 <label class="checkbox-row" style="margin:0;">
                   <input type="checkbox" id="edit-desktop" ${inst.desktop ? "checked" : ""} />
-                  <span>🖥️ Graphical Desktop (<code>/dev/fb0</code>)</span>
+                  <span>🖥️ Graphical Desktop</span>
                 </label>
-                <select id="edit-desktop-size" class="input" style="width:auto;padding:4px 8px;font-size:12px;">
-                  <option value="800x600" ${inst.desktopSize === "800x600" ? "selected" : ""}>800×600</option>
-                  <option value="1024x640" ${inst.desktopSize === "1024x640" || !inst.desktopSize ? "selected" : ""}>1024×640</option>
-                  <option value="1280x720" ${inst.desktopSize === "1280x720" ? "selected" : ""}>1280×720</option>
-                </select>
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  <select id="edit-desktop-backend" class="input" style="width:auto;padding:4px 8px;font-size:12px;" title="Display backend: Framebuffer (/dev/fb0 Xorg + Computer-Use) or Wayland (wland multi-window compositor)">
+                    <option value="fbdev" ${inst.desktopBackend !== "wayland" ? "selected" : ""}>Framebuffer (/dev/fb0 · Xorg)</option>
+                    <option value="wayland" ${inst.desktopBackend === "wayland" ? "selected" : ""}>🪟 Wayland (wland Multi-Window)</option>
+                  </select>
+                  <select id="edit-desktop-size" class="input" style="width:auto;padding:4px 8px;font-size:12px;">
+                    <option value="800x600" ${inst.desktopSize === "800x600" ? "selected" : ""}>800×600</option>
+                    <option value="1024x640" ${inst.desktopSize === "1024x640" || !inst.desktopSize ? "selected" : ""}>1024×640</option>
+                    <option value="1280x720" ${inst.desktopSize === "1280x720" ? "selected" : ""}>1280×720</option>
+                  </select>
+                </div>
               </div>
               <label class="checkbox-row">
                 <input type="checkbox" id="edit-net" ${inst.network ? "checked" : ""} />
@@ -2882,11 +3218,23 @@ function renderModal(): void {
               </label>
               <label class="checkbox-row">
                 <input type="checkbox" id="edit-keepalive" ${inst.keepAlive ? "checked" : ""} />
-                <span>Keep running — never auto-stop while idle${limits.idleTimeoutMinutes > 0 ? ` (default: ${limits.idleTimeoutMinutes}m)` : ""}</span>
+                <span>Keep running — never auto-stop or hibernate while idle${limits.idleTimeoutMinutes > 0 ? ` (default: ${limits.idleTimeoutMinutes}m)` : ""}</span>
               </label>
               <label class="checkbox-row">
+                <input type="checkbox" id="edit-autohibernate" ${inst.autoHibernate ? "checked" : ""} />
+                <span>💤 Auto-hibernate on idle — save live RAM checkpoint &amp; free 100% RAM (takes effect immediately)</span>
+              </label>
+              <label class="checkbox-row">
+                <input type="checkbox" id="edit-wake-on-request" ${inst.wakeOnRequest !== false ? "checked" : ""} />
+                <span>⚡ Wake automatically on incoming HTTP, WebSocket, or MCP traffic</span>
+              </label>
+              <div class="field" style="margin-top:6px;">
+                <label for="edit-idle-timeout">Idle Timeout Override (minutes, blank = server default ${limits.idleTimeoutMinutes}m)</label>
+                <input id="edit-idle-timeout" class="input" type="number" min="1" max="1440" value="${inst.idleTimeoutMinutes ?? ""}" placeholder="Server default (${limits.idleTimeoutMinutes} min)" />
+              </div>
+              <label class="checkbox-row">
                 <input type="checkbox" id="edit-autostart-boot" ${inst.autoStartOnBoot ? "checked" : ""} />
-                <span>Auto-start automatically after app / Cloudron restart</span>
+                <span>Auto-start automatically after app / container restart</span>
               </label>
               <div class="field" style="margin-top:10px;">
                 <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px;flex-wrap:wrap;">
@@ -3191,6 +3539,7 @@ function renderModal(): void {
       const swapMode = ((document.getElementById("edit-swap-mode") as HTMLSelectElement)?.value || "off") as SwapMode;
       const desktop = (document.getElementById("edit-desktop") as HTMLInputElement).checked;
       const desktopSize = (document.getElementById("edit-desktop-size") as HTMLSelectElement).value as DesktopSizePreset;
+      const desktopBackend = ((document.getElementById("edit-desktop-backend") as HTMLSelectElement)?.value || "fbdev") as DesktopBackend;
       const browserGpu = (document.getElementById("edit-browser-gpu") as HTMLInputElement).checked;
       const browserAudio = (document.getElementById("edit-browser-audio") as HTMLInputElement).checked;
       const browserCamera = (document.getElementById("edit-browser-camera") as HTMLInputElement).checked;
@@ -3207,6 +3556,12 @@ function renderModal(): void {
         .map((s) => s.trim())
         .filter(Boolean);
       const keepAlive = (document.getElementById("edit-keepalive") as HTMLInputElement).checked;
+      const autoHibernate = Boolean((document.getElementById("edit-autohibernate") as HTMLInputElement | null)?.checked);
+      const wakeOnRequest = (document.getElementById("edit-wake-on-request") as HTMLInputElement | null)?.checked ?? true;
+      const rawEditIdle = (document.getElementById("edit-idle-timeout") as HTMLInputElement | null)?.value.trim() || "";
+      const parsedEditIdle = rawEditIdle ? Number.parseInt(rawEditIdle, 10) : NaN;
+      const idleTimeoutMinutes: number | null =
+        rawEditIdle && Number.isFinite(parsedEditIdle) && parsedEditIdle >= 1 ? Math.min(1440, parsedEditIdle) : null;
       const autoStartOnBoot = (document.getElementById("edit-autostart-boot") as HTMLInputElement).checked;
       const startupCommand = (document.getElementById("edit-startup-cmd") as HTMLTextAreaElement).value.trim();
       const tailscale = {
@@ -3235,6 +3590,7 @@ function renderModal(): void {
           computeMode: editComputeMode,
           desktop,
           desktopSize,
+          desktopBackend,
           browserGpu,
           browserAudio,
           browserCamera,
@@ -3249,6 +3605,9 @@ function renderModal(): void {
           allowGuestShare,
           egressPolicy: { mode: egressMode, domains: egressDomains },
           keepAlive,
+          autoHibernate,
+          idleTimeoutMinutes,
+          wakeOnRequest,
           autoStartOnBoot,
           startupCommand,
           tailscale,
@@ -3850,8 +4209,15 @@ function renderModal(): void {
                     (t.startupCommand || "").trim() !== (matchedPreset.startupCommand || "").trim())
               );
               const badges = [
-                `<span class="badge badge-${t.distro}">${escapeHtml(t.distro)}</span>`,
+                t.ociImage
+                  ? `<span class="badge badge-alpine" title="Imported OCI linux/arm64 image: ${escapeHtml(t.ociImage)}">🐳 OCI</span>`
+                  : `<span class="badge badge-${t.distro}">${escapeHtml(t.distro)}</span>`,
                 `<span class="badge badge-muted">${formatBytes(t.diskBytes)}</span>`,
+                t.desktop && t.desktopBackend === "wayland"
+                  ? `<span class="badge badge-base" title="Wayland compositor (wland)">🪟 Wayland</span>`
+                  : t.desktop
+                    ? `<span class="badge badge-muted" title="Framebuffer desktop (/dev/fb0)">🖥️ fbdev</span>`
+                    : "",
                 t.shared ? `<span class="badge badge-base">🌐 Shared</span>` : "",
                 !t.isOwner ? `<span class="badge badge-muted">by ${escapeHtml(t.ownerName)}</span>` : "",
                 t.recipe ? `<span class="badge badge-alpine" title="Built from declarative recipe">📜 Recipe</span>` : "",
@@ -3866,12 +4232,12 @@ function renderModal(): void {
                 <div class="template-row">
                   <div class="template-row-main">
                     <div class="template-row-head">
-                      <strong>📦 ${escapeHtml(t.name)}</strong>
+                      <strong>${t.ociImage ? "🐳" : "📦"} ${escapeHtml(t.name)}</strong>
                       <div class="template-row-badges">${badges}</div>
                     </div>
                     ${t.description ? `<div class="template-row-desc">${escapeHtml(t.description)}</div>` : ""}
                     <div class="template-row-meta">
-                      <code>${escapeHtml(t.id)}</code> · ${t.memoryMiB} MiB · ${t.cpus} vCPU · ${t.diskSizeGiB ?? 4} GiB disk${t.startupCommand ? ` · ⚡ <code>${escapeHtml(t.startupCommand.slice(0, 48))}</code>` : ""}
+                      <code>${escapeHtml(t.id)}</code> · ${t.memoryMiB} MiB · ${t.cpus} vCPU · ${t.diskSizeGiB ?? 4} GiB disk${t.ociImage ? ` · <code>${escapeHtml(t.ociImage)}</code>` : ""}${t.startupCommand ? ` · ⚡ <code>${escapeHtml(t.startupCommand.slice(0, 48))}</code>` : ""}
                     </div>
                   </div>
                   <div class="template-row-actions">
@@ -3892,10 +4258,10 @@ function renderModal(): void {
              <span class="build-job-status" id="tpl-build-status">
                ${
                  activeJob.status === "running"
-                   ? `<span class="spinner spinner-sm" aria-hidden="true"></span><span>Building <strong>${escapeHtml(activeJob.name)}</strong> (${escapeHtml(activeJob.distro)})…</span>`
+                   ? `<span class="spinner spinner-sm" aria-hidden="true"></span><span>${activeJob.id.startsWith("oci-") ? "Importing OCI image" : "Building"} <strong>${escapeHtml(activeJob.name)}</strong> (${escapeHtml(activeJob.distro)})…</span>`
                    : activeJob.status === "succeeded"
-                     ? `<span>✅ Build succeeded: <strong>${escapeHtml(activeJob.name)}</strong></span>`
-                     : `<span>❌ Build failed: <strong>${escapeHtml(activeJob.name)}</strong>${activeJob.error ? ` — ${escapeHtml(activeJob.error)}` : ""}</span>`
+                     ? `<span>✅ Ready: <strong>${escapeHtml(activeJob.name)}</strong></span>`
+                     : `<span>❌ Failed: <strong>${escapeHtml(activeJob.name)}</strong>${activeJob.error ? ` — ${escapeHtml(activeJob.error)}` : ""}</span>`
                }
              </span>
              <span class="build-job-actions">
@@ -3924,19 +4290,78 @@ function renderModal(): void {
         <div class="modal modal-wide modal-flex">
           <div class="modal-head">
             <div class="modal-head-title">
-              <h3>📦 Custom Templates &amp; Blueprint Builder</h3>
+              <h3>📦 Custom Templates, OCI Import &amp; Blueprint Builder</h3>
               <span class="badge badge-muted">${ownedCount} / ${maxTpls} owned</span>
             </div>
             <button type="button" class="btn-icon" id="modal-close-x" aria-label="Close">✕</button>
           </div>
           <div class="modal-scroll">
             <p class="modal-subtitle">
-              Reusable golden images for multi-agent identities or repeatable dev stacks. Secrets &amp; VPN credentials are never stored in templates — every instance created from a template stays 100% isolated.
+              Reusable golden images for multi-agent identities, repeatable dev stacks, or imported <code>linux/arm64</code> OCI/Docker container images (zero Docker daemon required). Secrets &amp; VPN credentials are never stored in templates.
             </p>
 
             <div class="template-list">${listHtml}</div>
 
             ${buildBannerHtml}
+
+            <details class="blueprint-builder" id="oci-import-details">
+              <summary>🐳 Import OCI / Docker Image (<code>linux/arm64</code> · Docker Hub, GHCR, Quay)</summary>
+              <div class="blueprint-body">
+                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin-bottom:10px;">
+                  <span style="font-size:11.5px;color:var(--text-secondary);">Quick images:</span>
+                  <button type="button" class="btn btn-sm preset-pill" data-oci-preset="python:3.12-alpine">🐍 python:3.12-alpine</button>
+                  <button type="button" class="btn btn-sm preset-pill" data-oci-preset="node:22-slim">🟢 node:22-slim</button>
+                  <button type="button" class="btn btn-sm preset-pill" data-oci-preset="ubuntu:24.04">🟠 ubuntu:24.04</button>
+                  <button type="button" class="btn btn-sm preset-pill" data-oci-preset="golang:1.24-alpine">🐹 golang:1.24-alpine</button>
+                </div>
+                <form id="oci-import-form">
+                  <div class="form-grid-2">
+                    <div class="field" style="margin-bottom:8px;">
+                      <label for="oci-image">OCI Image Reference (<code>linux/arm64</code>)</label>
+                      <input id="oci-image" class="input" type="text" required maxlength="512" placeholder="e.g. python:3.12-alpine, ghcr.io/owner/app:latest" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" style="font-family:var(--font-mono);font-size:12px;" />
+                    </div>
+                    <div class="field" style="margin-bottom:8px;">
+                      <label for="oci-name">Template Name (optional)</label>
+                      <input id="oci-name" class="input" type="text" maxlength="48" placeholder="Auto-derived from image name" />
+                    </div>
+                  </div>
+                  <div class="form-grid-2">
+                    <div class="field" style="margin-bottom:8px;">
+                      <label for="oci-startup">Startup Command Override (optional — defaults to OCI CMD/ENTRYPOINT)</label>
+                      <input id="oci-startup" class="input" type="text" maxlength="1024" placeholder="Leave blank to use image CMD" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" style="font-family:var(--font-mono);font-size:12px;" />
+                    </div>
+                    <div class="field" style="margin-bottom:8px;">
+                      <label for="oci-disk">OS Overlay Disk (Sparse)</label>
+                      <select id="oci-disk" class="input">
+                        ${bpDiskOptions
+                          .map((g) => `<option value="${g}" ${g === bpDefaultDisk ? "selected" : ""}>${g} GiB</option>`)
+                          .join("")}
+                      </select>
+                    </div>
+                  </div>
+                  <details style="margin:4px 0 8px;">
+                    <summary style="font-size:12px;color:var(--text-secondary);cursor:pointer;">🔒 Private Registry Credentials (optional, never persisted)</summary>
+                    <div class="form-grid-2" style="margin-top:6px;">
+                      <div class="field" style="margin-bottom:4px;">
+                        <label for="oci-user">Registry Username</label>
+                        <input id="oci-user" class="input" type="text" autocomplete="off" placeholder="e.g. github-user" />
+                      </div>
+                      <div class="field" style="margin-bottom:4px;">
+                        <label for="oci-pass">Registry Password / Token</label>
+                        <input id="oci-pass" class="input" type="password" autocomplete="new-password" placeholder="ghp_... / dckr_pat_..." />
+                      </div>
+                    </div>
+                  </details>
+                  <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-top:4px;">
+                    <label class="checkbox-row" style="margin:0;">
+                      <input type="checkbox" id="oci-shared" />
+                      <span>🌐 Share with all users</span>
+                    </label>
+                    <button type="submit" class="btn btn-primary btn-sm" id="oci-submit" ${activeJob?.status === "running" ? "disabled" : ""}>🐳 Import OCI Image</button>
+                  </div>
+                </form>
+              </div>
+            </details>
 
             <details class="blueprint-builder" id="bp-details" ${state.templates.length === 0 || activeJob ? "open" : ""}>
               <summary id="bp-summary">🔨 Build New Template from Setup Recipe (Mini-Dockerfile)</summary>
@@ -3988,14 +4413,22 @@ function renderModal(): void {
                     <input id="bp-startup" class="input" type="text" maxlength="1024" placeholder="e.g. openterminal --port 8080" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" style="font-family:var(--font-mono);font-size:12px;" />
                   </div>
                   <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-top:4px;">
-                    <div style="display:flex;gap:14px;flex-wrap:wrap;">
+                    <div style="display:flex;gap:12px;align-items:center;flex-wrap:wrap;">
+                      <label class="checkbox-row" style="margin:0;">
+                        <input type="checkbox" id="bp-desktop" />
+                        <span>🖥️ Graphical Desktop</span>
+                      </label>
+                      <select id="bp-desktop-backend" class="input" style="width:auto;padding:3px 7px;font-size:12px;">
+                        <option value="fbdev">fbdev (Xorg)</option>
+                        <option value="wayland">🪟 Wayland (wland)</option>
+                      </select>
                       <label class="checkbox-row" style="margin:0;">
                         <input type="checkbox" id="bp-keepalive" />
                         <span>Default Keep Alive</span>
                       </label>
                       <label class="checkbox-row" style="margin:0;">
                         <input type="checkbox" id="bp-shared" />
-                        <span>🌐 Share with all Cloudron users</span>
+                        <span>🌐 Share with all users</span>
                       </label>
                     </div>
                     <button type="submit" class="btn btn-primary btn-sm" id="bp-submit" ${activeJob?.status === "running" ? "disabled" : ""}>🔨 Build Template</button>
@@ -4146,11 +4579,19 @@ function renderModal(): void {
         const existingSamePreset = !editingTemplateId
           ? state.templates.find((t) => t.isOwner && t.name === preset.name && t.distro === preset.distro)
           : undefined;
+        const bpDesktopEl = document.getElementById("bp-desktop") as HTMLInputElement | null;
+        const bpDesktopBackendEl = document.getElementById("bp-desktop-backend") as HTMLSelectElement | null;
         if (editingTemplateId && bpDistroEl.value === preset.distro) {
           // Stay in edit mode so clicking a preset pill updates the currently edited template in place
           bpDescEl.value = preset.description;
           bpRecipeEl.value = preset.recipe;
           bpStartupEl.value = preset.startupCommand || "";
+          if (bpDesktopEl) bpDesktopEl.checked = Boolean(preset.desktop);
+          if (bpDesktopBackendEl) bpDesktopBackendEl.value = preset.desktopBackend === "wayland" ? "wayland" : "fbdev";
+          if (preset.diskSizeGiB) {
+            const targetDisk = bpDiskOptions.find((g) => g >= preset.diskSizeGiB!) ?? bpDiskOptions[bpDiskOptions.length - 1];
+            if (targetDisk) bpDiskEl.value = String(targetDisk);
+          }
           bpEditLabel.textContent = `✎ Loaded latest "${preset.label}" recipe into "${bpNameEl.value}" — submitting will rebuild in place`;
           toast(`Loaded latest "${preset.label}" recipe into "${bpNameEl.value}"`, "info");
         } else if (existingSamePreset) {
@@ -4160,12 +4601,17 @@ function renderModal(): void {
           bpNameEl.disabled = true;
           bpDistroEl.value = existingSamePreset.distro;
           bpDistroEl.disabled = true;
-          const tplDisk = existingSamePreset.diskSizeGiB ?? bpDefaultDisk;
+          const tplDisk = existingSamePreset.diskSizeGiB ?? preset.diskSizeGiB ?? bpDefaultDisk;
           const targetDisk = bpDiskOptions.find((g) => g >= tplDisk) ?? bpDiskOptions[bpDiskOptions.length - 1];
           if (targetDisk) bpDiskEl.value = String(targetDisk);
           bpDescEl.value = preset.description;
           bpRecipeEl.value = preset.recipe;
           bpStartupEl.value = preset.startupCommand || "";
+          if (bpDesktopEl) bpDesktopEl.checked = Boolean(preset.desktop ?? existingSamePreset.desktop);
+          if (bpDesktopBackendEl) {
+            bpDesktopBackendEl.value =
+              (preset.desktopBackend ?? existingSamePreset.desktopBackend) === "wayland" ? "wayland" : "fbdev";
+          }
           bpKeepAliveEl.checked = existingSamePreset.keepAlive;
           bpSharedEl.checked = existingSamePreset.shared;
           bpEditLabel.textContent = `↻ Updating existing "${existingSamePreset.name}" with latest preset — submitting will rebuild in place`;
@@ -4175,11 +4621,61 @@ function renderModal(): void {
           exitEditMode();
           bpNameEl.value = preset.name;
           bpDistroEl.value = preset.distro;
+          if (preset.diskSizeGiB) {
+            const targetDisk = bpDiskOptions.find((g) => g >= preset.diskSizeGiB!) ?? bpDiskOptions[bpDiskOptions.length - 1];
+            if (targetDisk) bpDiskEl.value = String(targetDisk);
+          }
           bpDescEl.value = preset.description;
           bpRecipeEl.value = preset.recipe;
           bpStartupEl.value = preset.startupCommand || "";
+          if (bpDesktopEl) bpDesktopEl.checked = Boolean(preset.desktop);
+          if (bpDesktopBackendEl) bpDesktopBackendEl.value = preset.desktopBackend === "wayland" ? "wayland" : "fbdev";
         }
       });
+    });
+
+    layer.querySelectorAll<HTMLButtonElement>("[data-oci-preset]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const ref = btn.dataset.ociPreset || "";
+        const imgEl = document.getElementById("oci-image") as HTMLInputElement | null;
+        if (imgEl && ref) {
+          imgEl.value = ref;
+          imgEl.focus();
+        }
+      });
+    });
+
+    layer.querySelector("#oci-import-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const image = (document.getElementById("oci-image") as HTMLInputElement).value.trim();
+      const name = (document.getElementById("oci-name") as HTMLInputElement).value.trim() || undefined;
+      const startupCommand = (document.getElementById("oci-startup") as HTMLInputElement).value.trim() || undefined;
+      const diskSizeGiB = Number((document.getElementById("oci-disk") as HTMLSelectElement).value) || bpDefaultDisk;
+      const username = (document.getElementById("oci-user") as HTMLInputElement).value.trim() || undefined;
+      const password = (document.getElementById("oci-pass") as HTMLInputElement).value || undefined;
+      const shared = (document.getElementById("oci-shared") as HTMLInputElement).checked;
+      const submitBtn = document.getElementById("oci-submit") as HTMLButtonElement;
+      if (!image) return;
+      submitBtn.disabled = true;
+      submitBtn.textContent = "Importing OCI image...";
+      try {
+        const { job } = await api.importOciTemplate({
+          image,
+          name,
+          startupCommand,
+          diskSizeGiB,
+          shared,
+          ...(username ? { username } : {}),
+          ...(password ? { password } : {})
+        });
+        state.activeBuildJob = job;
+        renderApp(false);
+        renderModal();
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), "error");
+        submitBtn.disabled = false;
+        submitBtn.textContent = "🐳 Import OCI Image";
+      }
     });
 
     layer.querySelectorAll<HTMLButtonElement>("[data-tpl-update-preset]").forEach((btn) => {
@@ -4194,7 +4690,11 @@ function renderModal(): void {
             description: preset.description,
             startupCommand: preset.startupCommand || ""
           });
-          const { job } = await api.rebuildTemplate(id, { recipe: preset.recipe });
+          const { job } = await api.rebuildTemplate(id, {
+            recipe: preset.recipe,
+            desktop: preset.desktop,
+            desktopBackend: preset.desktopBackend
+          });
           state.activeBuildJob = job;
           renderApp(false);
           renderModal();
@@ -4221,6 +4721,10 @@ function renderModal(): void {
         bpDescEl.value = tpl.description || "";
         bpRecipeEl.value = tpl.recipe || "";
         bpStartupEl.value = tpl.startupCommand || "";
+        const bpDesktopEl = document.getElementById("bp-desktop") as HTMLInputElement | null;
+        if (bpDesktopEl) bpDesktopEl.checked = Boolean(tpl.desktop);
+        const bpDesktopBackendEl = document.getElementById("bp-desktop-backend") as HTMLSelectElement | null;
+        if (bpDesktopBackendEl) bpDesktopBackendEl.value = tpl.desktopBackend === "wayland" ? "wayland" : "fbdev";
         bpKeepAliveEl.checked = tpl.keepAlive;
         bpSharedEl.checked = tpl.shared;
         bpEditLabel.textContent = `✎ Editing recipe for "${tpl.name}" — submitting will rebuild in place`;
@@ -4239,6 +4743,9 @@ function renderModal(): void {
       const description = bpDescEl.value.trim();
       const recipe = bpRecipeEl.value.trim();
       const startupCommand = bpStartupEl.value.trim();
+      const desktop = Boolean((document.getElementById("bp-desktop") as HTMLInputElement | null)?.checked);
+      const desktopBackend = ((document.getElementById("bp-desktop-backend") as HTMLSelectElement | null)?.value ||
+        "fbdev") as DesktopBackend;
       const keepAlive = bpKeepAliveEl.checked;
       const shared = bpSharedEl.checked;
       bpSubmitEl.disabled = true;
@@ -4246,7 +4753,12 @@ function renderModal(): void {
       try {
         if (editingTemplateId) {
           await api.updateTemplate(editingTemplateId, { description, startupCommand, keepAlive, shared });
-          const { job } = await api.rebuildTemplate(editingTemplateId, { recipe, diskSizeGiB });
+          const { job } = await api.rebuildTemplate(editingTemplateId, {
+            recipe,
+            diskSizeGiB,
+            desktop,
+            desktopBackend
+          });
           state.activeBuildJob = job;
         } else {
           const { job } = await api.buildTemplate({
@@ -4254,6 +4766,8 @@ function renderModal(): void {
             description,
             distro,
             diskSizeGiB,
+            desktop,
+            desktopBackend,
             recipe,
             startupCommand,
             keepAlive,
@@ -4780,6 +5294,201 @@ function renderModal(): void {
       renderModal();
       toast(`Saved snippet "${title}"`, "success");
     });
+  } else if (state.modal === "ssh" && inst) {
+    const info = state.sshInfo;
+    const sshdBadge = info
+      ? info.sshdListening
+        ? `<span class="badge badge-alpine">● sshd listening on :${info.port}</span>`
+        : `<span class="badge badge-muted">○ sshd not running on :${info.port}</span>`
+      : `<span class="badge badge-muted">Loading…</span>`;
+
+    layer.innerHTML = `
+      <div class="modal-backdrop" id="modal-backdrop">
+        <div class="modal modal-wide modal-flex">
+          <div class="modal-head">
+            <div class="modal-head-title">
+              <h3>💻 SSH &amp; VS Code / Cursor Remote</h3>
+              ${sshdBadge}
+            </div>
+            <button type="button" class="btn-icon" id="modal-close-x" aria-label="Close">✕</button>
+          </div>
+          <div class="modal-scroll">
+            <p class="modal-subtitle">
+              Connect natively with <strong>VS Code Remote-SSH</strong>, <strong>Cursor</strong>, or any terminal over Kernbox's authenticated WebSocket tunnel — no public SSH port exposed, 100% Cloudron-compatible, and auto-wakes hibernated VMs.
+            </p>
+
+            <form id="ssh-setup-form" style="padding:12px 14px;border-radius:10px;background:var(--bg-root);border:1px solid var(--border);margin-bottom:14px;">
+              <div style="font-size:12.5px;font-weight:600;margin-bottom:8px;">1. One-Click OpenSSH Setup inside "${escapeHtml(inst.name)}"</div>
+              <div class="field" style="margin-bottom:8px;">
+                <label for="ssh-pubkeys">SSH Public Key(s) (paste <code>~/.ssh/id_ed25519.pub</code> — one per line)</label>
+                <textarea id="ssh-pubkeys" class="input" rows="3" required placeholder="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... you@laptop" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false" style="font-family:var(--font-mono);font-size:12px;"></textarea>
+              </div>
+              <div class="form-grid-2" style="margin-bottom:6px;">
+                <div class="field" style="margin-bottom:4px;">
+                  <label for="ssh-username">Login User</label>
+                  <select id="ssh-username" class="input">
+                    <option value="user" selected>user (recommended)</option>
+                    <option value="root">root</option>
+                  </select>
+                </div>
+                <div class="field" style="margin-bottom:4px;">
+                  <label for="ssh-port">Guest Loopback Port</label>
+                  <input id="ssh-port" class="input" type="number" min="1" max="65535" value="${info?.port ?? 22}" />
+                </div>
+              </div>
+              <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-top:6px;">
+                <div style="display:flex;gap:12px;flex-wrap:wrap;">
+                  <label class="checkbox-row" style="margin:0;">
+                    <input type="checkbox" id="ssh-vscode-deps" checked />
+                    <span>Install VS Code / Cursor server deps</span>
+                  </label>
+                  <label class="checkbox-row" style="margin:0;">
+                    <input type="checkbox" id="ssh-persist" checked />
+                    <span>Auto-start sshd on boot</span>
+                  </label>
+                </div>
+                <button type="submit" class="btn btn-primary btn-sm" id="ssh-setup-submit">🔧 Install &amp; Start sshd</button>
+              </div>
+            </form>
+
+            ${
+              info
+                ? `
+              <div style="display:flex;flex-direction:column;gap:12px;">
+                <div>
+                  <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px;">
+                    <span style="font-size:12px;font-weight:600;">2. Install <code>kernbox-ssh</code> CLI on your laptop (Node.js ≥ 18, zero deps)</span>
+                    <button type="button" class="btn btn-sm btn-ghost" data-copy-ssh="cli">📋 Copy</button>
+                  </div>
+                  <pre class="build-log" id="ssh-code-cli" style="max-height:90px;margin:0;">${escapeHtml(info.cliInstallCommand)}</pre>
+                </div>
+
+                <div>
+                  <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px;">
+                    <span style="font-size:12px;font-weight:600;">3. Add to <code>~/.ssh/config</code> (create an <code>exec</code>-scope API Token in 🔑 API Tokens)</span>
+                    <button type="button" class="btn btn-sm btn-ghost" data-copy-ssh="config">📋 Copy</button>
+                  </div>
+                  <pre class="build-log" id="ssh-code-config" style="max-height:150px;margin:0;">${escapeHtml(info.sshConfig)}</pre>
+                </div>
+
+                <div>
+                  <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px;">
+                    <span style="font-size:12px;font-weight:600;">4. Connect with Terminal, VS Code, or Cursor</span>
+                    <div style="display:flex;gap:6px;">
+                      <button type="button" class="btn btn-sm btn-ghost" data-copy-ssh="ssh">📋 SSH</button>
+                      <button type="button" class="btn btn-sm btn-ghost" data-copy-ssh="vscode">📋 VS Code</button>
+                      <button type="button" class="btn btn-sm btn-ghost" data-copy-ssh="cursor">📋 Cursor</button>
+                    </div>
+                  </div>
+                  <pre class="build-log" style="max-height:110px;margin:0;">${escapeHtml(`${info.sshCommand}\n${info.vscodeCommand}\n${info.cursorCommand}`)}</pre>
+                </div>
+              </div>
+            `
+                : `<div class="template-empty">Loading SSH connection guide…</div>`
+            }
+          </div>
+          <div class="modal-actions">
+            <button type="button" class="btn btn-sm" id="ssh-open-tokens">🔑 Create API Token</button>
+            <button type="button" class="btn" id="modal-cancel">Close</button>
+          </div>
+        </div>
+      </div>
+    `;
+
+    layer.querySelector("#modal-close-x")?.addEventListener("click", () => {
+      state.modal = null;
+      renderModal();
+    });
+    layer.querySelector("#modal-cancel")?.addEventListener("click", () => {
+      state.modal = null;
+      renderModal();
+    });
+    layer.querySelector("#ssh-open-tokens")?.addEventListener("click", async () => {
+      try {
+        state.apiTokens = (await api.listTokens()).tokens;
+      } catch {
+        state.apiTokens = [];
+      }
+      state.newlyCreatedToken = null;
+      state.modal = "api-tokens";
+      renderModal();
+    });
+
+    layer.querySelectorAll<HTMLButtonElement>("[data-copy-ssh]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        if (!state.sshInfo) return;
+        const kind = btn.dataset.copySsh;
+        const text =
+          kind === "cli"
+            ? state.sshInfo.cliInstallCommand
+            : kind === "config"
+              ? state.sshInfo.sshConfig
+              : kind === "vscode"
+                ? state.sshInfo.vscodeCommand
+                : kind === "cursor"
+                  ? state.sshInfo.cursorCommand
+                  : state.sshInfo.sshCommand;
+        try {
+          await navigator.clipboard.writeText(text);
+          toast("Copied to clipboard", "success");
+        } catch {
+          toast("Copy failed — select and copy manually", "error");
+        }
+      });
+    });
+
+    layer.querySelector("#ssh-setup-form")?.addEventListener("submit", async (e) => {
+      e.preventDefault();
+      const rawKeys = (document.getElementById("ssh-pubkeys") as HTMLTextAreaElement).value;
+      const publicKeys = rawKeys
+        .split(/\r?\n/)
+        .map((s) => s.trim())
+        .filter((s) => s && !s.startsWith("#"));
+      if (publicKeys.length === 0) {
+        toast("Paste at least one OpenSSH public key (e.g. ssh-ed25519 ...)", "error");
+        return;
+      }
+      const username = ((document.getElementById("ssh-username") as HTMLSelectElement).value === "root"
+        ? "root"
+        : "user") as "user" | "root";
+      const port = Number.parseInt((document.getElementById("ssh-port") as HTMLInputElement).value, 10) || 22;
+      const installVsCodeDeps = (document.getElementById("ssh-vscode-deps") as HTMLInputElement).checked;
+      const persistOnBoot = (document.getElementById("ssh-persist") as HTMLInputElement).checked;
+      const btn = document.getElementById("ssh-setup-submit") as HTMLButtonElement;
+      btn.disabled = true;
+      btn.textContent = "Installing & starting sshd…";
+      try {
+        const res = await api.setupInstanceSsh(inst.id, {
+          publicKeys,
+          port,
+          username,
+          allowRoot: username === "root",
+          installVsCodeDeps,
+          persistOnBoot,
+          autoStart: true
+        });
+        state.sshInfo = {
+          instanceId: res.instanceId,
+          instanceName: res.instanceName,
+          port: res.port,
+          username: res.username,
+          sshdListening: res.sshdRunning,
+          hostAlias: state.sshInfo?.hostAlias || `kernbox-${inst.id}`,
+          cliInstallCommand: res.cliInstallCommand,
+          sshConfig: res.sshConfig,
+          sshCommand: res.sshCommand,
+          vscodeCommand: res.vscodeCommand,
+          cursorCommand: res.cursorCommand
+        };
+        await refreshInstances(false);
+        renderModal();
+        toast(`OpenSSH ready on :${res.port} (${res.keysAdded} key${res.keysAdded === 1 ? "" : "s"} authorized)`, "success");
+      } catch (err) {
+        toast(err instanceof Error ? err.message : String(err), "error");
+        btn.disabled = false;
+        btn.textContent = "🔧 Install & Start sshd";
+      }
+    });
   } else if (state.modal === "mobile-actions" && inst) {
     const isRunning = inst.status === "running";
     layer.innerHTML = `
@@ -5236,15 +5945,22 @@ function ensureWorkspaceShell(): void {
   });
 
   const desktopHostEl = document.getElementById("desktop-host")!;
+  const switchToShell = () => {
+    const cur = selectedInstance();
+    if (!cur) return;
+    state.activeTabId = cur.terminals[0]?.id ?? (cur.computeMode === "browser" ? null : "default");
+    renderApp(true);
+  };
   desktopCtrl = new DesktopViewController(desktopHostEl, browserVms, {
     onInstallDesktop: (target, layout) => void launchDesktopSession(target, true, layout),
     onStartDesktop: (target) => void launchDesktopSession(target, false),
-    onSwitchToShell: () => {
-      const cur = selectedInstance();
-      if (!cur) return;
-      state.activeTabId = cur.terminals[0]?.id ?? (cur.computeMode === "browser" ? null : "default");
-      renderApp(true);
-    },
+    onSwitchToShell: switchToShell,
+    onNotify: (msg, kind) => toast(msg, kind ?? "info")
+  });
+  waylandCtrl = new WaylandViewController(desktopHostEl, browserVms, {
+    onInstallWaylandApps: (target) => void launchWaylandSession(target, true, "foot"),
+    onLaunchWaylandApp: (target, cmd) => void launchWaylandSession(target, false, cmd),
+    onSwitchToShell: switchToShell,
     onNotify: (msg, kind) => toast(msg, kind ?? "info")
   });
 
@@ -5588,7 +6304,7 @@ function renderApp(connectIfRunning: boolean): void {
       <div class="avatar">${escapeHtml(initials(user.name))}</div>
       <div class="user-info">
         <div class="user-name">${escapeHtml(user.name)}</div>
-        <div class="user-sub">${escapeHtml(user.authMode === "oidc" ? state.auth.providerName : "Local Dev")} · @${escapeHtml(user.username)}</div>
+        <div class="user-sub">${escapeHtml(user.authMode === "oidc" ? state.auth.providerName : user.authMode === "local" ? (user.role === "admin" ? "Local Admin" : "Local Account") : "Local Dev")} · @${escapeHtml(user.username)}</div>
       </div>
       <a class="btn-ghost btn-sm" href="${DOCS_URL}/" target="_blank" rel="noopener" style="text-decoration:none;" title="Open Kernbox Documentation &amp; Guides">📖</a>
       <button class="btn-ghost btn-sm" id="btn-logout" title="Sign out">Out</button>
@@ -5694,11 +6410,17 @@ function renderApp(connectIfRunning: boolean): void {
   }
 
   const isRunning = inst.status === "running";
-  const isBusy = state.busyAction !== null || inst.status === "starting" || inst.status === "stopping";
+  const isHibernated = inst.status === "hibernated";
+  const isBusy =
+    state.busyAction !== null ||
+    inst.status === "starting" ||
+    inst.status === "stopping" ||
+    inst.status === "hibernating" ||
+    inst.status === "waking";
   const metaSummaryParts = [
     `${inst.cpus} vCPU · ${inst.memoryMiB} MiB`,
     `${formatBytes(inst.diskUsageBytes + inst.workUsageBytes)}`,
-    inst.stats ? `up ${formatUptime(inst.stats.uptimeMs)}` : inst.network ? "net" : "offline"
+    inst.stats ? `up ${formatUptime(inst.stats.uptimeMs)}` : isHibernated ? "hibernated" : inst.network ? "net" : "offline"
   ];
 
   topbarEl.innerHTML = `
@@ -5707,18 +6429,29 @@ function renderApp(connectIfRunning: boolean): void {
       <button class="btn btn-sm mobile-only" id="btn-open-sidebar" title="Switch instance" aria-label="Switch instance">☰</button>
       <span class="status-dot ${inst.status}" title="Status: ${statusLabel(inst.status)}"></span>
       <span class="active-title" title="${escapeHtml(inst.name)}">${escapeHtml(inst.name)}</span>
-      <span class="badge badge-${inst.distro}" title="Base distro: ${escapeHtml(inst.distro)}">${inst.distro}</span>
+      ${
+        inst.ociImage
+          ? `<span class="badge badge-alpine" title="Imported OCI linux/arm64 image: ${escapeHtml(inst.ociImage)}">🐳 OCI</span>`
+          : `<span class="badge badge-${inst.distro}" title="Base distro: ${escapeHtml(inst.distro)}">${inst.distro}</span>`
+      }
       <span class="topbar-meta" title="OS ${formatBytes(inst.diskUsageBytes)} / ${inst.diskSizeGiB ?? 4} GiB · /work ${formatBytes(inst.workUsageBytes)}${inst.stats ? ` · JIT ${inst.stats.jitCompiled}` : ""}">${escapeHtml(metaSummaryParts.join(" · "))}</span>
       <div class="topbar-flags">
         ${
           inst.computeMode === "browser"
-            ? `<span class="flag-chip teal" title="Running locally on your browser CPU & RAM (0% Cloudron server load)">💻 Local</span>`
+            ? `<span class="flag-chip teal" title="Running locally on your browser CPU & RAM (0% server load)">💻 Local</span>`
             : ""
         }
-        ${inst.desktop ? `<span class="flag-chip ${inst.displayActive ? "green" : ""}" title="Graphical Desktop (/dev/fb0 · ${inst.desktopSize})">🖥️</span>` : ""}
+        ${
+          inst.desktop
+            ? inst.desktopBackend === "wayland"
+              ? `<span class="flag-chip accent" title="Wayland Multi-Window Desktop (wland)">🪟 Wayland</span>`
+              : `<span class="flag-chip ${inst.displayActive ? "green" : ""}" title="Graphical Desktop (/dev/fb0 · ${inst.desktopSize})">🖥️</span>`
+            : ""
+        }
         ${inst.sharedMount && inst.sharedMount !== "off" ? `<span class="flag-chip teal" title="Per-user shared folder mounted at /shared (${inst.sharedMount})">📂 /shared:${inst.sharedMount}</span>` : ""}
         ${inst.keepAlive ? `<span class="flag-chip accent" title="Keep running (idle auto-stop disabled)">∞</span>` : ""}
-        ${inst.autoStartOnBoot ? `<span class="flag-chip green" title="Auto-starts on Cloudron/app restart">↻</span>` : ""}
+        ${inst.autoHibernate && !inst.keepAlive ? `<span class="flag-chip accent" title="Auto-hibernate on idle${inst.idleTimeoutMinutes ? ` (${inst.idleTimeoutMinutes}m)` : ""}${inst.wakeOnRequest !== false ? " · Wake-on-Request enabled" : ""}">💤 Auto</span>` : ""}
+        ${inst.autoStartOnBoot ? `<span class="flag-chip green" title="Auto-starts on container/app restart">↻</span>` : ""}
         ${inst.startupCommand ? `<span class="flag-chip" title="Startup command: ${escapeHtml(inst.startupCommand)}">⚡</span>` : ""}
         ${inst.egressPolicy && inst.egressPolicy.mode !== "allow-all" ? `<span class="flag-chip amber" title="Outbound egress ${escapeHtml(inst.egressPolicy.mode)} (${inst.egressPolicy.domains.length} rule(s))">🛡️ ${escapeHtml(inst.egressPolicy.mode === "allowlist" ? "Allow" : "Deny")}</span>` : ""}
         ${inst.snapshotCount > 0 ? `<button type="button" class="flag-chip accent" id="chip-snapshots" style="border:none;cursor:pointer;" title="${inst.snapshotCount} saved VM snapshot(s) — click to manage">📸 ${inst.snapshotCount}</button>` : ""}
@@ -5770,12 +6503,14 @@ function renderApp(connectIfRunning: boolean): void {
     <div class="topbar-actions">
       ${
         isRunning
-          ? `<button class="btn btn-sm" id="act-stop" title="Stop instance cleanly (persists OS &amp; /work)" ${isBusy ? "disabled" : ""}>Stop</button>`
-          : `<button class="btn btn-primary btn-sm" id="act-start" title="Boot this instance" ${isBusy ? "disabled" : ""}>Start</button>`
+          ? `${inst.computeMode !== "browser" ? `<button class="btn btn-sm desktop-only" id="act-hibernate" title="Hibernate instance to live RAM checkpoint (0 B RAM in use, instant wake)" ${isBusy ? "disabled" : ""}>💤 Hibernate</button>` : ""}<button class="btn btn-sm" id="act-stop" title="Stop instance cleanly (persists OS &amp; /work)" ${isBusy ? "disabled" : ""}>Stop</button>`
+          : isHibernated
+            ? `<button class="btn btn-primary btn-sm" id="act-start" title="Wake from hibernation RAM checkpoint" ${isBusy ? "disabled" : ""}>⚡ Wake</button>`
+            : `<button class="btn btn-primary btn-sm" id="act-start" title="Boot this instance" ${isBusy ? "disabled" : ""}>Start</button>`
       }
       ${
         inst.computeMode === "browser" && isRunning
-          ? `<button class="btn btn-sm" id="act-sync-work" title="Sync browser /work files to Cloudron /app/data">⇅ Sync</button>`
+          ? `<button class="btn btn-sm" id="act-sync-work" title="Sync browser /work files to server storage">⇅ Sync</button>`
           : ""
       }
       ${
@@ -5786,7 +6521,8 @@ function renderApp(connectIfRunning: boolean): void {
       <button class="btn btn-sm ${state.filesOpen ? "is-active" : ""}" id="act-files" title="Toggle /work file browser &amp; inline editor">/work</button>
       ${
         inst.computeMode !== "browser"
-          ? `<button class="btn btn-sm desktop-only" id="act-preview" title="Bind Cloudron alias domains, open port previews, or create public share links">🌐 Domains &amp; Preview${inst.publicShareCount + (inst.domainRouteCount ?? 0) > 0 ? ` · ${inst.publicShareCount + (inst.domainRouteCount ?? 0)}` : ""}</button>`
+          ? `<button class="btn btn-sm desktop-only" id="act-ssh" title="Connect via VS Code / Cursor Remote-SSH over WebSocket">💻 SSH</button>
+             <button class="btn btn-sm desktop-only" id="act-preview" title="Bind custom domains, open port previews, or create public share links">🌐 Domains &amp; Preview${inst.publicShareCount + (inst.domainRouteCount ?? 0) > 0 ? ` · ${inst.publicShareCount + (inst.domainRouteCount ?? 0)}` : ""}</button>`
           : ""
       }
       <button class="btn btn-sm desktop-only" id="act-snippets" title="Quick Snippets" aria-label="Quick Snippets">⚡</button>
@@ -5795,7 +6531,10 @@ function renderApp(connectIfRunning: boolean): void {
         ${
           state.moreMenuOpen
             ? `<div class="dropdown-menu" id="desktop-more-menu">
+                 ${isRunning && inst.computeMode !== "browser" ? `<button class="dropdown-item" id="dm-hibernate" ${isBusy ? "disabled" : ""}><span>💤 Hibernate Instance</span><span class="dropdown-hint">0 B RAM</span></button>` : ""}
+                 ${isHibernated ? `<button class="dropdown-item" id="dm-cold-boot" ${isBusy ? "disabled" : ""}><span>↻ Cold Boot (discard RAM)</span></button>` : ""}
                  ${isRunning ? `<button class="dropdown-item" id="dm-restart" ${isBusy ? "disabled" : ""}><span>↻ Restart Instance</span></button>` : ""}
+                 ${inst.computeMode !== "browser" ? `<button class="dropdown-item" id="dm-ssh"><span>💻 SSH / VS Code Remote</span><span class="dropdown-hint">WS Tunnel</span></button>` : ""}
                  <button class="dropdown-item" id="dm-snapshots"><span>📸 ${inst.computeMode === "browser" ? "Local Checkpoint" : "Snapshots"}</span>${inst.computeMode === "browser" ? `<span class="dropdown-hint">${browserVms.getLocalSnapshotMeta(inst.id) ? "Saved" : "OPFS/IDB"}</span>` : inst.snapshotCount > 0 ? `<span class="dropdown-hint">${inst.snapshotCount}</span>` : `<span class="dropdown-hint">RAM+Disk</span>`}</button>
                  ${inst.computeMode === "browser" ? `<button class="dropdown-item" id="dm-hardware"><span>🔌 Hardware Devices</span><span class="dropdown-hint">Serial/USB/BLE</span></button>` : ""}
                  <button class="dropdown-item" id="dm-settings" ${isBusy ? "disabled" : ""}><span>⚙ Settings</span><span class="dropdown-hint">RAM / Disk / Boot</span></button>
@@ -5831,6 +6570,21 @@ function renderApp(connectIfRunning: boolean): void {
     state.modal = "snippets";
     renderModal();
   });
+  const openSshModal = async () => {
+    state.moreMenuOpen = false;
+    state.sshInfo = null;
+    state.modal = "ssh";
+    renderApp(false);
+    renderModal();
+    try {
+      state.sshInfo = await api.getSshInfo(inst.id);
+      if (state.modal === "ssh") renderModal();
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err), "error");
+    }
+  };
+  document.getElementById("act-ssh")?.addEventListener("click", () => void openSshModal());
+  document.getElementById("dm-ssh")?.addEventListener("click", () => void openSshModal());
   const openHardwareModal = () => {
     state.moreMenuOpen = false;
     state.modal = "hardware";
@@ -5843,6 +6597,18 @@ function renderApp(connectIfRunning: boolean): void {
   document.getElementById("act-start")?.addEventListener("click", () => {
     state.moreMenuOpen = false;
     void handleStart(inst.id);
+  });
+  document.getElementById("act-hibernate")?.addEventListener("click", () => {
+    state.moreMenuOpen = false;
+    void handleHibernate(inst.id);
+  });
+  document.getElementById("dm-hibernate")?.addEventListener("click", () => {
+    state.moreMenuOpen = false;
+    void handleHibernate(inst.id);
+  });
+  document.getElementById("dm-cold-boot")?.addEventListener("click", () => {
+    state.moreMenuOpen = false;
+    void handleStart(inst.id, { cold: true });
   });
   document.getElementById("act-stop")?.addEventListener("click", () => {
     state.moreMenuOpen = false;
@@ -6062,9 +6828,16 @@ function renderApp(connectIfRunning: boolean): void {
       document.getElementById("term-keybar")?.classList.remove("visible");
       document.getElementById("search-bar")!.style.display = "none";
       desktopHostEl.classList.add("visible");
-      desktopCtrl?.mount(inst);
+      if (inst.desktopBackend === "wayland") {
+        desktopCtrl?.unmount();
+        waylandCtrl?.mount(inst);
+      } else {
+        waylandCtrl?.unmount();
+        desktopCtrl?.mount(inst);
+      }
     } else {
       desktopCtrl?.unmount();
+      waylandCtrl?.unmount();
       desktopHostEl.classList.remove("visible");
       xtermHostEl.style.display = "block";
       document.getElementById("term-keybar")?.classList.toggle("visible", state.keybarVisible);
@@ -6090,21 +6863,32 @@ function renderApp(connectIfRunning: boolean): void {
     document.getElementById("term-keybar")?.classList.remove("visible");
     const browserSupport = isBrowserComputeSupported();
     const browserBlockedHere = inst.computeMode === "browser" && !browserSupport.ok;
-    const isTransitioning = inst.status === "starting" || inst.status === "stopping";
-    const statusLabel =
+    const isTransitioning =
+      inst.status === "starting" ||
+      inst.status === "stopping" ||
+      inst.status === "hibernating" ||
+      inst.status === "waking";
+    const isHibernatedStage = inst.status === "hibernated";
+    const stageStatusText =
       inst.status === "starting"
         ? inst.computeMode === "browser"
           ? "Booting Linux kernel locally in your browser…"
           : "Booting Linux kernel…"
-        : inst.status === "stopping"
-          ? inst.computeMode === "browser"
-            ? "Syncing /work to Cloudron & stopping…"
-            : "Syncing disks & shutting down…"
-          : browserBlockedHere
-            ? browserSupport.reason || "Browser-Compute is not supported in this browser."
-            : inst.computeMode === "browser"
-              ? "Browser-VM is stopped — runs locally on your CPU & RAM with 0% server load."
-              : "Instance is stopped. Start it to attach a shell or graphical desktop.";
+        : inst.status === "waking"
+          ? "Waking instance from RAM checkpoint…"
+          : inst.status === "hibernating"
+            ? "Saving live RAM checkpoint & releasing memory…"
+            : inst.status === "stopping"
+              ? inst.computeMode === "browser"
+                ? "Syncing /work to server & stopping…"
+                : "Syncing disks & shutting down…"
+              : isHibernatedStage
+                ? `Hibernated (0 B RAM in use${inst.hibernateSizeBytes ? ` · ${formatBytes(inst.hibernateSizeBytes)} RAM checkpoint` : ""}).${inst.wakeOnRequest !== false ? " Wakes automatically on HTTP, WebSocket, or MCP traffic." : " Wake it to resume exactly where you left off."}`
+                : browserBlockedHere
+                  ? browserSupport.reason || "Browser-Compute is not supported in this browser."
+                  : inst.computeMode === "browser"
+                    ? "Browser-VM is stopped — runs locally on your CPU & RAM with 0% server load."
+                    : "Instance is stopped. Start it to attach a shell or graphical desktop.";
 
     overlayEl.innerHTML = `
       <div class="stopped-overlay">
@@ -6112,6 +6896,7 @@ function renderApp(connectIfRunning: boolean): void {
           <div class="stage-card-specs">
             <span class="badge badge-${inst.distro}" style="font-size:11.5px;padding:2px 9px;">${inst.distro}</span>
             ${inst.computeMode === "browser" ? `<span class="compute-pill browser">💻 Browser-Compute</span>` : `<span class="compute-pill server">☁️ Server</span>`}
+            ${isHibernatedStage ? `<span class="flag-chip accent">💤 Hibernated</span>` : ""}
             <span class="flag-chip">${inst.cpus} vCPU · ${inst.memoryMiB} MiB</span>
             ${inst.computeMode !== "browser" ? `<span class="flag-chip">${inst.diskSizeGiB ?? 4} GiB${inst.swapMode && inst.swapMode !== "off" ? ` · ${inst.swapMode}` : ""}</span>` : ""}
             ${inst.desktop ? `<span class="flag-chip">🖥️ ${inst.desktopSize}</span>` : ""}
@@ -6121,12 +6906,17 @@ function renderApp(connectIfRunning: boolean): void {
           ${
             inst.status === "error"
               ? `<div class="stage-error-box">${escapeHtml(inst.errorMessage || "Failed to start instance.")}</div>`
-              : `<p style="display:inline-flex;align-items:center;gap:8px;justify-content:center;">${isTransitioning ? `<span class="spinner" aria-hidden="true"></span>` : ""}<span>${escapeHtml(statusLabel)}</span></p>`
+              : `<p style="display:inline-flex;align-items:center;gap:8px;justify-content:center;">${isTransitioning ? `<span class="spinner" aria-hidden="true"></span>` : ""}<span>${escapeHtml(stageStatusText)}</span></p>`
           }
           <div class="stage-card-actions">
             ${
-              (inst.status === "stopped" || inst.status === "error") && !browserBlockedHere
-                ? `<button class="btn btn-primary" id="overlay-start-btn">${inst.computeMode === "browser" ? "▶ Start in Browser" : "▶ Start Instance"}</button>`
+              (inst.status === "stopped" || inst.status === "error" || isHibernatedStage) && !browserBlockedHere
+                ? `<button class="btn btn-primary" id="overlay-start-btn">${isHibernatedStage ? "⚡ Wake Instance" : inst.computeMode === "browser" ? "▶ Start in Browser" : "▶ Start Instance"}</button>`
+                : ""
+            }
+            ${
+              isHibernatedStage
+                ? `<button class="btn" id="overlay-cold-boot-btn" title="Discard RAM checkpoint and perform a fresh boot">↻ Cold Boot</button>`
                 : ""
             }
             ${
@@ -6145,6 +6935,7 @@ function renderApp(connectIfRunning: boolean): void {
       </div>
     `;
     document.getElementById("overlay-start-btn")?.addEventListener("click", () => void handleStart(inst.id));
+    document.getElementById("overlay-cold-boot-btn")?.addEventListener("click", () => void handleStart(inst.id, { cold: true }));
     document.getElementById("overlay-settings-btn")?.addEventListener("click", () => {
       state.modal = "rename";
       renderModal();

@@ -8,9 +8,10 @@ import { encodeKwsparse, isZeroBlock } from "unkernel/node";
 import { DEFAULT_DISK_GIB, readDiskLogicalGiB, sanitizeDiskSizeGiB } from "./distro-manager.js";
 import { sanitizeEgressPolicy } from "./egress-policy.js";
 import { copySparseFilePreserve } from "./snapshots.js";
-import { sanitizeSharedMount, sanitizeSwapMode } from "./storage.js";
+import { sanitizeDesktopBackend, sanitizeSharedMount, sanitizeSwapMode } from "./storage.js";
 import type {
   ComputeMode,
+  DesktopBackend,
   DesktopSizePreset,
   DistroId,
   InstanceEgressPolicy,
@@ -115,6 +116,11 @@ export interface CreateTemplateInput {
   computeMode?: ComputeMode;
   desktop?: boolean;
   desktopSize?: DesktopSizePreset;
+  desktopBackend?: DesktopBackend;
+  ociImage?: string;
+  ociDigest?: string;
+  ociPorts?: number[];
+  customDistroFile?: string;
   browserGpu?: boolean;
   browserAudio?: boolean;
   browserCamera?: boolean;
@@ -151,7 +157,8 @@ export interface UpdateTemplatePatch {
 /**
  * Manages reusable custom VM templates / golden images under `<dataDir>/templates/<templateId>/`.
  * Each template stores a sparse ext4 OS overlay (`kwdata.img`), optional `/work` skeleton,
- * optional declarative setup recipe, and safe VM defaults — never secrets or VPN credentials.
+ * optional declarative setup recipe, optional custom OCI rootfs (`distro.ext4`), and safe VM
+ * defaults — never secrets or VPN credentials.
  */
 export class TemplateStore {
   private readonly rootDir: string;
@@ -166,6 +173,7 @@ export class TemplateStore {
     dir: string;
     metaPath: string;
     dataImgPath: string;
+    customDistroPath: string;
     kwsparsePath: string;
     workDir: string;
   } {
@@ -177,6 +185,7 @@ export class TemplateStore {
       dir,
       metaPath: path.join(dir, "meta.json"),
       dataImgPath: path.join(dir, "kwdata.img"),
+      customDistroPath: path.join(dir, "distro.ext4"),
       kwsparsePath: path.join(dir, "kwdata.kwsparse.gz"),
       workDir: path.join(dir, "work")
     };
@@ -198,6 +207,11 @@ export class TemplateStore {
       computeMode: sanitizeComputeMode(parsed.computeMode),
       desktop,
       desktopSize: sanitizeDesktopSize(parsed.desktopSize),
+      desktopBackend: sanitizeDesktopBackend(parsed.desktopBackend),
+      ...(typeof parsed.ociImage === "string" && parsed.ociImage.trim() ? { ociImage: parsed.ociImage.trim() } : {}),
+      ...(typeof parsed.ociDigest === "string" && parsed.ociDigest.trim() ? { ociDigest: parsed.ociDigest.trim() } : {}),
+      ...(Array.isArray(parsed.ociPorts) ? { ociPorts: parsed.ociPorts.filter((p): p is number => typeof p === "number" && Number.isInteger(p) && p >= 1 && p <= 65535) } : {}),
+      ...(parsed.customDistroFile === "distro.ext4" ? { customDistroFile: "distro.ext4" } : {}),
       browserGpu: Boolean(parsed.browserGpu),
       browserAudio: parsed.browserAudio !== undefined ? Boolean(parsed.browserAudio) : desktop,
       browserCamera: Boolean(parsed.browserCamera),
@@ -297,7 +311,8 @@ export class TemplateStore {
   async createTemplate(
     input: CreateTemplateInput,
     srcDataImgPath: string,
-    srcWorkDir?: string
+    srcWorkDir?: string,
+    srcCustomDistroPath?: string
   ): Promise<TemplateView> {
     const name = sanitizeTemplateName(input.name);
     const description = sanitizeTemplateDescription(input.description);
@@ -310,8 +325,20 @@ export class TemplateStore {
     try {
       const stageImg = path.join(stageDir, "kwdata.img");
       await copySparseFilePreserve(srcDataImgPath, stageImg);
-      const diskBytes = await allocatedBytes(stageImg);
+      let diskBytes = await allocatedBytes(stageImg);
       const diskSizeGiB = await readDiskLogicalGiB(stageImg, input.diskSizeGiB ?? DEFAULT_DISK_GIB);
+
+      let customDistroFile: string | undefined;
+      if (srcCustomDistroPath && fs.existsSync(srcCustomDistroPath)) {
+        const stageDistro = path.join(stageDir, "distro.ext4");
+        try {
+          await fsp.link(srcCustomDistroPath, stageDistro);
+        } catch {
+          await copySparseFilePreserve(srcCustomDistroPath, stageDistro);
+        }
+        diskBytes += await allocatedBytes(stageDistro);
+        customDistroFile = "distro.ext4";
+      }
 
       const includeWork = Boolean(input.includeWork && srcWorkDir && fs.existsSync(srcWorkDir));
       if (includeWork && srcWorkDir) {
@@ -331,6 +358,11 @@ export class TemplateStore {
         computeMode: sanitizeComputeMode(input.computeMode),
         desktop,
         desktopSize: sanitizeDesktopSize(input.desktopSize),
+        desktopBackend: sanitizeDesktopBackend(input.desktopBackend),
+        ...(input.ociImage ? { ociImage: input.ociImage } : {}),
+        ...(input.ociDigest ? { ociDigest: input.ociDigest } : {}),
+        ...(input.ociPorts && input.ociPorts.length > 0 ? { ociPorts: input.ociPorts } : {}),
+        ...(customDistroFile ? { customDistroFile } : {}),
         browserGpu: Boolean(input.browserGpu),
         browserAudio: input.browserAudio !== undefined ? Boolean(input.browserAudio) : desktop,
         browserCamera: Boolean(input.browserCamera),
@@ -364,6 +396,28 @@ export class TemplateStore {
     }
   }
 
+  /**
+   * Creates a template backed by an imported OCI `linux/arm64` ext4 rootfs image
+   * (`distro.ext4`, volume label `kwroot`) plus a fresh sparse `kwdata.img` overlay.
+   */
+  async createOciTemplate(
+    input: CreateTemplateInput & { ociImage: string; ociDigest: string; ociPorts?: number[] },
+    srcDistroExt4Path: string,
+    srcDataImgPath: string
+  ): Promise<TemplateView> {
+    return this.createTemplate(
+      {
+        ...input,
+        computeMode: "server",
+        customDistroFile: "distro.ext4",
+        builtAt: input.builtAt ?? new Date().toISOString()
+      },
+      srcDataImgPath,
+      undefined,
+      srcDistroExt4Path
+    );
+  }
+
   async replaceTemplateDisk(
     userId: string,
     templateId: string,
@@ -379,6 +433,7 @@ export class TemplateStore {
       diskSizeGiB?: number;
       desktop?: boolean;
       desktopSize?: DesktopSizePreset;
+      desktopBackend?: DesktopBackend;
       keepAlive?: boolean;
       egressPolicy?: InstanceEgressPolicy;
       builtAt?: string;
@@ -393,7 +448,7 @@ export class TemplateStore {
     await fsp.rename(tmpImg, paths.dataImgPath);
     // Invalidate any cached browser kwsparse export since the disk changed
     await fsp.rm(paths.kwsparsePath, { force: true }).catch(() => {});
-    const diskBytes = await allocatedBytes(paths.dataImgPath);
+    const diskBytes = (await allocatedBytes(paths.dataImgPath)) + (await allocatedBytes(paths.customDistroPath));
     const diskSizeGiB = await readDiskLogicalGiB(
       paths.dataImgPath,
       patch.diskSizeGiB ?? existing.diskSizeGiB ?? DEFAULT_DISK_GIB
@@ -412,6 +467,10 @@ export class TemplateStore {
       diskSizeGiB,
       desktop: patch.desktop !== undefined ? Boolean(patch.desktop) : existing.desktop,
       desktopSize: patch.desktopSize !== undefined ? sanitizeDesktopSize(patch.desktopSize) : existing.desktopSize,
+      desktopBackend:
+        patch.desktopBackend !== undefined
+          ? sanitizeDesktopBackend(patch.desktopBackend)
+          : existing.desktopBackend,
       keepAlive: patch.keepAlive !== undefined ? Boolean(patch.keepAlive) : existing.keepAlive,
       egressPolicy: patch.egressPolicy !== undefined ? sanitizeEgressPolicy(patch.egressPolicy) : existing.egressPolicy,
       diskBytes,
@@ -547,6 +606,9 @@ export interface StarterBlueprintPreset {
   description: string;
   recipe: string;
   startupCommand?: string;
+  desktop?: boolean;
+  desktopSize?: DesktopSizePreset;
+  desktopBackend?: DesktopBackend;
 }
 
 export const STARTER_BLUEPRINT_PRESETS: readonly StarterBlueprintPreset[] = [
@@ -573,6 +635,73 @@ export const STARTER_BLUEPRINT_PRESETS: readonly StarterBlueprintPreset[] = [
       "apt-get install -y --no-install-recommends git python3 python3-venv python3-pip nodejs npm curl jq ripgrep bash openssh-client ca-certificates",
       "apt-get clean && rm -rf /var/lib/apt/lists/*",
       "git --version && python3 --version && node -v && rg --version && jq --version"
+    ].join("\n")
+  },
+  {
+    id: "computer-use-desktop",
+    label: "Computer-Use Desktop (Debian)",
+    name: "computer-use-desktop",
+    distro: "debian",
+    desktop: true,
+    desktopSize: "1024x640",
+    desktopBackend: "fbdev",
+    description: "Ready-to-use Xorg /dev/fb0 + Openbox + tint2 + xterm + xdotool + Python 3 desktop for AI Computer-Use agents",
+    startupCommand: "exec /usr/local/bin/start-computer-use-desktop",
+    recipe: [
+      "export DEBIAN_FRONTEND=noninteractive",
+      "apt-get update -q",
+      "apt-get install -y --no-install-recommends xserver-xorg-core xserver-xorg-video-fbdev xserver-xorg-input-evdev xinit openbox tint2 xterm x11-utils xdotool xclip dbus-x11 fonts-dejavu-core python3 curl jq git ca-certificates",
+      "apt-get clean && rm -rf /var/lib/apt/lists/*",
+      "mkdir -p /etc/X11/xorg.conf.d",
+      "cat <<'EOF' > /etc/X11/xorg.conf.d/10-kernbox-fbdev.conf",
+      'Section "Device"',
+      '  Identifier "FBDev"',
+      '  Driver "fbdev"',
+      '  Option "fbdev" "/dev/fb0"',
+      "EndSection",
+      'Section "ServerFlags"',
+      '  Option "AutoAddDevices" "true"',
+      '  Option "BlankTime" "0"',
+      '  Option "StandbyTime" "0"',
+      '  Option "SuspendTime" "0"',
+      '  Option "OffTime" "0"',
+      "EndSection",
+      "EOF",
+      "cat <<'EOF' > /usr/local/bin/start-computer-use-desktop",
+      "#!/bin/sh",
+      "set -eu",
+      "export DISPLAY=:0",
+      "export HOME=/home/user",
+      "mkdir -p /tmp/.X11-unix && chmod 1777 /tmp/.X11-unix",
+      "Xorg :0 -noreset -nolisten tcp vt1 >/work/xorg.log 2>&1 &",
+      "XPID=$!",
+      "i=0; while [ $i -lt 50 ]; do [ -S /tmp/.X11-unix/X0 ] && break; sleep 0.1; i=$((i+1)); done",
+      "openbox-session >/work/openbox.log 2>&1 &",
+      "sleep 0.5",
+      "tint2 >/dev/null 2>&1 &",
+      "xterm -geometry 100x28+24+24 -title 'Kernbox Computer-Use Terminal' >/dev/null 2>&1 &",
+      "wait $XPID",
+      "EOF",
+      "chmod +x /usr/local/bin/start-computer-use-desktop",
+      "Xorg -version 2>&1 | head -n 3 || true"
+    ].join("\n")
+  },
+  {
+    id: "wayland-desktop-debian",
+    label: "Wayland Desktop (Debian + wland)",
+    name: "wayland-desktop-debian",
+    distro: "debian",
+    desktop: true,
+    desktopSize: "1280x720",
+    desktopBackend: "wayland",
+    description: "Native multi-window Wayland compositor (wland) with foot terminal, Mousepad editor, XWayland & Mesa software/GPU rendering",
+    startupCommand: "wland foot",
+    recipe: [
+      "export DEBIAN_FRONTEND=noninteractive",
+      "apt-get update -q",
+      "apt-get install -y --no-install-recommends foot mousepad xwayland wl-clipboard libwayland-client0 libwayland-egl1 libegl1 libgles2 libvulkan1 mesa-vulkan-drivers dbus-x11 fonts-dejavu-core fonts-liberation git curl jq ca-certificates",
+      "apt-get clean && rm -rf /var/lib/apt/lists/*",
+      "foot --version && which wland || true"
     ].join("\n")
   }
 ];
