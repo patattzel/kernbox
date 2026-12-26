@@ -1006,7 +1006,8 @@ export function createMcpServer(deps: McpDeps): McpServerBundle {
         const taskMeta = taskStore.createTask(
           userId,
           toolName,
-          async () => {
+          async ({ signal }) => {
+            signal.throwIfAborted();
             const resultOut = await executeMcpTool(toolName, args, userId, req, deps);
             return {
               content: typeof resultOut === "string" ? [{ type: "text", text: resultOut }] : resultOut
@@ -1014,6 +1015,10 @@ export function createMcpServer(deps: McpDeps): McpServerBundle {
           },
           { ttl: taskParam.ttl, initialMessage: `Executing ${toolName}` }
         );
+        if (!taskMeta) {
+          rpcError(res, id, -32000, "Too many active tasks. Wait for an operation to finish before retrying.");
+          return;
+        }
         rpcResult(res, id, { task: taskMeta });
         return;
       }
@@ -1079,7 +1084,7 @@ export function createMcpServer(deps: McpDeps): McpServerBundle {
       if (out.status === "cancelled") {
         rpcResult(res, id, {
           isError: true,
-          content: [{ type: "text", text: "Task was cancelled" }],
+          content: [{ type: "text", text: out.task.statusMessage || "Result delivery cancelled" }],
           _meta: { "io.modelcontextprotocol/related-task": { taskId } }
         });
         return;

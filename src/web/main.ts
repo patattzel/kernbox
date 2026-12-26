@@ -566,7 +566,7 @@ function closeActiveModal(refocusTerminal = false): void {
   state.newlyCreatedToken = null;
   state.modal = null;
   renderModal();
-  if (refocusTerminal) term?.focus();
+  if (refocusTerminal && document.activeElement === document.body) term?.focus();
 }
 
 function escapeHtml(s: string): string {
@@ -816,6 +816,7 @@ function hideHoverTooltip(): void {
   tooltipActiveTarget = null;
   if (tooltipEl) {
     tooltipEl.classList.remove("visible");
+    tooltipEl.hidden = true;
   }
 }
 
@@ -824,6 +825,7 @@ function setupHoverTooltips(): void {
   if (!tooltipEl) {
     tooltipEl = document.createElement("div");
     tooltipEl.className = "kb-tooltip";
+    tooltipEl.hidden = true;
     tooltipEl.setAttribute("role", "tooltip");
     document.body.appendChild(tooltipEl);
   }
@@ -852,6 +854,8 @@ function setupHoverTooltips(): void {
       }
       target.removeAttribute("title");
     }
+    (target.closest("dialog") ?? document.body).appendChild(tooltipEl);
+    tooltipEl.hidden = false;
     tooltipEl.textContent = text;
     tooltipEl.style.left = "-9999px";
     tooltipEl.style.top = "-9999px";
@@ -1151,6 +1155,7 @@ async function selectInstance(id: string): Promise<void> {
 
 async function handleStart(id: string, opts?: { cold?: boolean }): Promise<void> {
   const raw = state.instances.find((i) => i.id === id);
+  if (opts?.cold && !window.confirm("Discard saved RAM and restart? Running processes and unsaved changes will be lost.")) return;
   const wasHibernated = raw?.status === "hibernated" && !opts?.cold;
   state.busyAction = `start:${id}`;
   renderApp(false);
@@ -1894,17 +1899,58 @@ async function uploadFileList(instanceId: string, files: FileList): Promise<void
   await refreshFiles();
 }
 
+async function openSshModal(instanceId: string) {
+  state.moreMenuOpen = false;
+  state.sshInfo = null;
+  state.modal = "ssh";
+  renderApp(false);
+  renderModal();
+  try {
+    const info = await api.getSshInfo(instanceId);
+    if (state.modal !== "ssh" || state.selectedId !== instanceId) return;
+    state.sshInfo = info;
+    renderModal();
+  } catch (err) {
+    toast(err instanceof Error ? err.message : String(err), "error");
+  }
+}
+
+function idlePolicy(prefix: "new" | "edit", keep: boolean, hibernate: boolean): string {
+  return `<div class="field">
+    <label for="${prefix}-idle-policy">When idle</label>
+    <select id="${prefix}-idle-policy" class="input">
+      <option value="keep" ${keep ? "selected" : ""}>Keep running</option>
+      <option value="hibernate" ${!keep && hibernate ? "selected" : ""}>Hibernate · save RAM</option>
+      <option value="stop" ${!keep && !hibernate ? "selected" : ""}>Stop · discard RAM</option>
+    </select>
+  </div>`;
+}
+
+let modalTrigger: HTMLElement | null = null;
+
 function renderModal(): void {
   if (state.modal !== "templates") {
     stopTemplateBuildPoll();
   }
-  let layer = document.getElementById("modal-layer");
+  let layer = document.querySelector<HTMLDialogElement>("#modal-layer");
   if (!state.modal) {
+    layer?.close();
     layer?.remove();
+    if (modalTrigger) {
+      const target = modalTrigger.isConnected ? modalTrigger : document.getElementById(modalTrigger.id);
+      target?.focus({ preventScroll: true });
+      modalTrigger = null;
+    }
     return;
   }
   if (!layer) {
-    layer = document.createElement("div");
+    hideHoverTooltip();
+    modalTrigger = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    layer = document.createElement("dialog");
+    layer.addEventListener("cancel", e => {
+      e.preventDefault();
+      closeActiveModal(true);
+    });
     layer.id = "modal-layer";
     document.body.appendChild(layer);
   }
@@ -1999,7 +2045,7 @@ function renderModal(): void {
         <div class="modal modal-flex">
           <div class="modal-head">
             <div class="modal-head-title">
-              <h3>Create Linux Playground</h3>
+              <h3>Create instance</h3>
             </div>
             <button type="button" class="btn-icon" id="modal-close-x" aria-label="Close">✕</button>
           </div>
@@ -2007,7 +2053,7 @@ function renderModal(): void {
             <div class="modal-scroll">
               <div class="field">
                 <label for="new-name">Instance Name</label>
-                <input id="new-name" class="input" type="text" required maxlength="48" value="${escapeHtml(defaultName)}" placeholder="e.g. VpTechops or python-lab" />
+                <input id="new-name" autofocus class="input" type="text" required maxlength="48" value="${escapeHtml(defaultName)}" placeholder="e.g. VpTechops or python-lab" />
               </div>
 
               <div class="field">
@@ -2049,9 +2095,9 @@ function renderModal(): void {
                   <button type="button" class="runtime-card ${chosenCompute === "server" ? "selected" : ""}" data-compute="server">
                     <div class="runtime-card-head">
                       <span>☁️ Server</span>
-                      <span class="badge badge-alpine">Cloudron</span>
+                      <span class="badge badge-alpine">Hosted</span>
                     </div>
-                    <div class="runtime-card-desc">Always-on, MCP, REST /exec, public shares, NetBird &amp; backups</div>
+                    <div class="runtime-card-desc">MCP, REST /exec, public shares &amp; NetBird</div>
                   </button>
                   <button type="button" class="runtime-card ${chosenCompute === "browser" ? "selected" : ""}" data-compute="browser">
                     <div class="runtime-card-head">
@@ -2110,10 +2156,12 @@ function renderModal(): void {
                   <span>🖥️ Graphical Desktop</span>
                 </label>
                 <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  <label for="new-desktop-backend">Desktop backend</label>
                   <select id="new-desktop-backend" class="input" style="width:auto;padding:4px 8px;font-size:12px;" title="Display backend: Framebuffer (/dev/fb0 Xorg + Computer-Use) or Wayland (wland multi-window compositor)">
                     <option value="fbdev" ${!initialTpl || initialTpl.desktopBackend !== "wayland" ? "selected" : ""}>Framebuffer (/dev/fb0 · Xorg)</option>
                     <option value="wayland" ${initialTpl?.desktopBackend === "wayland" ? "selected" : ""}>🪟 Wayland (wland Multi-Window)</option>
                   </select>
+                  <label for="new-desktop-size">Resolution</label>
                   <select id="new-desktop-size" class="input" style="width:auto;padding:4px 8px;font-size:12px;">
                     <option value="800x600" ${initialTpl?.desktopSize === "800x600" ? "selected" : ""}>800×600</option>
                     <option value="1024x640" ${!initialTpl || initialTpl.desktopSize === "1024x640" ? "selected" : ""}>1024×640</option>
@@ -2158,7 +2206,7 @@ function renderModal(): void {
 
               <div id="new-server-only-opts" style="display:${chosenCompute === "browser" ? "none" : "block"};">
                 <details class="collapsible-section" id="new-adv-details" ${advOpen ? "open" : ""}>
-                  <summary>⚙ Advanced: /shared Folder, Keep-Alive &amp; Startup Command</summary>
+                  <summary>⚙ Advanced: /shared Folder, Idle behavior &amp; Startup Command</summary>
                   <div class="collapsible-body">
                     <div class="field" style="margin-top:6px;margin-bottom:8px;">
                       <label for="new-shared-mount">📂 Per-User Shared Folder (<code>/shared</code> across your VMs)</label>
@@ -2172,15 +2220,8 @@ function renderModal(): void {
                       <input type="checkbox" id="new-allow-guest-share" ${initialTpl?.allowGuestShare ? "checked" : ""} />
                       <span>Allow guest CLI (<code>kernbox share</code>) to publish public <code>/share/</code> links</span>
                     </label>
-                    <label class="checkbox-row">
-                      <input type="checkbox" id="new-keepalive" ${initialTpl?.keepAlive ? "checked" : ""} />
-                      <span>Keep running (never auto-stop or hibernate while idle)</span>
-                    </label>
-                    <label class="checkbox-row">
-                      <input type="checkbox" id="new-autohibernate" ${state.limits?.defaultAutoHibernate ? "checked" : ""} />
-                      <span>💤 Auto-hibernate on idle (RAM checkpoint + 0 B RAM when idle)</span>
-                    </label>
-                    <label class="checkbox-row">
+                    ${idlePolicy("new", Boolean(initialTpl?.keepAlive), Boolean(limits.defaultAutoHibernate))}
+              <label class="checkbox-row">
                       <input type="checkbox" id="new-wake-on-request" checked />
                       <span>⚡ Wake automatically on HTTP / WebSocket / MCP traffic</span>
                     </label>
@@ -2212,7 +2253,8 @@ function renderModal(): void {
                 <span>Start instance immediately</span>
               </label>
             </div>
-            <div class="modal-actions">
+            <div class="modal-actions" style="flex-wrap:wrap">
+              <small id="new-summary" aria-live="polite"></small>
               <button type="button" class="btn" id="modal-cancel">Cancel</button>
               <button type="submit" class="btn btn-primary" id="create-submit">Create Instance</button>
             </div>
@@ -2221,6 +2263,22 @@ function renderModal(): void {
       </div>
     `;
 
+    const updateSummary = () => {
+      const value = (id: string) => (document.getElementById(id) as HTMLInputElement).value;
+      const checked = (id: string) => (document.getElementById(id) as HTMLInputElement).checked;
+      const policy = value("new-idle-policy");
+      const minutes = Number(value("new-idle-timeout") || limits.idleTimeoutMinutes);
+      const idle = policy === "keep" || !minutes ? "keep running" : `${policy} after ${minutes} min idle`;
+      const summary = document.getElementById("new-summary");
+      if (summary) summary.textContent = [
+        `${value("new-mem")} MiB RAM`, checked("new-net") ? "online" : "offline",
+        checked("new-autostart") ? "start now" : "start later", chosenCompute === "server" ? idle : "browser"
+      ].join(" · ");
+    };
+    const form = layer.querySelector("form")!;
+    form.addEventListener("input", updateSummary);
+    form.addEventListener("click", () => queueMicrotask(() => { if (form.isConnected) updateSummary(); }));
+    updateSummary();
     const syncRuntimeVisibility = () => {
       layer!.querySelectorAll<HTMLButtonElement>(".runtime-card").forEach((c) => {
         c.classList.toggle("selected", c.dataset.compute === chosenCompute);
@@ -2267,7 +2325,7 @@ function renderModal(): void {
       const backendSel = document.getElementById("new-desktop-backend") as HTMLSelectElement | null;
       if (backendSel) backendSel.value = tpl.desktopBackend === "wayland" ? "wayland" : "fbdev";
       (document.getElementById("new-net") as HTMLInputElement).checked = tpl.network;
-      (document.getElementById("new-keepalive") as HTMLInputElement).checked = tpl.keepAlive;
+      (document.getElementById("new-idle-policy") as HTMLSelectElement).value = tpl.keepAlive ? "keep" : limits.defaultAutoHibernate ? "hibernate" : "stop";
       (document.getElementById("new-startup-cmd") as HTMLTextAreaElement).value = tpl.startupCommand || "";
       const sharedSel = document.getElementById("new-shared-mount") as HTMLSelectElement | null;
       if (sharedSel) sharedSel.value = tpl.sharedMount || "off";
@@ -2369,12 +2427,12 @@ function renderModal(): void {
     });
     layer.querySelector("#new-preset-runner")?.addEventListener("click", () => {
       (document.getElementById("new-startup-cmd") as HTMLTextAreaElement).value = "cd /work/runner && ./act_runner daemon";
-      (document.getElementById("new-keepalive") as HTMLInputElement).checked = true;
+      (document.getElementById("new-idle-policy") as HTMLSelectElement).value = "keep";
       (document.getElementById("new-autostart-boot") as HTMLInputElement).checked = true;
     });
     layer.querySelector("#new-preset-k3s")?.addEventListener("click", () => {
       (document.getElementById("new-startup-cmd") as HTMLTextAreaElement).value = K3S_STARTUP_PRESET;
-      (document.getElementById("new-keepalive") as HTMLInputElement).checked = true;
+      (document.getElementById("new-idle-policy") as HTMLSelectElement).value = "keep";
       const memSel = document.getElementById("new-mem") as HTMLSelectElement | null;
       if (memSel && Number(memSel.value) < 1024) {
         const target = memOptions.find((m) => m >= 1024) ?? memOptions[memOptions.length - 1];
@@ -2419,9 +2477,9 @@ function renderModal(): void {
       const allowGuestShare =
         chosenCompute === "server" &&
         Boolean((document.getElementById("new-allow-guest-share") as HTMLInputElement | null)?.checked);
-      const keepAlive = chosenCompute === "server" && (document.getElementById("new-keepalive") as HTMLInputElement).checked;
+      const keepAlive = chosenCompute === "server" && (document.getElementById("new-idle-policy") as HTMLSelectElement).value === "keep";
       const autoHibernate =
-        chosenCompute === "server" && Boolean((document.getElementById("new-autohibernate") as HTMLInputElement | null)?.checked);
+        chosenCompute === "server" && (document.getElementById("new-idle-policy") as HTMLSelectElement).value === "hibernate";
       const wakeOnRequest =
         chosenCompute === "server"
           ? ((document.getElementById("new-wake-on-request") as HTMLInputElement | null)?.checked ?? true)
@@ -3084,9 +3142,9 @@ function renderModal(): void {
                   <button type="button" class="runtime-card ${inst.computeMode !== "browser" ? "selected" : ""}" data-edit-compute="server">
                     <div class="runtime-card-head">
                       <span>☁️ Server</span>
-                      <span class="badge badge-alpine">Cloudron</span>
+                      <span class="badge badge-alpine">Hosted</span>
                     </div>
-                    <div class="runtime-card-desc">Always-on, MCP, /exec, Shares, NetBird</div>
+                    <div class="runtime-card-desc">MCP, /exec, shares &amp; NetBird</div>
                   </button>
                   <button type="button" class="runtime-card ${inst.computeMode === "browser" ? "selected" : ""}" data-edit-compute="browser">
                     <div class="runtime-card-head">
@@ -3160,10 +3218,12 @@ function renderModal(): void {
                   <span>🖥️ Graphical Desktop</span>
                 </label>
                 <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                  <label for="edit-desktop-backend">Desktop backend</label>
                   <select id="edit-desktop-backend" class="input" style="width:auto;padding:4px 8px;font-size:12px;" title="Display backend: Framebuffer (/dev/fb0 Xorg + Computer-Use) or Wayland (wland multi-window compositor)">
                     <option value="fbdev" ${inst.desktopBackend !== "wayland" ? "selected" : ""}>Framebuffer (/dev/fb0 · Xorg)</option>
                     <option value="wayland" ${inst.desktopBackend === "wayland" ? "selected" : ""}>🪟 Wayland (wland Multi-Window)</option>
                   </select>
+                  <label for="edit-desktop-size">Resolution</label>
                   <select id="edit-desktop-size" class="input" style="width:auto;padding:4px 8px;font-size:12px;">
                     <option value="800x600" ${inst.desktopSize === "800x600" ? "selected" : ""}>800×600</option>
                     <option value="1024x640" ${inst.desktopSize === "1024x640" || !inst.desktopSize ? "selected" : ""}>1024×640</option>
@@ -3216,14 +3276,7 @@ function renderModal(): void {
                 <input type="checkbox" id="edit-allow-guest-share" ${inst.allowGuestShare ? "checked" : ""} />
                 <span>Allow guest CLI (<code>kernbox share</code>) to publish public <code>/share/</code> links (takes effect immediately)</span>
               </label>
-              <label class="checkbox-row">
-                <input type="checkbox" id="edit-keepalive" ${inst.keepAlive ? "checked" : ""} />
-                <span>Keep running — never auto-stop or hibernate while idle${limits.idleTimeoutMinutes > 0 ? ` (default: ${limits.idleTimeoutMinutes}m)` : ""}</span>
-              </label>
-              <label class="checkbox-row">
-                <input type="checkbox" id="edit-autohibernate" ${inst.autoHibernate ? "checked" : ""} />
-                <span>💤 Auto-hibernate on idle — save live RAM checkpoint &amp; free 100% RAM (takes effect immediately)</span>
-              </label>
+              ${idlePolicy("edit", inst.keepAlive, Boolean(inst.autoHibernate))}
               <label class="checkbox-row">
                 <input type="checkbox" id="edit-wake-on-request" ${inst.wakeOnRequest !== false ? "checked" : ""} />
                 <span>⚡ Wake automatically on incoming HTTP, WebSocket, or MCP traffic</span>
@@ -3514,12 +3567,12 @@ function renderModal(): void {
     });
     layer.querySelector("#edit-preset-runner")?.addEventListener("click", () => {
       (document.getElementById("edit-startup-cmd") as HTMLTextAreaElement).value = "cd /work/runner && ./act_runner daemon";
-      (document.getElementById("edit-keepalive") as HTMLInputElement).checked = true;
+      (document.getElementById("edit-idle-policy") as HTMLSelectElement).value = "keep";
       (document.getElementById("edit-autostart-boot") as HTMLInputElement).checked = true;
     });
     layer.querySelector("#edit-preset-k3s")?.addEventListener("click", () => {
       (document.getElementById("edit-startup-cmd") as HTMLTextAreaElement).value = K3S_STARTUP_PRESET;
-      (document.getElementById("edit-keepalive") as HTMLInputElement).checked = true;
+      (document.getElementById("edit-idle-policy") as HTMLSelectElement).value = "keep";
       const memSel = document.getElementById("edit-mem") as HTMLSelectElement | null;
       if (memSel && Number(memSel.value) < 1024) {
         const target = memOptions.find((m) => m >= 1024) ?? memOptions[memOptions.length - 1];
@@ -3555,8 +3608,8 @@ function renderModal(): void {
         .split(/[\n,\s]+/)
         .map((s) => s.trim())
         .filter(Boolean);
-      const keepAlive = (document.getElementById("edit-keepalive") as HTMLInputElement).checked;
-      const autoHibernate = Boolean((document.getElementById("edit-autohibernate") as HTMLInputElement | null)?.checked);
+      const keepAlive = (document.getElementById("edit-idle-policy") as HTMLSelectElement).value === "keep";
+      const autoHibernate = (document.getElementById("edit-idle-policy") as HTMLSelectElement).value === "hibernate";
       const wakeOnRequest = (document.getElementById("edit-wake-on-request") as HTMLInputElement | null)?.checked ?? true;
       const rawEditIdle = (document.getElementById("edit-idle-timeout") as HTMLInputElement | null)?.value.trim() || "";
       const parsedEditIdle = rawEditIdle ? Number.parseInt(rawEditIdle, 10) : NaN;
@@ -4418,7 +4471,8 @@ function renderModal(): void {
                         <input type="checkbox" id="bp-desktop" />
                         <span>🖥️ Graphical Desktop</span>
                       </label>
-                      <select id="bp-desktop-backend" class="input" style="width:auto;padding:3px 7px;font-size:12px;">
+                      <label for="bp-desktop-backend">Desktop backend</label>
+                  <select id="bp-desktop-backend" class="input" style="width:auto;padding:3px 7px;font-size:12px;">
                         <option value="fbdev">fbdev (Xorg)</option>
                         <option value="wayland">🪟 Wayland (wland)</option>
                       </select>
@@ -5354,6 +5408,8 @@ function renderModal(): void {
             ${
               info
                 ? `
+              <details ${info.sshdListening ? "open" : ""}>
+              <summary>Connection instructions · CLI, SSH config and editor</summary>
               <div style="display:flex;flex-direction:column;gap:12px;">
                 <div>
                   <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:4px;">
@@ -5383,6 +5439,7 @@ function renderModal(): void {
                   <pre class="build-log" style="max-height:110px;margin:0;">${escapeHtml(`${info.sshCommand}\n${info.vscodeCommand}\n${info.cursorCommand}`)}</pre>
                 </div>
               </div>
+              </details>
             `
                 : `<div class="template-empty">Loading SSH connection guide…</div>`
             }
@@ -5496,9 +5553,11 @@ function renderModal(): void {
         <div class="modal">
           <h3 style="margin-bottom:4px;">${escapeHtml(inst.name)}</h3>
           <div style="font-size:12px;color:var(--text-secondary);font-family:var(--font-mono);margin-bottom:10px;">
-            ${inst.distro} · ${inst.cpus} vCPU · ${inst.memoryMiB} MiB · OS ${formatBytes(inst.diskUsageBytes)} · /work ${formatBytes(inst.workUsageBytes)}
+            ${inst.distro} · ${inst.cpus} vCPU · ${inst.memoryMiB} MiB · OS ${formatBytes(inst.diskUsageBytes)} · /work <span style="white-space:nowrap">${formatBytes(inst.workUsageBytes)}</span>
           </div>
           <div class="action-sheet-list">
+            ${inst.computeMode === "server" && isRunning ? `<button class="action-sheet-btn" id="ma-hibernate"><span>Hibernate · save RAM</span><span>💤</span></button>` : ""}
+            ${inst.computeMode === "server" ? `<button class="action-sheet-btn" id="ma-ssh"><span>Connect via SSH</span><span>💻</span></button>` : ""}
             ${isRunning ? `<button class="action-sheet-btn" id="ma-restart"><span>Restart Instance</span><span>↻</span></button>` : ""}
             <button class="action-sheet-btn" id="ma-snapshots"><span>${inst.computeMode === "browser" ? "Local Browser Checkpoint" : `VM Snapshots${inst.snapshotCount > 0 ? ` (${inst.snapshotCount})` : ""}`}</span><span>📸</span></button>
             ${inst.computeMode === "browser" ? `<button class="action-sheet-btn" id="ma-hardware"><span>Hardware (Serial / USB / BLE)</span><span>🔌</span></button>` : ""}
@@ -5526,6 +5585,11 @@ function renderModal(): void {
       renderModal();
     };
     layer.querySelector("#modal-cancel")?.addEventListener("click", closeSheet);
+    layer.querySelector("#ma-hibernate")?.addEventListener("click", () => {
+      closeSheet();
+      void handleHibernate(inst.id);
+    });
+    layer.querySelector("#ma-ssh")?.addEventListener("click", () => void openSshModal(inst.id));
     layer.querySelector("#ma-restart")?.addEventListener("click", () => {
       closeSheet();
       void handleRestart(inst.id);
@@ -5827,6 +5891,19 @@ function renderModal(): void {
     });
   }
 
+  const heading = layer.querySelector("h2, h3");
+  if (heading) {
+    heading.id ||= "modal-title";
+    layer.setAttribute("aria-labelledby", heading.id);
+    layer.removeAttribute("aria-label");
+  } else {
+    layer.removeAttribute("aria-labelledby");
+    layer.setAttribute("aria-label", state.modal.replaceAll("-", " "));
+  }
+  if (!layer.open) layer.showModal();
+  if (!layer.contains(document.activeElement) || document.activeElement === layer) {
+    layer.querySelector<HTMLElement>("#new-name, button:enabled, input:enabled, textarea:enabled")?.focus({ preventScroll: true });
+  }
   layer.querySelector("#modal-backdrop")?.addEventListener("click", (e) => {
     if (e.target === e.currentTarget) {
       closeActiveModal();
@@ -5846,7 +5923,7 @@ function ensureWorkspaceShell(): void {
             <div class="brand-title" style="font-size:16px;">Kernbox</div>
           </div>
           <div style="display:flex;gap:5px;align-items:center;">
-            <button class="btn btn-primary btn-sm" id="btn-new-instance" title="Create a new Linux instance">+ New</button>
+            <button class="btn btn-primary btn-sm" id="btn-new-instance" title="Create instance" aria-label="New instance">+ New</button>
             <button class="btn-ghost btn-sm desktop-only" id="btn-collapse-sidebar" title="Collapse sidebar (Ctrl+Shift+B)" aria-label="Collapse sidebar">◧</button>
             <button class="btn-ghost btn-sm mobile-only" id="btn-close-sidebar" title="Close menu" aria-label="Close menu">✕</button>
           </div>
@@ -5855,7 +5932,7 @@ function ensureWorkspaceShell(): void {
           <span>Instances</span>
           <div class="sidebar-section-actions">
             <span id="instance-quota"></span>
-            <button class="sidebar-mini-btn" id="btn-import-instance" title="Import .kernbox.tar.gz">⬆ Import</button>
+            <button class="sidebar-mini-btn" id="btn-import-instance" title="Import .kernbox.tar.gz">⬆ Import archive</button>
           </div>
         </div>
         <div class="sidebar-controls-wrap" id="sidebar-controls-wrap" style="display:none;">
@@ -6360,15 +6437,10 @@ function renderApp(connectIfRunning: boolean): void {
       </div>
       <div class="topbar-actions">
         <a class="btn btn-ghost btn-sm desktop-only" href="${DOCS_URL}/" target="_blank" rel="noopener" style="text-decoration:none;" title="Open Kernbox Documentation">📖 Docs ↗</a>
-        <button class="btn btn-primary btn-sm" id="empty-create-btn" title="Create a new Linux instance">+ Create Playground</button>
       </div>
     `;
     document.getElementById("btn-expand-sidebar")?.addEventListener("click", () => setSidebarCollapsed(false));
     document.getElementById("btn-open-sidebar")?.addEventListener("click", () => setSidebarOpen(true));
-    document.getElementById("empty-create-btn")?.addEventListener("click", () => {
-      state.modal = "create";
-      renderModal();
-    });
     disposeTerminal();
     document.getElementById("desktop-host")?.classList.remove("visible");
     xtermHostEl.style.display = "none";
@@ -6379,15 +6451,15 @@ function renderApp(connectIfRunning: boolean): void {
       <div class="stopped-overlay">
         <div class="stage-card">
           ${BRAND_SVG}
-          <h2>Spin up a personal Linux playground</h2>
+          <h1>Spin up a personal Linux playground</h1>
           <p>
             Boot isolated Alpine, Debian 13, or BusyBox Linux instances in under a second — with persistent
             <code>/work</code> storage, custom alias domains, reusable templates, and optional Browser-Compute.
           </p>
           <div class="stage-card-actions">
-            <button class="btn btn-primary" id="hero-create-btn">+ New Linux Instance</button>
-            <button class="btn" id="hero-templates-btn">📦 Templates${state.templates.length > 0 ? ` (${state.templates.length})` : ""}</button>
-            <button class="btn btn-ghost" id="hero-import-btn">⬆ Import</button>
+            <button class="btn btn-primary" id="hero-create-btn">+ Create instance</button>
+            <button class="btn" id="hero-templates-btn">📦 Templates &amp; OCI import${state.templates.length > 0 ? ` (${state.templates.length})` : ""}</button>
+            <button class="btn btn-ghost" id="hero-import-btn">⬆ Import archive</button>
             <a class="btn btn-ghost" href="${DOCS_URL}/guide/what-is-kernbox" target="_blank" rel="noopener" style="text-decoration:none;">📖 Docs ↗</a>
           </div>
         </div>
@@ -6418,8 +6490,8 @@ function renderApp(connectIfRunning: boolean): void {
     inst.status === "hibernating" ||
     inst.status === "waking";
   const metaSummaryParts = [
-    `${inst.cpus} vCPU · ${inst.memoryMiB} MiB`,
-    `${formatBytes(inst.diskUsageBytes + inst.workUsageBytes)}`,
+    `${inst.cpus} vCPU · ${inst.memoryMiB} MiB RAM`,
+    `${formatBytes(inst.diskUsageBytes + inst.workUsageBytes)} used`,
     inst.stats ? `up ${formatUptime(inst.stats.uptimeMs)}` : isHibernated ? "hibernated" : inst.network ? "net" : "offline"
   ];
 
@@ -6570,21 +6642,8 @@ function renderApp(connectIfRunning: boolean): void {
     state.modal = "snippets";
     renderModal();
   });
-  const openSshModal = async () => {
-    state.moreMenuOpen = false;
-    state.sshInfo = null;
-    state.modal = "ssh";
-    renderApp(false);
-    renderModal();
-    try {
-      state.sshInfo = await api.getSshInfo(inst.id);
-      if (state.modal === "ssh") renderModal();
-    } catch (err) {
-      toast(err instanceof Error ? err.message : String(err), "error");
-    }
-  };
-  document.getElementById("act-ssh")?.addEventListener("click", () => void openSshModal());
-  document.getElementById("dm-ssh")?.addEventListener("click", () => void openSshModal());
+  document.getElementById("act-ssh")?.addEventListener("click", () => void openSshModal(inst.id));
+  document.getElementById("dm-ssh")?.addEventListener("click", () => void openSshModal(inst.id));
   const openHardwareModal = () => {
     state.moreMenuOpen = false;
     state.modal = "hardware";
@@ -6916,7 +6975,7 @@ function renderApp(connectIfRunning: boolean): void {
             }
             ${
               isHibernatedStage
-                ? `<button class="btn" id="overlay-cold-boot-btn" title="Discard RAM checkpoint and perform a fresh boot">↻ Cold Boot</button>`
+                ? `<button class="btn" id="overlay-cold-boot-btn" title="Discard RAM checkpoint and perform a fresh boot">↻ Cold Boot (discard RAM)</button>`
                 : ""
             }
             ${

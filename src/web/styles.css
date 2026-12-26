@@ -8,7 +8,7 @@
   --border-strong: #31435f;
   --text-primary: #e8eef7;
   --text-secondary: #98a8be;
-  --text-muted: #687a94;
+  --text-muted: #8b9cb3;
   --accent: #38bdf8;
   --accent-strong: #0ea5e9;
   --accent-bg: rgba(56, 189, 248, 0.14);
@@ -1100,6 +1100,7 @@ button:disabled {
   box-shadow: 0 20px 52px rgba(0, 0, 0, 0.48);
 }
 
+.stage-card h1,
 .stage-card h2 {
   margin: 0;
   font-size: 19px;
@@ -3208,3 +3209,22 @@ textarea.input {
 
 
 
+
+#modal-layer {
+  position: fixed;
+  inset: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  color: inherit;
+  background: transparent;
+}
+#modal-layer::backdrop { background: transparent; }
+#modal-layer :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#new-summary { flex: 1 1 220px; color: var(--text-secondary); font-size: 12px; }
+#ma-reset { margin-top: 12px; color: var(--amber); }
+#modal-layer:has(#oci-import-details[open]) #tpl-save-current { display: none; }

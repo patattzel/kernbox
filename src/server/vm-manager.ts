@@ -477,7 +477,7 @@ export class VmManager {
   private countUserRunning(userId: string): number {
     let count = 0;
     for (const r of this.runtime.values()) {
-      if (r.userId === userId && (r.status === "running" || r.status === "starting")) {
+      if (r.userId === userId && (r.status === "running" || r.status === "starting" || r.status === "waking")) {
         count++;
       }
     }
@@ -487,7 +487,7 @@ export class VmManager {
   getRunningSummary(): { totalRunning: number } {
     let totalRunning = 0;
     for (const r of this.runtime.values()) {
-      if (r.status === "running" || r.status === "starting") totalRunning++;
+      if (r.status === "running" || r.status === "starting" || r.status === "waking") totalRunning++;
     }
     return { totalRunning };
   }
@@ -951,11 +951,6 @@ export class VmManager {
         }
       }
     }
-    if (patch.clearTailscaleAuthKey) {
-      await this.tailscaleCreds.updateAuthKey(userId, instanceId, null);
-    } else if (typeof patch.tailscaleAuthKey === "string" && patch.tailscaleAuthKey.trim()) {
-      await this.tailscaleCreds.updateAuthKey(userId, instanceId, patch.tailscaleAuthKey);
-    }
     if (patch.netbird && typeof patch.netbird === "object") {
       const merged = sanitizeNetBirdConfig({ ...meta.netbird, ...patch.netbird });
       if (merged.managementURL) {
@@ -963,12 +958,6 @@ export class VmManager {
       }
       meta.netbird = merged;
     }
-    if (patch.clearNetBirdSetupKey) {
-      await this.netbirdCreds.updateSetupKey(userId, instanceId, null);
-    } else if (typeof patch.netbirdSetupKey === "string" && patch.netbirdSetupKey.trim()) {
-      await this.netbirdCreds.updateSetupKey(userId, instanceId, patch.netbirdSetupKey);
-    }
-
     const geometryChanged =
       prevGeometry.computeMode !== meta.computeMode ||
       prevGeometry.desktop !== meta.desktop ||
@@ -983,7 +972,19 @@ export class VmManager {
       prevGeometry.nbEnabled !== meta.netbird.enabled;
     if (geometryChanged) {
       const paths = this.storage.instancePaths(userId, instanceId);
-      await this.snapshots.clearHibernateCheckpoint(paths.dir).catch(() => {});
+      if (await this.snapshots.readHibernateMeta(paths.dir)) {
+        throw new Error("Stop the instance before changing hardware. Stopping discards saved RAM.");
+      }
+    }
+    if (patch.clearTailscaleAuthKey) {
+      await this.tailscaleCreds.updateAuthKey(userId, instanceId, null);
+    } else if (typeof patch.tailscaleAuthKey === "string" && patch.tailscaleAuthKey.trim()) {
+      await this.tailscaleCreds.updateAuthKey(userId, instanceId, patch.tailscaleAuthKey);
+    }
+    if (patch.clearNetBirdSetupKey) {
+      await this.netbirdCreds.updateSetupKey(userId, instanceId, null);
+    } else if (typeof patch.netbirdSetupKey === "string" && patch.netbirdSetupKey.trim()) {
+      await this.netbirdCreds.updateSetupKey(userId, instanceId, patch.netbirdSetupKey);
     }
 
     meta.updatedAt = new Date().toISOString();
@@ -1033,33 +1034,16 @@ export class VmManager {
     }
 
     const paths = this.storage.instancePaths(userId, instanceId);
-    if (opts?.cold) {
-      await this.snapshots.clearHibernateCheckpoint(paths.dir).catch(() => {});
-      return this.bootOrRestoreInstance(meta);
-    }
+    if (opts?.cold) return this.bootOrRestoreInstance(meta, undefined, true);
 
-    // Resume transparently from a compatible hibernation checkpoint if one exists
+    // A failed wake must never silently turn into a destructive cold boot.
     const hibMeta = await this.snapshots.readHibernateMeta(paths.dir);
-    if (hibMeta) {
-      const currentVersion = getInstalledUnkernelVersion();
-      if (this.isHibernateCompatible(hibMeta, meta, currentVersion)) {
-        try {
-          const snapBytes = await this.snapshots.readHibernateSnapBytes(paths.dir);
-          const view = await this.bootOrRestoreInstance(meta, { snapMeta: hibMeta, snapBytes, isWake: true });
-          await this.snapshots.clearHibernateCheckpoint(paths.dir).catch(() => {});
-          return view;
-        } catch (err) {
-          console.warn(
-            `[vm:${meta.id}] Failed to wake from hibernation checkpoint; falling back to cold boot: ${err instanceof Error ? err.message : String(err)}`
-          );
-          await this.snapshots.clearHibernateCheckpoint(paths.dir).catch(() => {});
-        }
-      } else {
-        await this.snapshots.clearHibernateCheckpoint(paths.dir).catch(() => {});
-      }
+    if (!hibMeta) return this.bootOrRestoreInstance(meta);
+    if (!this.isHibernateCompatible(hibMeta, meta, getInstalledUnkernelVersion())) {
+      throw Object.assign(new Error("Incompatible RAM checkpoint. Restore the original configuration or choose Cold Boot to discard RAM."), { status: 409 });
     }
-
-    return this.bootOrRestoreInstance(meta);
+    const snapBytes = await this.snapshots.readHibernateSnapBytes(paths.dir);
+    return this.bootOrRestoreInstance(meta, { snapMeta: hibMeta, snapBytes, isWake: true });
   }
 
   async wakeInstance(userId: string, instanceId: string, opts?: { waitForPort?: number }): Promise<InstanceView> {
@@ -1396,7 +1380,8 @@ export class VmManager {
 
   private async bootOrRestoreInstance(
     meta: InstanceMeta,
-    restoreOpt?: { snapMeta: StoredSnapshotMeta; snapBytes: Uint8Array; isWake?: boolean }
+    restoreOpt?: { snapMeta: StoredSnapshotMeta; snapBytes: Uint8Array; isWake?: boolean },
+    discardCheckpoint = false
   ): Promise<InstanceView> {
     const { userId, id: instanceId } = meta;
     const k = this.key(userId, instanceId);
@@ -1418,6 +1403,8 @@ export class VmManager {
       }
     }
 
+    // Reserve synchronously before the first await, including restores.
+    if (this.resizing.has(k)) throw new Error("Disk resize in progress");
     if (this.countUserRunning(userId) >= this.config.maxRunningPerUser) {
       throw new Error(`Running instance limit reached (max ${this.config.maxRunningPerUser} running per user)`);
     }
@@ -1441,6 +1428,7 @@ export class VmManager {
     const startTask = (async () => {
       try {
         const paths = this.storage.instancePaths(userId, instanceId);
+        if (discardCheckpoint) await this.snapshots.clearHibernateCheckpoint(paths.dir);
         await fsp.mkdir(paths.workDir, { recursive: true });
         await this.distros.ensureDataDisk(paths.dataImgPath, meta.diskSizeGiB);
         const distroId = restoreOpt ? restoreOpt.snapMeta.distro : meta.distro;
@@ -1709,6 +1697,10 @@ export class VmManager {
         });
 
         rt.vm = vm;
+        if (restoreOpt?.isWake) {
+          await this.snapshots.clearHibernateCheckpoint(paths.dir).catch(err =>
+            console.warn("Could not remove consumed checkpoint", err));
+        }
         rt.status = "running";
         rt.lastActivityMs = Date.now();
 
@@ -1772,6 +1764,7 @@ export class VmManager {
           }
         });
       } catch (err) {
+        if (restoreOpt?.isWake && this.runtime.get(k) === rt) this.runtime.delete(k);
         rt.status = "error";
         rt.errorMessage = err instanceof Error ? err.message : String(err);
         rt.vm = null;
@@ -2744,6 +2737,8 @@ export class VmManager {
     };
   }
 
+  private readonly resizing = new Set<string>();
+
   async resizeInstanceDisk(
     userId: string,
     instanceId: string,
@@ -2776,19 +2771,25 @@ export class VmManager {
     }
 
     const paths = this.storage.instancePaths(userId, instanceId);
-    await this.snapshots.clearHibernateCheckpoint(paths.dir).catch(() => {});
-    if (!fs.existsSync(paths.dataImgPath)) {
+    const key = this.key(userId, instanceId);
+    if (this.resizing.has(key)) throw new Error("Disk resize in progress");
+    this.resizing.add(key);
+    let previousDiskSizeGiB: number;
+    try {
+      previousDiskSizeGiB = await readDiskLogicalGiB(paths.dataImgPath, meta.diskSizeGiB);
+      if (requested <= previousDiskSizeGiB) {
+        throw new Error(
+          `Target disk size (${requested} GiB) must be larger than the current disk size (${previousDiskSizeGiB} GiB); shrinking is not supported`
+        );
+      }
+      if (await this.snapshots.readHibernateMeta(paths.dir)) {
+        throw new Error("Stop the instance before expanding its disk. Stopping discards saved RAM.");
+      }
       await this.distros.ensureDataDisk(paths.dataImgPath, meta.diskSizeGiB);
+      await growExt4DiskImage(paths.dataImgPath, requested);
+    } finally {
+      this.resizing.delete(key);
     }
-
-    const previousDiskSizeGiB = await readDiskLogicalGiB(paths.dataImgPath, meta.diskSizeGiB);
-    if (requested <= previousDiskSizeGiB) {
-      throw new Error(
-        `Target disk size (${requested} GiB) must be larger than the current disk size (${previousDiskSizeGiB} GiB); shrinking is not supported`
-      );
-    }
-
-    await growExt4DiskImage(paths.dataImgPath, requested);
 
     let snapshotsCleared = 0;
     let snapshotWarning: string | undefined;
@@ -3765,9 +3766,11 @@ export class VmManager {
             reaped.push(rt.instanceId);
             continue;
           } catch (err) {
+            rt.lastActivityMs = now;
             console.warn(
-              `[vm] Auto-hibernate failed for ${rt.instanceId}, falling back to stop: ${err instanceof Error ? err.message : String(err)}`
+              `[vm] Auto-hibernate failed for ${rt.instanceId}, keeping VM running: ${err instanceof Error ? err.message : String(err)}`
             );
+            continue;
           }
         }
         console.log(`[vm] Auto-stopping idle instance ${rt.instanceId} for user ${rt.userId}`);

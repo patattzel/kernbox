@@ -77,14 +77,18 @@ Set `OIDC_ISSUER` and `OIDC_CLIENT_ID` (plus `OIDC_CLIENT_SECRET` for confidenti
 ## 4. Sign In & Create Your First Playground
 
 1. Open your Kernbox URL and sign in with your **Cloudron account**, **OIDC provider**, or **Local Account**.
-2. Click **`+ New`** in the top-left of the sidebar.
+2. Choose **Create instance** or use **+ New** in the sidebar.
 3. Pick a base OS (or switch to **📦 Custom Templates** once you've built a Blueprint or imported a `linux/arm64` OCI image):
    - **Alpine Linux** (~4 MB, pre-bundled in the image) — fastest cold boot, great for CLIs, Go, Node.js, Python, and lightweight services.
    - **Debian 13** (~78 MB, cached on first use in `cache/distros`) — full `apt` ecosystem, `glibc`, Tor, Python wheels, Xorg / Computer-Use Desktop, and Wayland (`wland`) Desktop.
    - **Base BusyBox** — instant zero-download shell for quick experiments.
 4. Pick your **Compute Runtime** (**☁️ Server** or **💻 Browser**), RAM, vCPUs, sparse OS disk size (`4 GiB` – `32 GiB`), **Guest Swap** (`zram` is enabled by default), optional **Display Backend** (**🖥️ Framebuffer `/dev/fb0`** or **🪟 Wayland `wland`**), and optional **Auto-Hibernate (Scale-to-Zero)** with **Wake-on-Request**.
 
-![Create Linux Playground modal](../screenshot-create.png)
+Under **Advanced → When idle**, choose **Keep running**, **Hibernate** or **Stop**. The footer shows the effective idle policy. On mobile, use the **⋯** menu for Hibernate and SSH.
+
+If a wake fails because all slots are occupied, stop another instance and try again. A rejected wake or disk resize preserves saved RAM. Before changing hardware or growing the disk, wake the instance, save your work and stop it. **Cold Boot** discards the saved session. Disk growth uses a temporary sparse copy, so allow free space for the allocated data and filesystem expansion.
+
+![Create instance dialog](../screenshot-create.png)
 <p class="kb-caption">Creating a new instance: pick Base OS or Custom Templates, Server vs Browser compute, RAM, vCPUs, sparse OS disk size, and zram swap.</p>
 
 ---

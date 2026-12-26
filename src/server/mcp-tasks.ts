@@ -30,6 +30,7 @@ interface InternalTaskRecord {
   expiresAt: number;
   result?: unknown;
   error?: { code: number; message: string };
+  running: boolean;
   abortController: AbortController;
   donePromise: Promise<void>;
   resolveDone: () => void;
@@ -58,18 +59,18 @@ export class McpTaskStore {
   private pruneExpired(): void {
     const now = Date.now();
     for (const [id, rec] of this.tasks) {
-      if (rec.status !== "working" && rec.expiresAt <= now) {
+      if (!rec.running && rec.expiresAt <= now) {
         this.tasks.delete(id);
       }
     }
   }
 
-  private enforceUserLimit(userId: string): void {
+  private reserveCapacity(userId: string): boolean {
     const userTasks = [...this.tasks.values()].filter((t) => t.userId === userId);
-    if (userTasks.length < MAX_TASKS_PER_USER) return;
+    if (userTasks.length < MAX_TASKS_PER_USER) return true;
     // Evict oldest finished tasks first
     const finished = userTasks
-      .filter((t) => t.status !== "working")
+      .filter((t) => !t.running)
       .sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
     while (finished.length > 0 && userTasks.length >= MAX_TASKS_PER_USER) {
       const oldest = finished.shift()!;
@@ -77,6 +78,7 @@ export class McpTaskStore {
       const idx = userTasks.indexOf(oldest);
       if (idx >= 0) userTasks.splice(idx, 1);
     }
+    return userTasks.length < MAX_TASKS_PER_USER;
   }
 
   createTask(
@@ -84,9 +86,9 @@ export class McpTaskStore {
     toolName: string,
     runner: (ctx: McpTaskRunContext) => Promise<unknown>,
     opts?: { ttl?: number; pollInterval?: number; initialMessage?: string }
-  ): McpTaskMetadata {
+  ): McpTaskMetadata | null {
     this.pruneExpired();
-    this.enforceUserLimit(userId);
+    if (!this.reserveCapacity(userId)) return null;
 
     const taskId = `task_${crypto.randomBytes(12).toString("hex")}`;
     const now = Date.now();
@@ -116,6 +118,7 @@ export class McpTaskStore {
       ttl,
       pollInterval,
       expiresAt: now + ttl,
+      running: true,
       abortController: new AbortController(),
       donePromise,
       resolveDone
@@ -149,6 +152,7 @@ export class McpTaskStore {
         rec.lastUpdatedAt = new Date().toISOString();
         rec.expiresAt = Date.now() + rec.ttl;
       } finally {
+        rec.running = false;
         rec.resolveDone();
       }
     })();
@@ -188,7 +192,7 @@ export class McpTaskStore {
     if (!rec || rec.userId !== userId) return null;
     if (rec.status === "working" || rec.status === "input_required") {
       rec.status = "cancelled";
-      rec.statusMessage = "Cancelled by client";
+      rec.statusMessage = "Result delivery cancelled. Already dispatched operations may continue.";
       rec.lastUpdatedAt = new Date().toISOString();
       rec.expiresAt = Date.now() + rec.ttl;
       rec.abortController.abort();

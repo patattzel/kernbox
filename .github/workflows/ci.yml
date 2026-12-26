@@ -22,7 +22,23 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm run build
+      - run: npm run prefetch-distros
       - run: npm test
+
+  standalone:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      KERNBOX_PORT: "3418"
+      APP_ORIGIN: http://127.0.0.1:3418
+    steps:
+      - uses: actions/checkout@v7
+      - run: docker compose up --build -d
+      - run: bash scripts/standalone-smoke.sh
+      - if: failure()
+        run: docker compose logs kernbox
+      - if: always()
+        run: docker compose down --volumes
 
   docker:
     runs-on: ubuntu-latest
