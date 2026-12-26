@@ -17,7 +17,7 @@ const checks = {
   "python:3.12-alpine": "python3 --version",
   "node:22-slim": "node --version",
   "ubuntu:24.04": "bash --version",
-  "golang:1.24-alpine": "/usr/local/go/bin/go version"
+  "golang:1.24-alpine": "go version"
 };
 assert(preset || checks[id]);
 const check = checks[id] || preset.recipe.split("\n").at(-1);

@@ -2,6 +2,17 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.20.3] - 2026-12-26
+
+### Fixed
+
+- Protect editor and template drafts, check file revisions and keep conflicting browser changes as separate files.
+- Sync browser workspaces in both directions and reset the file list when switching instances.
+- Check server capacity before creation. Report partial success if a later start fails.
+- Restore OCI shell environments, repair the Alpine k3s preset and show startup exit status.
+- Offer private root access for ZeroNetX. Show Wayland relay status and reconnect the built-in foot launcher after wake.
+- Make preset updates explicit, refresh the catalog on focus and improve mobile controls and accessible selection states.
+
 ## [0.20.2] - 2026-12-26
 
 ### Fixed

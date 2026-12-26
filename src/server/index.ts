@@ -1,3 +1,4 @@
+import { changeWorkFile, fileRevision, WorkConflict } from "./work-files.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -1245,6 +1246,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       const netbirdSetupKey = typeof req.body?.netbirdSetupKey === "string" ? req.body.netbirdSetupKey : undefined;
 
       let instance = await vmManager.createInstance({
+        autoStart: req.body?.autoStart === true,
         userId: req.user!.id,
         name,
         distro,
@@ -1280,11 +1282,16 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         netbirdSetupKey
       });
       if (req.body?.autoStart === true && instance.computeMode === "server") {
-        instance = await vmManager.startInstance(req.user!.id, instance.id);
+        try {
+          instance = await vmManager.startInstance(req.user!.id, instance.id);
+        } catch (err) {
+          res.status(201).json({ instance, startError: errorMessage(err) });
+          return;
+        }
       }
       res.status(201).json({ instance });
     } catch (err) {
-      res.status(400).json({ error: errorMessage(err) });
+      res.status(errorMessage(err).includes("limit reached") ? 429 : 400).json({ error: errorMessage(err) });
     }
   });
 
@@ -2268,6 +2275,14 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     res.json({ ok: true });
   });
 
+  function workFailure(res: express.Response, err: unknown) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    const missing = code === "ENOENT";
+    const message = missing ? "File or folder no longer available. Refresh /work and try again."
+      : code ? "Could not access the workspace file. Check its name and permissions." : errorMessage(err);
+    res.status(err instanceof WorkConflict ? 409 : missing ? 404 : 400).json({error: message});
+  }
+
   // Workspace (/work) file browser API — backed directly in Cloudron /app/data
   api.get("/instances/:id/files", async (req: AuthenticatedRequest, res) => {
     const id = paramStr(req.params.id);
@@ -2285,7 +2300,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       const files = await storage.listWorkFiles(req.user!.id, id, relPath);
       res.json({ path: relPath, files });
     } catch (err) {
-      res.status(400).json({ error: errorMessage(err) });
+      workFailure(res, err);
     }
   });
 
@@ -2318,7 +2333,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       res.setHeader("Content-Type", "application/octet-stream");
       fs.createReadStream(absPath).pipe(res);
     } catch (err) {
-      res.status(400).json({ error: errorMessage(err) });
+      workFailure(res, err);
     }
   });
 
@@ -2362,11 +2377,12 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       res.json({
         path: relPath,
         content: raw.toString("utf8"),
+        revision: fileRevision(raw),
         size: raw.byteLength,
         modifiedAt: st.mtime.toISOString()
       });
     } catch (err) {
-      res.status(400).json({ error: errorMessage(err) });
+      workFailure(res, err);
     }
   });
 
@@ -2394,42 +2410,12 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
     try {
       const absPath = await storage.resolveSafeWorkPath(req.user!.id, id, relPath, { allowMissing: true });
-      const parentDir = path.dirname(absPath);
-      await fsp.mkdir(parentDir, { recursive: true });
-      let fileMode = 0o644;
-      const existingStat = await fsp.lstat(absPath).catch(() => null);
-      if (existingStat) {
-        if (existingStat.isSymbolicLink()) {
-          throw new Error("Refusing to overwrite symbolic link");
-        }
-        if (!existingStat.isFile()) {
-          throw new Error("Target path is not a regular file");
-        }
-        fileMode = existingStat.mode & 0o777;
-      }
-      const tmpPath = path.join(parentDir, `.kernbox-edit-${crypto.randomBytes(6).toString("hex")}.tmp`);
-      const flags = fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW ?? 0);
-      const fh = await fsp.open(tmpPath, flags, fileMode);
-      try {
-        await fh.writeFile(content, "utf8");
-        await fh.chmod(fileMode);
-      } catch (writeErr) {
-        await fh.close().catch(() => {});
-        await fsp.rm(tmpPath, { force: true }).catch(() => {});
-        throw writeErr;
-      }
-      await fh.close();
-      try {
-        // POSIX rename atomically replaces the directory entry without ever following a symlink at absPath
-        await fsp.rename(tmpPath, absPath);
-      } catch (renameErr) {
-        await fsp.rm(tmpPath, { force: true }).catch(() => {});
-        throw renameErr;
-      }
+      const data = Buffer.from(content);
+      await changeWorkFile(absPath, data, req.get("X-Work-Revision"));
       const st = await fsp.lstat(absPath);
-      res.json({ ok: true, path: relPath, size: bytes, modifiedAt: st.mtime.toISOString() });
+      res.json({ ok: true, path: relPath, size: bytes, revision: fileRevision(data), modifiedAt: st.mtime.toISOString() });
     } catch (err) {
-      res.status(400).json({ error: errorMessage(err) });
+      workFailure(res, err);
     }
   });
 
@@ -2457,10 +2443,10 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         const absPath = await storage.resolveSafeWorkPath(req.user!.id, id, relPath, { allowMissing: true });
         await fsp.mkdir(path.dirname(absPath), { recursive: true });
         const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
-        await fsp.writeFile(absPath, body);
+        await changeWorkFile(absPath, body, req.get("X-Work-Revision"));
         res.status(201).json({ ok: true, path: relPath, size: body.byteLength });
       } catch (err) {
-        res.status(400).json({ error: errorMessage(err) });
+        workFailure(res, err);
       }
     }
   );
@@ -2486,7 +2472,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       await fsp.mkdir(absPath, { recursive: true });
       res.status(201).json({ ok: true, path: relPath });
     } catch (err) {
-      res.status(400).json({ error: errorMessage(err) });
+      workFailure(res, err);
     }
   });
 
@@ -2508,10 +2494,12 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
     try {
       const absPath = await storage.resolveSafeWorkPath(req.user!.id, id, relPath, { allowSymlinkLeaf: true });
-      await fsp.rm(absPath, { recursive: true, force: true });
+      const expected = req.get("X-Work-Revision");
+      if (expected !== undefined) await changeWorkFile(absPath, null, expected);
+      else await fsp.rm(absPath, { recursive: true, force: true });
       res.json({ ok: true });
     } catch (err) {
-      res.status(400).json({ error: errorMessage(err) });
+      workFailure(res, err);
     }
   });
 

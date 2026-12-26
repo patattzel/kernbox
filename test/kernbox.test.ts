@@ -239,6 +239,25 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
     assert.equal(unauth.status, 401);
   });
 
+  it("rejects an immediate start at capacity before persisting a new VM", async () => {
+    const user = new CookieClient(baseUrl);
+    await user.json("/auth/dev-login", { method: "POST", body: JSON.stringify({ username: "quota" }) });
+    const create = (name: string, autoStart = true) => user.json<{instance:{id:string}}>("/api/instances", {
+      method: "POST", body: JSON.stringify({ name, autoStart, distro:"base", memoryMiB:128, cpus:1, network:false })
+    });
+    try {
+      assert.equal((await create("slot-one")).status,201);
+      assert.equal((await create("slot-two")).status,201);
+      assert.equal((await create("blocked")).status,429);
+      assert.equal((await create("later",false)).status,201);
+      const { data } = await user.json<{instances:unknown[]}>("/api/instances");
+      assert.equal(data.instances.length,3);
+    } finally {
+      const { data } = await user.json<{instances:{id:string}[]}>("/api/instances");
+      for (const vm of data.instances) await user.fetch("/api/instances/" + vm.id, {method:"DELETE"});
+    }
+  });
+
   it("enforces strict multi-user isolation, path-traversal protection, real VM boot, /work sync, WS PTY scrollback, clone, and OS reset", async () => {
     const alice = new CookieClient(baseUrl);
     const bob = new CookieClient(baseUrl);

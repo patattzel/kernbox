@@ -72,9 +72,14 @@ export async function copySparseFilePreserve(src: string, dst: string): Promise<
   try {
     await execFileAsync("cp", ["--sparse=always", "--reflink=auto", "--preserve=timestamps", src, dst]);
   } catch {
-    const st = await fsp.stat(src);
-    await fsp.copyFile(src, dst);
-    await fsp.utimes(dst, st.atime, st.mtime);
+    // JS Date rounds the mtime, which invalidates the disk identity on restore.
+    // BSD cp on APFS can clone the sparse image and retain nanoseconds.
+    if (process.platform === "darwin") await execFileAsync("/bin/cp", ["-cp", src, dst]);
+    else await execFileAsync("cp", ["-p", src, dst]);
+  }
+  const [source, copy] = await Promise.all([fsp.stat(src, { bigint: true }), fsp.stat(dst, { bigint: true })]);
+  if (source.size !== copy.size || source.mtimeNs !== copy.mtimeNs) {
+    throw new Error("Snapshot copy did not retain the disk size and exact modification time");
   }
 }
 

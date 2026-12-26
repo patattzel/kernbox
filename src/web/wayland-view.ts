@@ -31,7 +31,7 @@ async function inflateRaw(compressed: Uint8Array): Promise<Uint8Array> {
  * Multiplexed WebSocket Link + HandleSource talking to Kernbox's `/ws/instances/:id/wayland`
  * bridge (`src/server/wayland-bridge.ts`) for Server-Compute VMs.
  */
-export function createServerWaylandTransport(wsUrl: string, createStreamLink: typeof import("wland/client").createStreamLink): {
+export function createServerWaylandTransport(wsUrl: string, createStreamLink: typeof import("wland/client").createStreamLink, onConnection?: (connected: boolean) => void): {
   link: Link;
   buffers: HandleSource<number>;
   close: () => void;
@@ -85,6 +85,7 @@ export function createServerWaylandTransport(wsUrl: string, createStreamLink: ty
 
     sock.addEventListener("open", () => {
       reconnectDelayMs = 600;
+      if (!disposed) onConnection?.(true);
     });
 
     sock.addEventListener("message", (ev) => {
@@ -163,6 +164,7 @@ export function createServerWaylandTransport(wsUrl: string, createStreamLink: ty
       endStream();
       rejectAllPending("Wayland WebSocket closed");
       if (!disposed) {
+        onConnection?.(false);
         reconnectTimer = window.setTimeout(() => {
           reconnectTimer = null;
           connect();
@@ -312,6 +314,7 @@ export class WaylandViewController {
       <div class="desktop-toolbar">
         <div class="desktop-toolbar-left">
           ${modeBadge}
+          <span class="desktop-meta" id="wl-relay" role="status"></span>
           <span class="desktop-meta" id="wl-status-text">Initializing wland compositor…</span>
         </div>
         <div class="desktop-toolbar-actions">
@@ -325,6 +328,7 @@ export class WaylandViewController {
                  <button type="button" class="btn btn-sm" id="wl-btn-launch-custom" title="Launch any Wayland / XWayland app via wland">🚀 Run App</button>`
               : ""
           }
+          <button type="button" class="btn btn-sm" id="wl-reconnect" title="Reconnect Wayland without rebooting the VM">Reconnect</button>
           <button type="button" class="btn btn-sm" id="wl-btn-fullscreen" title="Fullscreen Wayland desktop">⛶</button>
         </div>
       </div>
@@ -364,6 +368,11 @@ export class WaylandViewController {
     const wrapEl = this.hostEl.querySelector<HTMLElement>("#wl-stage-wrap");
     const kbdSelect = this.hostEl.querySelector<HTMLSelectElement>("#wl-kbd-select");
 
+    this.hostEl.querySelector("#wl-reconnect")?.addEventListener("click", () => {
+      if (!window.confirm("Reconnect Wayland? Graphical apps may close. The VM and shell tabs will keep running.")) return;
+      this.unmount();
+      this.mount(inst);
+    });
     this.hostEl.querySelector("#wl-btn-install")?.addEventListener("click", () => {
       this.callbacks.onInstallWaylandApps(inst);
     });
@@ -500,7 +509,11 @@ export class WaylandViewController {
       } else {
         const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
         const wsUrl = `${proto}//${window.location.host}/ws/instances/${encodeURIComponent(inst.id)}/wayland`;
-        const transport = createServerWaylandTransport(wsUrl, wlandClient.createStreamLink);
+        const relay = this.hostEl.querySelector("#wl-relay")!;
+        relay.textContent = "Connecting relay…";
+        const transport = createServerWaylandTransport(wsUrl, wlandClient.createStreamLink, connected => {
+          relay.textContent = connected ? "Relay connected" : "Relay reconnecting…";
+        });
         link = transport.link;
         buffers = transport.buffers;
         this.closeTransport = transport.close;

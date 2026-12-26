@@ -592,6 +592,7 @@ export class InstanceStorage {
     const result: WorkFileEntry[] = [];
 
     for (const entry of entries) {
+      if (/^\.kernbox-edit-[a-f0-9-]{36}\.tmp$/.test(entry.name)) continue;
       const full = path.join(absDir, entry.name);
       let st: fs.Stats;
       try {

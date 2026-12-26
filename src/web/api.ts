@@ -384,6 +384,8 @@ export interface SshSetupResponse {
   cursorCommand: string;
 }
 
+export class WorkConflict extends Error {}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     credentials: "same-origin",
@@ -404,6 +406,7 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   }
   if (!res.ok) {
     const msg = (data as { error?: string })?.error || `Request failed (${res.status})`;
+    if (res.status === 409) throw new WorkConflict(msg);
     throw new Error(msg);
   }
   return data as T;
@@ -619,7 +622,7 @@ export const api = {
     startupCommand?: string;
     autoStart: boolean;
   }) =>
-    requestJson<{ instance: InstanceView }>("/api/instances", {
+    requestJson<{ instance: InstanceView; startError?: string }>("/api/instances", {
       method: "POST",
       body: JSON.stringify(payload)
     }),
@@ -849,14 +852,15 @@ export const api = {
       `/api/instances/${encodeURIComponent(id)}/files?path=${encodeURIComponent(relPath)}`
     ),
   readFileContent: (id: string, relPath: string) =>
-    requestJson<{ path: string; content: string; size: number; modifiedAt: string }>(
+    requestJson<{ path: string; content: string; revision: string; size: number; modifiedAt: string }>(
       `/api/instances/${encodeURIComponent(id)}/files/content?path=${encodeURIComponent(relPath)}`
     ),
-  writeFileContent: (id: string, relPath: string, content: string) =>
-    requestJson<{ ok: boolean; path: string; size: number; modifiedAt: string }>(
+  writeFileContent: (id: string, relPath: string, content: string, revision?: string) =>
+    requestJson<{ ok: boolean; path: string; size: number; revision: string; modifiedAt: string }>(
       `/api/instances/${encodeURIComponent(id)}/files/content`,
       {
         method: "PUT",
+        headers: revision ? { "X-Work-Revision": revision } : {},
         body: JSON.stringify({ path: relPath, content })
       }
     ),
@@ -865,25 +869,26 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ path: relPath })
     }),
-  uploadFile: async (id: string, relPath: string, file: Blob) => {
+  uploadFile: async (id: string, relPath: string, file: Blob, revision?: string) => {
     const res = await fetch(
       `/api/instances/${encodeURIComponent(id)}/files/upload?path=${encodeURIComponent(relPath)}`,
       {
         method: "PUT",
         credentials: "same-origin",
-        headers: { "content-type": "application/octet-stream" },
+        headers: { "content-type": "application/octet-stream", ...(revision ? { "X-Work-Revision": revision } : {}) },
         body: file
       }
     );
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
+      if (res.status === 409) throw new WorkConflict("File changed on the server");
       throw new Error((data as { error?: string }).error || `Upload failed (${res.status})`);
     }
   },
-  deleteFile: (id: string, relPath: string) =>
+  deleteFile: (id: string, relPath: string, revision?: string) =>
     requestJson<{ ok: boolean }>(
       `/api/instances/${encodeURIComponent(id)}/files?path=${encodeURIComponent(relPath)}`,
-      { method: "DELETE" }
+      { method: "DELETE", headers: revision ? { "X-Work-Revision": revision } : {} }
     ),
   downloadUrl: (id: string, relPath: string) =>
     `/api/instances/${encodeURIComponent(id)}/files/download?path=${encodeURIComponent(relPath)}`,

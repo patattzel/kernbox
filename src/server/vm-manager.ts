@@ -301,7 +301,9 @@ export class TerminalSession {
     this.closed = true;
     const notice = Buffer.from(
       this.retainAfterExit
-        ? "\r\n\x1b[90m[Startup command finished — review logs above or open a new Shell tab]\x1b[0m\r\n"
+        ? this.pty.exitCode === 0
+          ? "\r\n[Startup command completed · exit 0]\r\n"
+          : "\r\n[Startup command failed · " + (this.pty.exitCode == null ? "interrupted" : "exit " + this.pty.exitCode) + " · review logs above]\r\n"
         : "\r\n\x1b[90m[Shell exited — open a new tab or reconnect to start a fresh shell]\x1b[0m\r\n"
     );
     this.scrollback.push(notice);
@@ -329,6 +331,7 @@ function shellTabId(instanceKey: string, pty: Pty): string {
 }
 
 interface RunningInstance {
+  oci?: boolean;
   autoWaylandFoot?: boolean;
   launchingFoot?: Promise<void>;
   key: string;
@@ -618,7 +621,14 @@ export class VmManager {
     };
   }
 
+  private checkServerCapacity(userId: string) {
+    if (this.countUserRunning(userId) >= this.config.maxRunningPerUser) {
+      throw new Error("Running instance limit reached (" + this.config.maxRunningPerUser + "). Create stopped or choose Browser compute.");
+    }
+  }
+
   async createInstance(params: {
+    autoStart?: boolean;
     userId: string;
     name: string;
     distro: DistroId;
@@ -674,6 +684,7 @@ export class VmManager {
     const distro: DistroId = tpl ? tpl.distro : params.distro;
     const hasCustomDistro = Boolean(tpl?.customDistroFile === "distro.ext4");
     const computeMode = hasCustomDistro ? "server" : sanitizeComputeMode(params.computeMode ?? tpl?.computeMode);
+    if (params.autoStart && computeMode === "server") this.checkServerCapacity(params.userId);
     const desktop = params.desktop !== undefined ? Boolean(params.desktop) : Boolean(tpl?.desktop);
     const desktopSize = sanitizeDesktopSize(params.desktopSize ?? tpl?.desktopSize);
     const desktopBackend = sanitizeDesktopBackend(params.desktopBackend ?? tpl?.desktopBackend);
@@ -1423,13 +1434,12 @@ export class VmManager {
 
     // Reserve synchronously before the first await, including restores.
     if (this.resizing.has(k)) throw new Error("Disk resize in progress");
-    if (this.countUserRunning(userId) >= this.config.maxRunningPerUser) {
-      throw new Error(`Running instance limit reached (max ${this.config.maxRunningPerUser} running per user)`);
-    }
+    this.checkServerCapacity(userId);
 
     this.egressPolicies.set(k, meta.egressPolicy);
 
     const rt: RunningInstance = {
+      oci: Boolean(meta.customDistroFile),
       key: k,
       userId,
       instanceId,
@@ -1723,7 +1733,7 @@ export class VmManager {
         // wlandr dials vsock:1023 immediately. Only the Desktop WebSocket binds it.
         // Keep arbitrary user scripts and restored sessions on their existing paths.
         const deferFoot = enableWayland && meta.startupCommand.trim() === "wland foot";
-        rt.autoWaylandFoot = !restoreOpt && deferFoot;
+        rt.autoWaylandFoot = deferFoot;
         rt.status = "running";
         rt.lastActivityMs = Date.now();
 
@@ -3232,11 +3242,16 @@ export class VmManager {
     return this.spawnTerminal(userId, instanceId, size);
   }
 
+  private ociEnvironment() {
+    return "[ ! -r /etc/profile.d/kernbox-oci-env.sh ] || . /etc/profile.d/kernbox-oci-env.sh\n";
+  }
+
   private async spawnStartupTerminal(rt: RunningInstance, meta: InstanceMeta): Promise<void> {
     const cmd = meta.startupCommand.trim();
     if (!cmd || !rt.vm || rt.status !== "running") return;
     const secretEnv = this.buildRuntimeEnv(rt, await this.secrets.resolveEffectiveSecrets(meta.userId, meta.id));
-    const script = `[ -f /etc/profile ] && . /etc/profile >/dev/null 2>&1 || true\ncd /work 2>/dev/null || true\n${cmd}`;
+    const script = `[ -f /etc/profile ] && . /etc/profile >/dev/null 2>&1 || true\n` +
+      (meta.customDistroFile ? this.ociEnvironment() : "") + `cd /work 2>/dev/null || true\n${cmd}`;
     const pty = await rt.vm.spawn("/bin/sh", ["-c", script], {
       cols: 100,
       rows: 30,
@@ -3268,8 +3283,11 @@ export class VmManager {
     const rows = Math.max(5, Math.min(200, size?.rows ?? 30));
     const secretEnv = this.buildRuntimeEnv(rt, await this.secrets.resolveEffectiveSecrets(userId, instanceId));
 
-    const pty =
-      meta?.distro === "base"
+    const pty = meta?.customDistroFile
+      ? await rt.vm.spawn("/bin/sh", ["-c", this.ociEnvironment() + "exec /bin/sh -i"], {
+          cols, rows, term: "xterm-256color", env: secretEnv, detachable: true, detachTimeout: 120_000
+        })
+      : meta?.distro === "base"
         ? await rt.vm.spawn("/bin/sh", [], {
             cols,
             rows,
@@ -3519,6 +3537,11 @@ export class VmManager {
         const safeCwd = opts.cwd.replace(/'/g, "'\\''");
         execCmd = "/bin/sh";
         execArgs = ["-c", `cd '${safeCwd}' && exec "$@"`, "--", baseCmd, ...baseArgs];
+      }
+
+      if (rt.oci && !mergedEnv.PATH) {
+        execArgs = ["-c", this.ociEnvironment() + 'exec "$@"', "--", execCmd, ...execArgs];
+        execCmd = "/bin/sh";
       }
 
       let timer: NodeJS.Timeout | null = null;
