@@ -1,0 +1,16 @@
+Kernbox has been deployed under Kubernetes PodSecurity `restricted` (zero KVM, zero root, read-only rootfs)!
+
+1. Check pod readiness:
+   kubectl get pods -l app.kubernetes.io/instance={{ .Release.Name }}
+
+2. Access Kernbox:
+{{- if .Values.ingress.enabled }}
+{{- range $host := .Values.ingress.hosts }}
+   https://{{ $host.host }}
+{{- end }}
+{{- else }}
+   kubectl port-forward svc/{{ include "kernbox.fullname" . }} 3000:{{ .Values.service.port }}
+   Open http://localhost:3000
+{{- end }}
+
+Tip: For OIDC secrets or a custom SECRETS_MASTER_KEY, store them in a Kubernetes Secret and set `existingSecret`.

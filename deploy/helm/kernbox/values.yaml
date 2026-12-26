@@ -1,0 +1,96 @@
+replicaCount: 1
+
+image:
+  repository: ghcr.io/patattzel/kernbox
+  tag: "standalone-latest"
+  pullPolicy: IfNotPresent
+
+nameOverride: ""
+fullnameOverride: ""
+
+# Enforces Kubernetes PodSecurity `restricted` profile out of the box
+# (no KVM, no root, no hostPath, no capabilities, read-only root filesystem)
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 1000
+  runAsGroup: 1000
+  fsGroup: 1000
+  fsGroupChangePolicy: OnRootMismatch
+  seccompProfile:
+    type: RuntimeDefault
+
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  runAsNonRoot: true
+  runAsUser: 1000
+  capabilities:
+    drop:
+      - ALL
+
+service:
+  type: ClusterIP
+  port: 3000
+
+persistence:
+  enabled: true
+  size: 20Gi
+  storageClass: ""
+  accessModes:
+    - ReadWriteOnce
+
+# Core runtime configuration mapped to environment variables
+config:
+  appOrigin: "https://kernbox.example.com"
+  localAuthEnabled: "true"
+  localAuthAllowSignup: "false"
+  defaultAutoHibernate: "true"
+  idleTimeoutMinutes: "30"
+  maxInstancesPerUser: "12"
+  maxRunningPerUser: "3"
+  defaultMemoryMiB: "512"
+  maxMemoryMiB: "2048"
+  defaultCpus: "2"
+  maxCpusPerInstance: "4"
+  maxOciImportMiB: "1536"
+  allowPrivateNetwork: "false"
+  # Optional: comma-separated sibling hostnames allowed to resolve to private IPs
+  allowedPrivateHosts: ""
+  # Optional: Generic OIDC issuer & provider name (store OIDC_CLIENT_SECRET in existingSecret)
+  oidcIssuer: ""
+  oidcClientId: ""
+  oidcProviderName: ""
+  oidcScopes: "openid profile email"
+  oidcClientAuthMethod: "client_secret_post"
+  # Optional: wildcard preview base domain (e.g. apps.example.com)
+  previewWildcardDomain: ""
+  aliasDomains: ""
+
+# Optional existing Kubernetes Secret containing sensitive env vars such as
+# OIDC_CLIENT_SECRET, SECRETS_MASTER_KEY, or LOCAL_AUTH_ADMIN_PASSWORD
+existingSecret: ""
+
+extraEnv: []
+
+resources:
+  requests:
+    cpu: 500m
+    memory: 1Gi
+  limits:
+    cpu: "4"
+    memory: 4Gi
+
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  hosts:
+    - host: kernbox.example.com
+      paths:
+        - path: /
+          pathType: Prefix
+  tls: []
+
+nodeSelector: {}
+tolerations: []
+affinity: {}

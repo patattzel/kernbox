@@ -72,6 +72,15 @@ Set `OIDC_ISSUER` and `OIDC_CLIENT_ID` (plus `OIDC_CLIENT_SECRET` for confidenti
 | `OIDC_GROUPS_CLAIM` | *(auto)* | Optional claim name holding user groups (e.g. `groups` or `roles`) |
 | `OIDC_ALLOWED_GROUPS` | *(empty)* | Optional comma/space-separated group allowlist required to sign in (e.g. `developers,admins`) |
 
+### Zero-Docker Deployments (CLI, Bare-Metal `systemd`, Proxmox VE LXC & Kubernetes Helm)
+
+Kernbox requires **no Docker daemon, no KVM, and no privileged container** — only Node.js ≥ 24 (plus `e2fsprogs` for OCI imports and disk expansion):
+
+- **Direct CLI (`bin/kernbox.mjs`):** Run `kernbox doctor` to verify Node.js ≥ 24 & tools, and `kernbox start --port 3000 --data-dir ~/.local/share/kernbox --local-auth` to run directly on macOS or Linux.
+- **Bare-Metal Linux (`systemd`):** Run `sudo bash deploy/systemd/install-linux.sh` to install Kernbox under a hardened unprivileged `kernbox.service` (`User=kernbox`, `NoNewPrivileges=true`, `ProtectSystem=strict`, `CapabilityBoundingSet=`).
+- **Proxmox VE Unprivileged LXC:** Run `bash deploy/proxmox/create-lxc.sh` directly on a Proxmox host to create a clean `--unprivileged 1` Debian 12 LXC container without nesting or Docker.
+- **Kubernetes `PodSecurity: restricted` Helm Chart:** Install [`deploy/helm/kernbox`](https://github.com/patattzel/kernbox/tree/main/deploy/helm/kernbox) (`runAsNonRoot: true`, `allowPrivilegeEscalation: false`, `readOnlyRootFilesystem: true`, `capabilities.drop: ["ALL"]`, `seccompProfile: RuntimeDefault`) with no KVM or Kata runtime required.
+
 ---
 
 ## 4. Sign In & Create Your First Playground
