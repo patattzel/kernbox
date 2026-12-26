@@ -703,6 +703,12 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     res.redirect(302, dest);
   });
 
+  // Session-specific responses must never outlive a deployment or account switch.
+  app.use(["/auth", "/api"], (_req, res, next) => {
+    res.setHeader("Cache-Control", "private, no-store");
+    next();
+  });
+
   // Auth routes
   app.use("/auth", express.json({ limit: "2mb" }), auth.createRouter());
 
@@ -3311,6 +3317,11 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         res.sendFile(`${basePath}.gz`);
         return;
       }
+      next();
+    });
+    app.get("/", (_req, res, next) => {
+      res.setHeader("X-Kernbox-Shell", "1");
+      res.setHeader("Cache-Control", "no-cache");
       next();
     });
     app.use(express.static(config.webDistDir, { index: "index.html" }));

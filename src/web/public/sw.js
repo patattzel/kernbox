@@ -1,4 +1,4 @@
-const CACHE_NAME = "kernbox-shell-v42";
+const CACHE_NAME = "kernbox-shell-v43";
 const SHELL_ASSETS = ["/", "/manifest.webmanifest", "/icons/icon-192.png", "/icons/icon-512.png"];
 
 self.addEventListener("install", (event) => {
@@ -46,15 +46,17 @@ self.addEventListener("fetch", (event) => {
   // Network-first for HTML navigation, cache-first with background refresh for hashed assets
   if (req.mode === "navigate") {
     event.respondWith(
-      fetch(req)
-        .then((res) => {
-          if (res.ok) {
+      fetch(req, { cache: "no-store" })
+        .then(async (res) => {
+          if (res.ok && res.headers.get("X-Kernbox-Shell") === "1") {
             const copy = res.clone();
             caches.open(CACHE_NAME).then((c) => c.put("/", copy)).catch(() => {});
+          } else if (url.pathname === "/" && !res.redirected) {
+            return (await caches.match("/")) || res;
           }
           return res;
         })
-        .catch(() => caches.match("/") || Response.error())
+        .catch(async () => (await caches.match("/")) || Response.error())
     );
     return;
   }
@@ -65,7 +67,7 @@ self.addEventListener("fetch", (event) => {
         (cached) =>
           cached ||
           fetch(req).then((res) => {
-            if (res.ok) {
+            if (res.ok && !res.headers.get("Content-Type")?.includes("text/html")) {
               const copy = res.clone();
               caches.open(CACHE_NAME).then((c) => c.put(req, copy)).catch(() => {});
             }

@@ -98,8 +98,8 @@ export class WorkMirror {
         } else if (f.type === "file") {
           if (f.size > maxFile || total + f.size > maxTotal)
             throw new Error("Browser /work supports 2 MiB per file and 16 MiB total. Move larger files before syncing.");
-          const res = await fetch(api.downloadUrl(this.id, f.path), { credentials: "same-origin" });
-          if (!res.ok) throw new Error("Could not load /work/" + f.path + ". Retry sync.");
+          const res = await fetch(api.downloadUrl(this.id, f.path), { credentials: "same-origin", cache: "no-store" });
+          if (!res.ok || res.headers.get("content-type")?.includes("text/html")) throw new Error("Could not load /work/" + f.path + ". Retry sync.");
           const data = new Uint8Array(await res.arrayBuffer());
           total += data.length;
           remote.set(f.path, data);

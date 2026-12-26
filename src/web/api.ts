@@ -389,6 +389,7 @@ export class WorkConflict extends Error {}
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     credentials: "same-origin",
+    cache: "no-store",
     ...init,
     headers: {
       ...(init?.body && typeof init.body === "string" ? { "content-type": "application/json" } : {}),
@@ -401,9 +402,10 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     try {
       data = JSON.parse(text);
     } catch {
-      data = { error: text };
+      throw new Error("Kernbox is temporarily unavailable. Retry when the server has restarted.");
     }
   }
+  if (res.ok && !text && res.status !== 204) throw new Error("Empty response from Kernbox. Please retry.");
   if (!res.ok) {
     const msg = (data as { error?: string })?.error || `Request failed (${res.status})`;
     if (res.status === 409) throw new WorkConflict(msg);
@@ -879,6 +881,8 @@ export const api = {
         body: file
       }
     );
+    if (res.ok && !res.headers.get("content-type")?.includes("application/json"))
+      throw new Error("Upload not confirmed. Retry after the server restarts.");
     if (!res.ok) {
       const data = await res.json().catch(() => ({}));
       if (res.status === 409) throw new WorkConflict("File changed on the server");

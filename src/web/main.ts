@@ -964,10 +964,11 @@ function updateConnBadge(): void {
   el.textContent = "Shell · " + state.connState;
 }
 
-async function refreshInstances(reconnectIfNeeded = true): Promise<void> {
+async function refreshInstances(reconnectIfNeeded = true, initial = false): Promise<void> {
   if (!state.auth?.authenticated) return;
   try {
     const [{ instances }, { distros }] = await Promise.all([api.listInstances(), api.distros()]);
+    if (!Array.isArray(instances) || !Array.isArray(distros)) throw new Error("Invalid server response");
     state.instances = instances;
     state.distros = distros;
 
@@ -1001,6 +1002,7 @@ async function refreshInstances(reconnectIfNeeded = true): Promise<void> {
     const shouldConnect = reconnectIfNeeded || (selectionChanged && !state.busyAction && state.modal !== "create");
     renderApp(shouldConnect);
   } catch (err) {
+    if (initial) throw err;
     console.error("Failed to refresh instances:", err);
   }
 }
@@ -1827,7 +1829,7 @@ async function uploadFileList(instanceId: string, files: FileList): Promise<void
       if (existing) {
         if (!window.confirm("Replace /work/" + target + "?")) continue;
         if (existing.size <= 2 * 1024 * 1024) {
-          const res = await fetch(api.downloadUrl(instanceId, target));
+          const res = await fetch(api.downloadUrl(instanceId, target), {cache: "no-store"});
           if (!res.ok) throw new Error("Refresh the file list first.");
           expected = await revision(new Uint8Array(await res.arrayBuffer()));
         } else expected = undefined;
@@ -7066,7 +7068,7 @@ async function bootstrapAuthenticated(): Promise<void> {
     state.unkernelVersion = me.unkernelVersion;
     browserVms.setUnkernelVersion(me.unkernelVersion);
   }
-  await Promise.all([refreshInstances(true), refreshTemplates(), pollGuestNotifications()]);
+  await Promise.all([refreshInstances(true, true), refreshTemplates(), pollGuestNotifications()]);
   if (state.filesOpen) void refreshFiles();
 
   if (pollTimer) window.clearInterval(pollTimer);
@@ -7186,14 +7188,24 @@ async function init(): Promise<void> {
       setSidebarOpen(false);
     }
   });
-  try {
-    await bootstrapAuthenticated();
-  } catch (err) {
-    rootEl.innerHTML = `<div class="login-shell"><div class="login-card">
-      <h3>Failed to reach Kernbox server</h3>
-      <p style="color:var(--text-secondary);">${escapeHtml(err instanceof Error ? err.message : String(err))}</p>
-    </div></div>`;
-  }
+  const connect = async () => {
+    try {
+      await bootstrapAuthenticated();
+    } catch (err) {
+      rootEl.innerHTML = `<div class="login-shell"><div class="login-card">
+        <h3>Waiting for Kernbox</h3>
+        <p role="status"></p>
+        <button type="button" class="btn" id="retry-connect">Retry now</button>
+      </div></div>`;
+      rootEl.querySelector("p")!.textContent = (err instanceof Error ? err.message : String(err)) + " Retrying in 5 seconds.";
+      const timer = window.setTimeout(connect, 5000);
+      rootEl.querySelector("#retry-connect")!.addEventListener("click", () => {
+        window.clearTimeout(timer);
+        void connect();
+      }, { once: true });
+    }
+  };
+  await connect();
 }
 
 void init();

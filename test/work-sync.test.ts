@@ -68,3 +68,13 @@ test("browser /work pulls editor changes, pushes deltas, retries errors, keeps b
   await new WorkMirror("id",reboot).sync(true);
   assert.equal(reboot.readText("/"+copy),"44");
 });
+
+test("Cloudron maintenance HTML is never treated as instance JSON or a confirmed upload", async t => {
+  const html = "<html>Starting</html>";
+  const fetchMock = t.mock.method(globalThis, "fetch", async () => new Response(html, {headers:{"content-type":"text/html"}}));
+  await assert.rejects(api.listInstances(), /temporarily unavailable/);
+  assert.equal(fetchMock.mock.calls[0].arguments[1]?.cache, "no-store");
+  await assert.rejects(api.uploadFile("id","file",new Blob(["test"])), /not confirmed/);
+  fetchMock.mock.mockImplementation(async () => Response.json({instances:[]}));
+  assert.deepEqual(await api.listInstances(), {instances:[]});
+});

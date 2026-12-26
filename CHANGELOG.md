@@ -2,6 +2,12 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.20.5] - 2026-12-26
+
+### Fixed
+
+- Retry initial connection after a restart. Reject maintenance pages returned as API responses, uploads or workspace files. Keep the application shell available through a Cloudron restart.
+
 ## [0.20.4] - 2026-12-26
 
 ### Fixed
