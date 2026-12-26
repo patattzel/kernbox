@@ -1,0 +1,50 @@
+name: Publish Kernbox v0.20.0
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/cloudron-0.20.0.yml']
+permissions: {}
+jobs:
+  publish:
+    if: github.repository == 'patattzel/kernbox' && github.event.before == '25b6a5c6d701acff23d20804b516803adfec67b0'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      packages: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: patattzel/kernbox
+      IMAGE: ghcr.io/patattzel/kernbox
+      DIGEST: 'sha256:a78825fde3b8625490941b8c5f8cbc07eae00b6bb4a7f868c67811fc67af04bf'
+    steps:
+      - name: Promote the tested Cloudron image without rebuilding
+        run: |
+          set -euo pipefail
+          echo "$GH_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          if docker buildx imagetools inspect "$IMAGE:0.20.0" >/dev/null 2>&1; then
+            echo "Existing version found, verifying digest"
+          else
+            docker buildx imagetools create --tag "$IMAGE:0.20.0" "$IMAGE@$DIGEST"
+          fi
+          actual=$(docker buildx imagetools inspect "$IMAGE:0.20.0" | awk '$1=="Digest:" {print $2; exit}')
+          test "$actual" = "$DIGEST"
+          docker logout ghcr.io
+      - name: Publish release at the merged revision
+        run: |
+          set -euo pipefail
+          gh release create v0.20.0 --target 25b6a5c6d701acff23d20804b516803adfec67b0 --title 'Kernbox v0.20.0' --notes-file - <<'NOTES'
+          ### Highlights
+          - SSH over WebSocket for terminals, VS Code and Cursor
+          - Optional auto-hibernate with wake-on-request
+          - ARM64 OCI image import and Wayland desktops
+          - MCP OAuth and async tasks, standalone Docker and local accounts
+          - Improved keyboard navigation, mobile controls and updated demos
+
+          ### Cloudron
+          Existing installations keep Cloudron OIDC. Local accounts and automatic hibernation remain disabled by default. Back up app data and save active work before upgrading. Older desktop snapshots use the framebuffer backend.
+
+          Image `ghcr.io/patattzel/kernbox:0.20.0`
+
+          [Documentation](https://patattzel.github.io/kernbox/) · [Full changelog](https://github.com/patattzel/kernbox/compare/v0.18.1...v0.20.0)
+          NOTES
