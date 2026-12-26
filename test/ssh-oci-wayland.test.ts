@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
 import { spawn } from "node:child_process";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -462,23 +463,27 @@ test(
           let buf = "";
           sock.on("data", (d) => {
             buf += d.toString("utf8");
-            if (buf.includes("\n")) {
-              sock.end();
-              resolve(buf);
-            }
+            if (buf.includes("\n") && !sock.writableEnded) sock.end();
           });
+          // Wait for the forwarder's FIN before requesting a VM snapshot.
+          sock.setTimeout(5000, () => sock.destroy(new Error("Forwarded socket did not close")));
+          sock.once("close", () => resolve(buf));
           sock.on("error", reject);
         });
         assert.equal(echoed, "FORWARD_TEST_PAYLOAD\n");
       } finally {
-        fwdProc.kill("SIGTERM");
+        if (fwdProc.exitCode === null && fwdProc.signalCode === null) {
+          const closed = once(fwdProc, "close");
+          fwdProc.kill("SIGTERM");
+          await closed;
+        }
       }
 
       // Test Hibernate + transparent Auto-Wake over SSH-over-WebSocket!
       const hibRes = await alice.json<{ instance: { status: string } }>(`/api/instances/${sshVmId}/hibernate`, {
         method: "POST"
       });
-      assert.equal(hibRes.status, 200);
+      assert.equal(hibRes.status, 200, JSON.stringify(hibRes.data));
       assert.equal(hibRes.data.instance.status, "hibernated");
 
       const wakeEcho = await new Promise<string>((resolve, reject) => {
