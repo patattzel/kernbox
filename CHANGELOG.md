@@ -2,6 +2,13 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.20.6] - 2026-12-26
+
+### Fixed
+
+- Load local CSS, scripts and images in ZeroNetX sandbox frames on private aliases using short-lived, single-use asset URLs. Keep private login cookies and the iframe sandbox unchanged.
+- Restore shell numbers and the Startup tab label from new server checkpoints.
+
 ## [0.20.5] - 2026-12-26
 
 ### Fixed

@@ -33,6 +33,7 @@ export interface StoredSnapshotMeta {
   mac: string;
   hasTailscale: boolean;
   hasNetBird: boolean;
+  terminalTitles?: Record<string, string>;
 }
 
 export function isValidSnapshotId(id: string): boolean {

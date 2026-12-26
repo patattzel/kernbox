@@ -740,10 +740,12 @@ describe("Auto-Hibernate (Scale-to-Zero), Wake-on-Request & MCP 2026 (OAuth 2.1,
 
     // Two shells must remain individually addressable after waking the VM.
     const tabIds: string[] = [];
+    const titles = new Map<string, string>();
     for (let i = 0; i < 2; i++) {
-      const tab = await alice.json<{ terminal: { id: string } }>(`/api/instances/${vmId}/terminals`, { method: "POST" });
+      const tab = await alice.json<{ terminal: { id: string; title: string } }>(`/api/instances/${vmId}/terminals`, { method: "POST" });
       assert.equal(tab.status, 201);
       tabIds.push(tab.data.terminal.id);
+      titles.set(tab.data.terminal.id, tab.data.terminal.title);
     }
     assert.notEqual(tabIds[0], tabIds[1]);
 
@@ -765,8 +767,9 @@ describe("Auto-Hibernate (Scale-to-Zero), Wake-on-Request & MCP 2026 (OAuth 2.1,
     assert.equal(prevRes.status, 200);
     assert.equal((await prevRes.text()).trim(), "HIB_HTTP_OK_42");
 
-    const wakeView = await alice.json<{ instance: { terminals: { id: string }[] } }>(`/api/instances/${vmId}`);
+    const wakeView = await alice.json<{ instance: { terminals: { id: string; title: string }[] } }>(`/api/instances/${vmId}`);
     assert.deepEqual(wakeView.data.instance.terminals.map(t => t.id).sort(), tabIds.sort());
+    for (const tab of wakeView.data.instance.terminals) assert.equal(tab.title, titles.get(tab.id));
 
     // Verify /tmp/ram-marker.txt survived (proves live RAM resume, NOT cold boot!)
     const markerCheck = await alice.json<{ stdout: string }>(`/api/instances/${vmId}/exec`, {

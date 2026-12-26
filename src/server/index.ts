@@ -1,3 +1,4 @@
+import { FrameAssets } from "./frame-assets.js";
 import { changeWorkFile, fileRevision, WorkConflict } from "./work-files.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -275,6 +276,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
   };
 
   // Single-use short-lived tickets for primary -> custom-domain auth handoff (jti -> expiresAtMs)
+  const frameAssets = new FrameAssets();
   const MAX_PENDING_DOMAIN_TICKETS = 2048;
   const pendingDomainTickets = new Map<string, number>();
   const pruneExpiredDomainTickets = () => {
@@ -380,6 +382,10 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
 
     const domCookieName = domainAuthCookieName(isHttpsPrimary);
+    const frameScope = target.access === "private" && target.kind === "explicit" && target.port === 43110
+      ? JSON.stringify([hostname, target.scopeKey, target.userId, target.instanceId, target.port])
+      : undefined;
+    let assetPath: string | null = null;
 
     // One-time auth ticket redemption endpoint on the custom domain itself
     if (req.path === "/__kernbox_auth" && req.method.toUpperCase() === "GET") {
@@ -417,6 +423,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     if (req.path === "/__kernbox_logout" && (req.method.toUpperCase() === "GET" || req.method.toUpperCase() === "POST")) {
       res.setHeader("Cache-Control", "no-store");
       res.setHeader("Referrer-Policy", "no-referrer");
+      if (frameScope) frameAssets.revoke(frameScope);
       res.append("Set-Cookie", `${domCookieName}=; ${domainAuthCookieAttrs(0)}`);
       res.redirect(302, `${config.appOrigin}/`);
       return;
@@ -434,7 +441,10 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         verified.r === target.scopeKey &&
         (target.kind === "explicit" ? verified.u === target.userId : true);
 
-      if (!cookieValid) {
+      if (frameScope && req.method === "GET" && req.headers["sec-fetch-mode"] === "no-cors") {
+        assetPath = frameAssets.take(frameScope, req.originalUrl, String(req.headers["sec-fetch-dest"] || ""));
+      }
+      if (!cookieValid && !assetPath) {
         res.setHeader("Cache-Control", "no-store");
         res.setHeader("X-Robots-Tag", "noindex, nofollow");
         const accept = typeof req.headers.accept === "string" ? req.headers.accept : "";
@@ -449,7 +459,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         return;
       }
 
-      resolvedUserId = verified.u;
+      if (cookieValid) resolvedUserId = verified.u;
 
       // CSRF protection on mutating requests for private custom domains
       const method = req.method.toUpperCase();
@@ -485,6 +495,8 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       port: target.port,
       hostname,
       isPrivate: target.access === "private",
+      frameScope,
+      assetPath,
       preserveHost: target.preserveHost
     });
   });
@@ -2769,11 +2781,16 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       port: number;
       hostname: string;
       isPrivate: boolean;
+      frameScope?: string;
+      assetPath: string | null;
       preserveHost: boolean;
     }
   ) => {
     try {
-      const subPath = req.originalUrl || "/";
+      const subPath = opts.assetPath || req.originalUrl || "/";
+      const framePage = opts.frameScope && !opts.assetPath && req.method === "GET" &&
+        req.headers["sec-fetch-dest"] === "iframe" && req.headers["sec-fetch-site"] === "same-origin" &&
+        typeof req.query.wrapper_nonce === "string";
       const forwardHeaders = new Headers();
       for (const [k, v] of Object.entries(req.headers)) {
         const lower = k.toLowerCase();
@@ -2796,6 +2813,11 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         if (typeof val === "string" && !/[\r\n\0]/.test(k) && !/[\r\n\0]/.test(val)) {
           forwardHeaders.set(k, val);
         }
+      }
+      if (framePage) {
+        forwardHeaders.set("accept-encoding", "identity");
+        forwardHeaders.delete("if-none-match");
+        forwardHeaders.delete("if-modified-since");
       }
       // Forward guest app's own cookies while stripping Kernbox session/domain-auth cookies
       const guestCookies = filterGuestCookieHeader(req.headers.cookie);
@@ -2894,6 +2916,31 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         if (sanitized) {
           res.append("Set-Cookie", sanitized);
         }
+      }
+
+      if (opts.assetPath || framePage) res.setHeader("Cache-Control", "private, no-store");
+      if (framePage && opts.frameScope && guestRes.status === 200 && guestContentType.startsWith("text/html") &&
+          !guestRes.headers.has("content-encoding") && guestRes.body) {
+        // Only buffer small wrapper documents. Stream larger responses unchanged.
+        const reader = guestRes.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let bytes = 0;
+        while (bytes <= 512 * 1024) {
+          const chunk = await reader.read();
+          if (chunk.done) {
+            const page = new URL("https://" + opts.hostname + subPath);
+            if (!isHttpsPrimary) page.protocol = "http:";
+            const html = frameAssets.rewrite(Buffer.concat(chunks).toString("utf8"), page, opts.frameScope);
+            res.removeHeader("ETag");
+            res.removeHeader("Content-Length");
+            res.end(html);
+            return;
+          }
+          bytes += chunk.value.length;
+          chunks.push(chunk.value);
+        }
+        reader.releaseLock();
+        for (const chunk of chunks) res.write(chunk);
       }
 
       // Stream guest response directly to prevent heap OOM on large ZeroNet / media downloads

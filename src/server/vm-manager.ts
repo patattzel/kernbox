@@ -330,6 +330,10 @@ function shellTabId(instanceKey: string, pty: Pty): string {
   return `tab-${digest.slice(0, 24)}`;
 }
 
+function terminalTitles(rt: RunningInstance): Record<string, string> {
+  return Object.fromEntries([...rt.terminals.values()].map(term => [shellTabId(rt.key, term.pty), term.title]));
+}
+
 interface RunningInstance {
   oci?: boolean;
   autoWaylandFoot?: boolean;
@@ -1141,7 +1145,8 @@ export class VmManager {
                 network: meta.network,
                 mac: deterministicMacForInstance(meta.id),
                 hasTailscale: Boolean(meta.network && meta.tailscale?.enabled),
-                hasNetBird: Boolean(rt.netbirdEnabled)
+                hasNetBird: Boolean(rt.netbirdEnabled),
+                terminalTitles: terminalTitles(rt)
               }
             });
           },
@@ -1328,7 +1333,8 @@ export class VmManager {
             network: meta.network,
             mac: deterministicMacForInstance(meta.id),
             hasTailscale: Boolean(meta.network && meta.tailscale?.enabled),
-            hasNetBird: Boolean(rt.netbirdEnabled)
+            hasNetBird: Boolean(rt.netbirdEnabled),
+            terminalTitles: terminalTitles(rt)
           }
         });
       },
@@ -1740,6 +1746,10 @@ export class VmManager {
         // Re-attach surviving detachable terminal sessions from a restored live snapshot
         // so running shells, editors, or dev servers continue seamlessly with replay output.
         if (restoreTtys.length > 0) {
+          const titles = restoreOpt?.snapMeta.terminalTitles ?? {};
+          for (const name of Object.values(titles)) {
+            if (/^Shell [1-9]\d{0,5}$/.test(name)) rt.nextTabNum = Math.max(rt.nextTabNum, Number(name.slice(6)) + 1);
+          }
           for (const ttySnap of restoreTtys) {
             try {
               const pty = await vm.attach(ttySnap, {
@@ -1747,8 +1757,10 @@ export class VmManager {
                 rows: ttySnap.rows || 30,
                 replay: true
               });
-              const id = shellTabId(rt.key, pty);
-              const title = `Shell ${rt.nextTabNum++}`;
+              const key = shellTabId(rt.key, pty);
+              const saved = titles[key];
+              const id = saved === "⚡ Startup" ? "startup" : key;
+              const title = id === "startup" || /^Shell [1-9]\d{0,5}$/.test(saved) ? saved : `Shell ${rt.nextTabNum++}`;
               const session = new TerminalSession(id, title, pty, () => {
                 rt.terminals.delete(id);
               });
