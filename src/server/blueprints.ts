@@ -217,6 +217,24 @@ EOF`,
       "curl -fsSL https://github.com/ZeroNetX/Plugin-NameYo/archive/refs/heads/master.tar.gz | tar -xz --strip-components=1 -C /home/user/ZeroNetX/plugins/NameYo",
       "curl -fsSL https://github.com/ZeroNetX/Plugin-PeerMessage/archive/refs/heads/py3.tar.gz | tar -xz --strip-components=1 -C /home/user/ZeroNetX/plugins/PeerMessage",
       "sed -i 's/yield self\\.formatRedirect(url)/yield from self.formatRedirect(url)/' /home/user/ZeroNetX/src/Ui/UiRequest.py",
+      // Upstream calls the optional tracker service even for --version.
+      // Keep packaged trackers usable when the external service times out or returns 503.
+      `python3 - <<'PATCH_TRACKERS'
+from pathlib import Path
+config = Path("/home/user/ZeroNetX/src/Config.py")
+source = config.read_text()
+fetch = "            response = urllib.request.urlopen(url)"
+if source.count(fetch) != 1:
+    raise SystemExit("Review ZeroNetX tracker download before building this upstream version")
+source = source.replace(fetch, """            from http.client import HTTPException
+            try:
+                response = urllib.request.urlopen(url, timeout=8)
+            except (OSError, HTTPException) as exc:
+                logging.warning("External trackers unavailable, using local trackers: %s", exc)
+                return""")
+compile(source, str(config), "exec")
+config.write_text(source)
+PATCH_TRACKERS`,
       "python3 -m venv --system-site-packages /opt/zeronetx-venv",
       "/opt/zeronetx-venv/bin/pip install --no-cache-dir --no-build-isolation --prefer-binary gevent-ws https://github.com/ZeroNetX/pymerkletools/archive/refs/heads/dev.tar.gz",
       "/opt/zeronetx-venv/bin/pip install --no-cache-dir --only-binary :all: coincurve || true",
@@ -255,6 +273,7 @@ PROBE`,
       "LAUNCHER",
       "chmod +x /usr/local/bin/start-zeronetx",
       "ln -sf /usr/local/bin/start-zeronetx /home/user/ZeroNetX/start.sh",
+      "mkdir -p /home/user/ZeroNetX/log",
       "chown -R user:user /home/user/ZeroNetX /home/user/tor-data",
       "apt-get clean && rm -rf /var/lib/apt/lists/*",
       "tor --version && su -s /bin/sh user -c '/opt/zeronetx-venv/bin/python3 /home/user/ZeroNetX/zeronet.py --version'"

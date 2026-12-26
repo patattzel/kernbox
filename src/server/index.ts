@@ -2493,8 +2493,10 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       return;
     }
     try {
-      const absPath = await storage.resolveSafeWorkPath(req.user!.id, id, relPath, { allowSymlinkLeaf: true });
       const expected = req.get("X-Work-Revision");
+      const absPath = await storage.resolveSafeWorkPath(req.user!.id, id, relPath, {
+        allowSymlinkLeaf: true, allowMissing: expected !== undefined
+      });
       if (expected !== undefined) await changeWorkFile(absPath, null, expected);
       else await fsp.rm(absPath, { recursive: true, force: true });
       res.json({ ok: true });

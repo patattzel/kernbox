@@ -2,6 +2,12 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.20.4] - 2026-12-26
+
+### Fixed
+
+- Allow the ZeroNetX recipe to build and start with local trackers when the optional external tracker service times out or returns an HTTP error. Rebuild the template with the new recipe to apply this change.
+
 ## [0.20.3] - 2026-12-26
 
 ### Fixed
