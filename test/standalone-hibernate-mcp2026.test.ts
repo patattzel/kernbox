@@ -83,8 +83,10 @@ describe("Standalone Docker packaging, Local Auth, Generic OIDC & Cloudron compa
     assert.match(standaloneDf, /USER node/);
     assert.match(standaloneDf, /LOCAL_AUTH_ENABLED="?true"?/);
     assert.match(standaloneDf, /HEALTHCHECK/);
+    assert.ok(standaloneDf.includes('CMD ["node", "/app/bin/kernbox.mjs", "start"]'));
 
     const compose = fs.readFileSync(path.join(root, "docker-compose.yml"), "utf8");
+    assert.ok(compose.includes('${KERNBOX_BIND:-127.0.0.1}:${KERNBOX_PORT:-3000}:3000'));
     assert.match(compose, /Dockerfile\.standalone/);
     assert.match(compose, /no-new-privileges:true/);
     assert.match(compose, /\/data/);
@@ -453,6 +455,27 @@ describe("Auto-Hibernate (Scale-to-Zero), Wake-on-Request & MCP 2026 (OAuth 2.1,
       code_challenge: codeChallenge,
       code_challenge_method: "S256"
     });
+    const requestScope = (scope: string) => {
+      const query = new URLSearchParams(authQs);
+      query.set("scope", scope);
+      return alice.fetch(`/oauth/authorize?${query}`);
+    };
+    const unknown = await requestScope("mcp:unknown");
+    assert.equal(new URL(unknown.headers.get("location")!).searchParams.get("error"), "invalid_scope");
+    for (const requested of ["mcp:read", "mcp:exec"]) {
+      const page = await (await requestScope(requested)).text();
+      assert.match(page, /option value="mcp:read"/);
+      assert.equal(page.includes('option value="mcp:exec"'), requested === "mcp:exec");
+      assert.doesNotMatch(page, /option value="mcp:full"/);
+      const nonce = /name="nonce"\s+value="([^"]+)"/.exec(page)![1];
+      const denied = await alice.fetch("/oauth/authorize", {
+        method: "POST", body: new URLSearchParams({ nonce, decision: "approve", scope: "mcp:full" })
+      });
+      const callback = new URL(denied.headers.get("location")!);
+      assert.equal(callback.searchParams.get("error"), "invalid_scope");
+      assert.equal(callback.searchParams.get("state"), "xyz-state-123");
+      assert.equal(callback.searchParams.has("code"), false);
+    }
     const consentPage = await alice.fetch(`/oauth/authorize?${authQs.toString()}`);
     assert.equal(consentPage.status, 200);
     const html = await consentPage.text();
@@ -489,6 +512,15 @@ describe("Auto-Hibernate (Scale-to-Zero), Wake-on-Request & MCP 2026 (OAuth 2.1,
     });
     assert.equal(tokenRes.status, 200);
     const tokens = (await tokenRes.json()) as { access_token: string; refresh_token: string; scope: string };
+    assert.equal((await handle.mcpOAuth.getClient(regClient.client_id))?.pendingUntil, undefined);
+    for (let i = 1; i <= 8; i++) {
+      const response = await fetch(`${baseUrl}/oauth/register`, {
+        method: "POST", headers: { "content-type": "application/json", "x-forwarded-for": `192.0.2.${i}` },
+        body: JSON.stringify({ redirect_uris: ["https://client.example/cb"] })
+      });
+      assert.equal(response.status, i === 8 ? 429 : 201);
+      if (i === 8) assert.equal(response.headers.get("retry-after"), "900");
+    }
     assert.ok(tokens.access_token.startsWith("kbo_"));
     assert.ok(tokens.refresh_token.startsWith("kbr_"));
 

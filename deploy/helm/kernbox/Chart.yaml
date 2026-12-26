@@ -2,8 +2,8 @@ apiVersion: v2
 name: kernbox
 description: Multi-user personal Linux & AI agent sandboxes powered by unkernel — runs under Kubernetes PodSecurity restricted (no KVM, no root, no privileged containers)
 type: application
-version: 0.21.1
-appVersion: "0.21.1"
+version: 0.21.2
+appVersion: "0.21.2"
 home: https://patattzel.github.io/kernbox/
 sources:
   - https://github.com/patattzel/kernbox

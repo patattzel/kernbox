@@ -36,7 +36,8 @@ Want to run Kernbox on your own VPS, homelab, Coolify, Dokploy, or Unraid server
 git clone https://github.com/patattzel/kernbox.git
 cd kernbox
 cp .env.standalone.example .env
-# Edit .env: set APP_ORIGIN=https://kernbox.example.com (and optional OIDC or quotas)
+chmod 600 .env
+# Set APP_ORIGIN and both LOCAL_AUTH_ADMIN_USER and LOCAL_AUTH_ADMIN_PASSWORD in .env
 docker compose up -d
 ```
 
@@ -57,8 +58,9 @@ Cloudron injects `CLOUDRON_OIDC_*` automatically, so every Cloudron user signs i
 ### Built-In Local Accounts (Default in Standalone Docker)
 Enabled automatically in `Dockerfile.standalone` and `docker-compose.yml` (`LOCAL_AUTH_ENABLED=true`):
 
-- **First-run admin setup screen**: On first launch with no users configured, Kernbox opens the initial admin setup screen (`POST /auth/local/setup`) right in the browser to create your admin account.
-- **Headless / automated seeding**: Optionally set `LOCAL_AUTH_ADMIN_USER` and `LOCAL_AUTH_ADMIN_PASSWORD` (and optional comma-separated `LOCAL_AUTH_USERS=alice:pass1,bob:pass2`) in `.env` to seed accounts idempotently on first boot (existing passwords are never overwritten on restart).
+- **First Docker start** — Set a unique administrator name and strong password in `.env` before starting an empty volume. The container refuses to start with local authentication and no administrator. Sign in, then remove both bootstrap values from `.env` and run `docker compose up -d --force-recreate`. The account persists in `/data`. For OIDC alone, set `LOCAL_AUTH_ENABLED=false` and configure the identity provider.
+- **Upgrading to 0.21.2** — Compose publishes on `127.0.0.1` by default. A proxy on the same host can use this address. For a separate proxy, use a shared Docker network or set `KERNBOX_BIND` to a protected interface and restrict access to your proxy. Set `APP_ORIGIN` to the exact external URL. Existing local accounts need no reseeding.
+- The interactive setup screen remains available when running the CLI directly on loopback. Keep it private until setup is complete.
 - **Strong security defaults**: Passwords are hashed with Node.js `scrypt` (`N=16384, r=8, p=1`, timing-safe verification), protected by built-in brute-force rate limiting (10 failed attempts per 15-minute window), and open self-registration is off by default (`LOCAL_AUTH_ALLOW_SIGNUP=false`).
 
 ### Generic OIDC SSO (Authentik, Authelia, Keycloak, Pocket ID, Zitadel, Google & more)
@@ -187,5 +189,5 @@ If you created instances on an older pre-`v0.16.0` version of Kernbox, you may s
 | `MAX_DOMAINS_PER_USER` | `5` | Max explicit custom domain routes per user (`0` disables) |
 | `ALLOW_PUBLIC_DOMAIN_ROUTES` | `true` | Allow users to make a custom domain route `public` (no login). Set `false` to enforce owner-only auth everywhere |
 | `LOCAL_AUTH_ENABLED` / `LOCAL_AUTH_ALLOW_SIGNUP` | `false` / `false` *(Docker: `true` / `false`)* | Enable built-in local accounts (with `scrypt` + rate limiting) and optional self-signup |
-| `LOCAL_AUTH_ADMIN_USER` / `LOCAL_AUTH_ADMIN_PASSWORD` | *(empty)* | Optional headless admin seeding on first boot when `LOCAL_AUTH_ENABLED=true` |
+| `LOCAL_AUTH_ADMIN_USER` / `LOCAL_AUTH_ADMIN_PASSWORD` | *(empty)* | Required on fresh Docker volumes when local authentication is enabled |
 | `SECRETS_MASTER_KEY` | *(auto)* | Optional 64-char hex master key for AES-256-GCM Secret Vault (defaults to `<DATA_DIR>/.secrets-master-key`) |

@@ -4,7 +4,7 @@ set -euo pipefail
 base="http://127.0.0.1:${KERNBOX_PORT:-3000}"
 jar=$(mktemp)
 trap 'rm -f "$jar"' EXIT
-account=$(jq -nc --arg password "$(openssl rand -hex 20)" '{username:"smoke",password:$password}')
+account=$(jq -nc --arg username "${LOCAL_AUTH_ADMIN_USER:?}" --arg password "${LOCAL_AUTH_ADMIN_PASSWORD:?}" '{username:$username,password:$password}')
 post() {
   curl -fsS --max-time 90 -b "$jar" -c "$jar" -H "Origin: $base" \
     -H 'Content-Type: application/json' --data "$2" "$base$1"
@@ -13,7 +13,8 @@ ready() {
   curl -fsS --retry 20 --retry-delay 2 --retry-all-errors --max-time 5 "$base/health" | jq -e '.status=="ok"'
 }
 ready
-post /auth/local/setup "$account" | jq -e '.user.role=="admin"'
+curl -fsS "$base/auth/status" | jq -e '.needsLocalSetup==false'
+post /auth/local/login "$account" | jq -e '.user.role=="admin"'
 id=$(post /api/instances '{"name":"smoke","distro":"alpine","memoryMiB":128,"cpus":1,"autoStart":true}' | jq -er '.instance.id')
 post "/api/instances/$id/exec" '{"shell":true,"command":"echo alive > /tmp/smoke"}' | jq -e '.exitCode==0'
 post "/api/instances/$id/hibernate" '{}' | jq -e '.instance.status=="hibernated"'

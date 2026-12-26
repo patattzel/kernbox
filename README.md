@@ -97,7 +97,7 @@ Recorded with a local demo account and a real Alpine VM. The mobile view uses Ch
   - Bundles the static Linux ARM64 `wlandr` relay offline (`wlandr-linux-arm64.br` extracted into `<DATA_DIR>/cache/bin/wlandr-<ver>/wlandr`, mounted read-only at `/usr/lib/kw/wlandr` with `/dev/kwshm`), supporting both **Server-Compute** (`WS /ws/instances/:id/wayland` multiplexing `vsock:1023` + `deflate-raw` compressed `/dev/kwshm` reads) and **Browser-Compute** (direct zero-copy `createStreamLink` + `vm.shm`), complete with a built-in **🪟 Wayland Desktop (Debian)** Blueprint preset.
 - **Cloudron & Standalone Docker Ready (Generic OIDC + Built-In Local Auth)**:
   - Runs natively as a **Cloudron Community App** (`CloudronManifest.json`, `Dockerfile`, `start.sh` with automatic Cloudron OIDC & backups) **or** standalone anywhere via **`Dockerfile.standalone` + `docker-compose.yml`** (Docker Compose, Coolify, Dokploy, Unraid, Kubernetes).
-  - Supports **Cloudron OIDC**, **Generic OIDC** (Authentik, Authelia, Keycloak, Pocket ID, Zitadel, Google — with `client_secret_post`/`client_secret_basic`/public PKCE, custom `OIDC_SCOPES`, `OIDC_USERNAME_CLAIM`, and `OIDC_ALLOWED_GROUPS`), and built-in **Local Auth** (`scrypt` passwords, first-run admin setup, brute-force rate limiting, optional signup, disabled by default on Cloudron).
+  - Supports **Cloudron OIDC**, **Generic OIDC** (Authentik, Authelia, Keycloak, Pocket ID, Zitadel, Google — with `client_secret_post`/`client_secret_basic`/public PKCE, custom `OIDC_SCOPES`, `OIDC_USERNAME_CLAIM`, and `OIDC_ALLOWED_GROUPS`), and built-in **Local Auth** (`scrypt` passwords, admin seeding, brute-force rate limiting, optional signup, disabled by default on Cloudron).
 - **Auto-Hibernate (Scale-to-Zero) & Transparent Wake-on-Request**:
   - Hibernate any running Server-VM manually (`💤 Hibernate`, `POST /api/instances/:id/hibernate`, `kernbox_hibernate_instance`) or automatically on idle (`autoHibernate`, per-instance `idleTimeoutMinutes`) — dropping clean page caches and saving a live RAM checkpoint in-place on `kwdata.img` (zero disk duplication, **0 B guest RAM in use**).
   - Wakes seamlessly with single-flight request coalescing on custom domains, wildcard previews, `/preview/`, `/share/`, `kernbox-ssh` TCP tunnels, MCP/REST calls, terminal/display WebSockets, and inter-VM mesh peer connections — preserving live processes and `/tmp` RAM state (with configurable `PUBLIC_WAKE_RATE_LIMIT` DoS protection).
@@ -213,7 +213,7 @@ cloudron install --location kernbox.yourdomain.com
 > **Optional: Pre-bundle Debian too**
 > By default, the Docker build pre-bundles Alpine (~4 MB) into `/app/code/distros` so Alpine boots instantly offline, while Debian (~78 MB) downloads on first use into `/app/data/cache/distros`. To bake both into the image:
 > ```bash
-> docker build --build-arg PREFETCH_DISTROS="alpine debian" -t ghcr.io/<your-user>/kernbox:0.21.1 .
+> docker build --build-arg PREFETCH_DISTROS="alpine debian" -t ghcr.io/<your-user>/kernbox:0.21.2 .
 > ```
 
 ---
@@ -226,11 +226,13 @@ Kernbox runs completely standalone without Cloudron using `Dockerfile.standalone
 git clone https://github.com/patattzel/kernbox.git
 cd kernbox
 cp .env.standalone.example .env
-# Edit .env (set APP_ORIGIN=https://kernbox.yourdomain.com, optionally OIDC_* or LOCAL_AUTH_*)
+chmod 600 .env
+# Set APP_ORIGIN and both LOCAL_AUTH_ADMIN_USER and LOCAL_AUTH_ADMIN_PASSWORD in .env
 docker compose up -d --build
 ```
 
-- **Zero-dependency Local Auth (default in standalone):** On first visit, Kernbox presents a first-run setup screen to create the local admin account (`scrypt` password hashing, constant-time checks, brute-force rate limiting). Or set `LOCAL_AUTH_ADMIN_USER` + `LOCAL_AUTH_ADMIN_PASSWORD` in `.env` for unattended provisioning.
+- **First Docker start** — Set a unique administrator name and strong password in `.env` before starting an empty volume. The container refuses to start with local authentication and no administrator. Sign in, then remove both bootstrap values from `.env` and run `docker compose up -d --force-recreate`. The account persists in `/data`. For OIDC alone, set `LOCAL_AUTH_ENABLED=false` and configure the identity provider.
+- **Upgrading to 0.21.2** — Compose publishes on `127.0.0.1` by default. A proxy on the same host can use this address. For a separate proxy, use a shared Docker network or set `KERNBOX_BIND` to a protected interface and restrict access to your proxy. Set `APP_ORIGIN` to the exact external URL. Existing local accounts need no reseeding.
 - **Generic OIDC SSO:** Set `OIDC_ISSUER`, `OIDC_CLIENT_ID`, and `OIDC_CLIENT_SECRET` (plus optional `OIDC_PROVIDER_NAME`, `OIDC_SCOPES`, `OIDC_CLIENT_AUTH_METHOD=client_secret_basic|client_secret_post|none`, `OIDC_USERNAME_CLAIM`, `OIDC_GROUPS_CLAIM`, `OIDC_ALLOWED_GROUPS`) to authenticate via **Authentik, Authelia, Keycloak, Pocket ID, Zitadel, or Google**.
 - **Hardened unprivileged container:** Runs as non-root `node` with `no-new-privileges:true`, persistent `/data` volume, and `/health` healthcheck. Place behind Caddy, Traefik, or Nginx Proxy Manager for TLS.
 
@@ -288,9 +290,9 @@ On Cloudron, `start.sh` creates `/app/data/env.sh` on first boot (edit in Cloudr
 | `DEFAULT_AUTO_HIBERNATE` | `false` | Default `autoHibernate` setting for newly created instances (save live RAM checkpoint & free 100% RAM on idle instead of stopping) |
 | `WAKE_TIMEOUT_MS` | `30000` | Maximum milliseconds to wait when waking a hibernated VM for incoming HTTP/WS traffic |
 | `PUBLIC_WAKE_RATE_LIMIT` | `10` | Per-instance rate limit for unauthenticated Wake-on-Request triggers on public custom domains & `/share/` links |
-| `LOCAL_AUTH_ENABLED` | `false` *(Cloudron)* / `true` *(Docker)* | Enable built-in username/password accounts (`scrypt`, rate-limited, first-run admin setup) |
+| `LOCAL_AUTH_ENABLED` | `false` *(Cloudron)* / `true` *(Docker)* | Enable built-in username/password accounts (`scrypt`, rate-limited, admin seeding) |
 | `LOCAL_AUTH_ALLOW_SIGNUP` | `false` | Allow unauthenticated visitors to self-register local accounts |
-| `LOCAL_AUTH_ADMIN_USER` / `LOCAL_AUTH_ADMIN_PASSWORD` | *(empty)* | Optional env bootstrap for initial local admin account |
+| `LOCAL_AUTH_ADMIN_USER` / `LOCAL_AUTH_ADMIN_PASSWORD` | *(empty)* | Required on fresh Docker volumes with local authentication |
 | `OIDC_ISSUER` / `OIDC_CLIENT_ID` / `OIDC_CLIENT_SECRET` | *(auto on Cloudron)* | Generic OIDC provider configuration (Authentik, Authelia, Keycloak, Pocket ID, Zitadel, Google) |
 | `OIDC_CLIENT_AUTH_METHOD` | `client_secret_post` | Token endpoint auth method: `client_secret_post`, `client_secret_basic`, or `none` (public PKCE) |
 | `OIDC_SCOPES` / `OIDC_USERNAME_CLAIM` / `OIDC_ALLOWED_GROUPS` | `openid profile email` | Customize OIDC scopes, username claim, and optional group allowlist (`OIDC_GROUPS_CLAIM=groups`) |

@@ -237,6 +237,13 @@ async function safeFetchFollowingRedirects(
   throw new Error("Too many redirects while fetching from OCI registry");
 }
 
+// Registry credentials are scoped to an exact origin. Docker Hub uses a separate token service.
+export function canSendRegistryCredentials(registry: URL, realm: URL): boolean {
+  if (realm.username || realm.password || realm.protocol !== "https:") return false;
+  return registry.origin === realm.origin ||
+    (registry.origin === "https://registry-1.docker.io" && realm.origin === "https://auth.docker.io");
+}
+
 class OciRegistryClient {
   private readonly scheme: "https" | "http";
   private readonly tokenCache = new Map<string, string>();
@@ -272,7 +279,13 @@ class OciRegistryClient {
 
     const headers = new Headers({ accept: "application/json" });
     const basic = this.basicAuthHeader();
-    if (basic) headers.set("authorization", basic);
+    if (basic) {
+      const registry = new URL(`${this.scheme}://${this.registry}`);
+      if (!canSendRegistryCredentials(registry, tokenUrl)) {
+        throw new Error("Refusing to send credentials to an untrusted OCI token service");
+      }
+      headers.set("authorization", basic);
+    }
 
     const res = await safeFetchFollowingRedirects(tokenUrl.toString(), { method: "GET", headers }, this.ssrfOpts);
     if (!res.ok) {

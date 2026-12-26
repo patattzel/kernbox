@@ -9,15 +9,14 @@ services:
     container_name: kernbox
     restart: unless-stopped
     ports:
-      - "${KERNBOX_PORT:-3000}:3000"
+      - "${KERNBOX_BIND:-127.0.0.1}:${KERNBOX_PORT:-3000}:3000"
     environment:
       PORT: "3000"
       DATA_DIR: "/data"
       APP_ORIGIN: "${APP_ORIGIN:-http://localhost:3000}"
 
       # Authentication: Built-in Local Accounts (default for standalone)
-      # On first launch, visit the login screen to create the initial admin account,
-      # OR pre-seed via LOCAL_AUTH_ADMIN_USER + LOCAL_AUTH_ADMIN_PASSWORD.
+      # Fresh local-auth volumes require both admin variables before startup.
       LOCAL_AUTH_ENABLED: "${LOCAL_AUTH_ENABLED:-true}"
       LOCAL_AUTH_ALLOW_SIGNUP: "${LOCAL_AUTH_ALLOW_SIGNUP:-false}"
       LOCAL_AUTH_ADMIN_USER: "${LOCAL_AUTH_ADMIN_USER:-}"

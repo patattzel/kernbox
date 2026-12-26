@@ -33,7 +33,16 @@ jobs:
       APP_ORIGIN: http://127.0.0.1:3418
     steps:
       - uses: actions/checkout@v7
-      - run: docker compose up --build -d
+      - name: Verify fresh Docker volumes require an administrator
+        run: |
+          docker compose build
+          if timeout 30 docker compose run --rm --no-deps kernbox >bootstrap.log 2>&1; then exit 1; fi
+          grep -q 'first admin setup' bootstrap.log
+          password=$(openssl rand -hex 24)
+          echo "::add-mask::$password"
+          echo "LOCAL_AUTH_ADMIN_USER=smoke" >> "$GITHUB_ENV"
+          echo "LOCAL_AUTH_ADMIN_PASSWORD=$password" >> "$GITHUB_ENV"
+      - run: docker compose up -d
       - run: bash scripts/standalone-smoke.sh
       - if: failure()
         run: docker compose logs kernbox
@@ -74,3 +83,22 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+  release:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [docker, standalone]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Publish the tagged changelog after both builds pass
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          node scripts/release-notes.mjs "$GITHUB_REF_NAME" > "$RUNNER_TEMP/notes.md"
+          if ! gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --title "Kernbox $GITHUB_REF_NAME" --notes-file "$RUNNER_TEMP/notes.md"
+          fi

@@ -2,6 +2,19 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.21.2] - 2026-12-26
+
+### Security
+
+- Standalone Docker now checks authentication before listening. On a fresh local-auth volume set both `LOCAL_AUTH_ADMIN_USER` and `LOCAL_AUTH_ADMIN_PASSWORD` before startup. Existing accounts remain valid. Compose now publishes on `127.0.0.1` by default. Check `KERNBOX_BIND` if your proxy runs on another host.
+- Limit authenticated OCI token requests to the registry's HTTPS origin and Docker Hub's designated token service.
+- Limit MCP consent to the requested privilege level or lower. Reject unknown scopes and excessive grants.
+- Rate-limit dynamic OAuth registration, expire unconfirmed registrations after 24 hours and preserve existing clients at capacity.
+
+### Release notes
+
+- Publish GitHub Releases from this changelog after the image and standalone checks pass. Cloudron continues to use the verified image catalog. Cloudron authentication and permissions are unchanged.
+
 ## [0.21.1] - 2026-12-26
 
 ### Fixed
@@ -45,6 +58,8 @@ All notable changes to Kernbox will be documented in this file.
 - Retry initial connection after a restart. Reject maintenance pages returned as API responses, uploads or workspace files. Keep the application shell available through a Cloudron restart.
 
 ## [0.20.4] - 2026-12-26
+
+This tag was superseded by 0.20.5 before separate publication in the Cloudron catalog.
 
 ### Fixed
 

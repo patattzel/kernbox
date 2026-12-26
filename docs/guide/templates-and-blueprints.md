@@ -16,6 +16,8 @@ Saving, building, or importing a template **never** copies your Secret Vault ent
 
 ## 🐳 Import OCI Images (`linux/arm64`) — Zero Docker Daemon
 
+For private pulls, Kernbox sends credentials only to the exact HTTPS origin of the registry. Docker Hub may also use `https://auth.docker.io` for `https://registry-1.docker.io`. Other registries with separate token services need a same-origin HTTPS token endpoint for authenticated imports. Anonymous imports can still use external token services.
+
 Want to spin up `python:3.12-alpine`, `node:22-slim`, `golang:1.24-alpine`, or a private `ghcr.io/org/app:v1` container image as a persistent Kernbox VM?
 
 Open **📦 Templates & Blueprints → 🐳 Import OCI Image (`linux/arm64`)** (or call `POST /api/templates/import-oci` / MCP tool **`kernbox_import_oci_image`** with optional MCP Task support):

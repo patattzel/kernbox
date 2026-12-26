@@ -15,7 +15,8 @@ MCP clients that support OAuth 2.1 discovery can point directly at `https://kern
 - **Authorization Server Metadata (RFC 8414)**: `GET /.well-known/oauth-authorization-server`
 - **Dynamic Client Registration (RFC 7591)**: `POST /oauth/register` (supports HTTPS, loopback `http://localhost` / `127.0.0.1`, and native custom schemes like `cursor://`, `claude://`, `vscode://`)
 - **Authorization Code + PKCE `S256`**: `GET` / `POST /oauth/authorize` (interactive scope consent screen backed by your Cloudron OIDC, Generic OIDC, or Local Auth session) → `POST /oauth/token` (issues `kbo_...` access tokens + rotating `kbr_...` refresh tokens) → `POST /oauth/revoke`
-- **Scopes**: `mcp:read`, `mcp:exec`, `mcp:full`
+- **Scopes** — `mcp:read`, `mcp:exec`, `mcp:full`. Users may reduce the requested access. The server rejects unknown scopes and grants above the requested level with `invalid_scope`. Omitting the request scope defaults to `mcp:exec`.
+- **Registration limits** — Reuse the returned client ID. Each server process accepts up to eight registration attempts per source IP and 32 overall per 15 minutes. Respect HTTP 429 and `Retry-After`. Configure trusted proxy IPs when using a reverse proxy. At most 32 of the 128 client slots may hold new, unconfirmed registrations. Complete the token exchange within 24 hours. Expired pending entries are reclaimed on demand. At capacity, HTTP 503 preserves existing clients, including those registered before 0.21.2.
 - **Strict `/mcp` Isolation**: OAuth 2.1 access tokens (`kbo_...`) are **strictly isolated to `/mcp`** and cannot access `/api/*` REST routes or browser sessions.
 
 ### Option B: Scoped Personal Access Tokens (`kbx_...`)

@@ -16,6 +16,11 @@ const REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 3600; // 30 days
 const AUTH_CODE_TTL_MS = 60_000; // 60 seconds
 const CONSENT_TTL_MS = 10 * 60_000; // 10 minutes
 const MAX_REGISTERED_CLIENTS = 128;
+const MAX_PENDING_CLIENTS = 32;
+const REGISTRATION_WINDOW_MS = 15 * 60_000;
+const PENDING_CLIENT_TTL_MS = 24 * 60 * 60_000;
+class RegistrationCapacityError extends Error {}
+
 const MAX_STORED_TOKENS = 512;
 
 const CONSENT_COOKIE = "kernbox_oauth_csrf";
@@ -31,6 +36,8 @@ export interface OAuthClientRecord {
   tokenEndpointAuthMethod: "none" | "client_secret_post" | "client_secret_basic";
   createdAt: string;
   lastUsedAt: string;
+  // Only new, unconfirmed registrations expire. Legacy records have no such marker.
+  pendingUntil?: number;
 }
 
 interface StoredOAuthToken {
@@ -126,27 +133,23 @@ export function isValidOAuthRedirectUri(raw: unknown): raw is string {
   return /^[a-z][a-z0-9+.-]*:$/.test(proto);
 }
 
-/**
- * Maps requested OAuth scope strings (e.g. "mcp:read mcp:exec" or "full") to a single Kernbox TokenScope.
- */
-export function parseOAuthScopeToTokenScope(rawScope: unknown, fallback: TokenScope = "exec"): TokenScope {
-  if (typeof rawScope !== "string" || !rawScope.trim()) {
-    return fallback;
+const scopeRank: Record<TokenScope, number> = { read: 1, exec: 2, full: 3 };
+
+// An omitted scope uses the default. Explicit requests must contain only supported scopes.
+export function parseOAuthScopeToTokenScope(rawScope: unknown, fallback: TokenScope = "exec"): TokenScope | null {
+  if (rawScope === undefined) return fallback;
+  if (typeof rawScope !== "string" || !rawScope.trim()) return null;
+  let highest: TokenScope = "read";
+  for (const token of rawScope.trim().toLowerCase().split(/\s+/)) {
+    const scope = token.replace(/^mcp:/, "");
+    if (scope !== "read" && scope !== "exec" && scope !== "full") return null;
+    if (scopeRank[scope] > scopeRank[highest]) highest = scope;
   }
-  const tokens = rawScope
-    .trim()
-    .split(/\s+/)
-    .map((t) => t.toLowerCase());
-  let rank = 0;
-  for (const tok of tokens) {
-    if (tok === "mcp:full" || tok === "full") rank = Math.max(rank, 3);
-    else if (tok === "mcp:exec" || tok === "exec") rank = Math.max(rank, 2);
-    else if (tok === "mcp:read" || tok === "read") rank = Math.max(rank, 1);
-  }
-  if (rank === 3) return "full";
-  if (rank === 2) return "exec";
-  if (rank === 1) return "read";
-  return fallback;
+  return highest;
+}
+
+export function allowedConsentScopes(requested: TokenScope): TokenScope[] {
+  return (["read", "exec", "full"] as const).filter(scope => scopeRank[scope] <= scopeRank[requested]);
 }
 
 export function tokenScopeToOAuthScope(scope: TokenScope): OAuthMcpScope {
@@ -201,7 +204,8 @@ export class McpOAuthService {
   private readonly tokensFilePath: string;
   private clients: OAuthClientRecord[] = [];
   private tokens: StoredOAuthToken[] = [];
-  private loaded = false;
+  private loading?: Promise<void>;
+  private readonly registrations: { ip: string; at: number }[] = [];
   private writeQueue: Promise<void> = Promise.resolve();
   private readonly authCodes = new Map<string, AuthCodeRecord>();
   private readonly consentTxs = new Map<string, ConsentTxRecord>();
@@ -229,7 +233,10 @@ export class McpOAuthService {
   }
 
   async load(): Promise<void> {
-    if (this.loaded) return;
+    return this.loading ??= this.loadRecords();
+  }
+
+  private async loadRecords(): Promise<void> {
     try {
       const raw = await fsp.readFile(this.clientsFilePath, "utf8");
       const parsed = JSON.parse(raw) as { clients?: OAuthClientRecord[] };
@@ -251,7 +258,6 @@ export class McpOAuthService {
     } catch {
       this.tokens = [];
     }
-    this.loaded = true;
   }
 
   private async persistClients(): Promise<void> {
@@ -288,6 +294,27 @@ export class McpOAuthService {
     for (const [k, v] of this.consentTxs) {
       if (v.expiresAt <= now) this.consentTxs.delete(k);
     }
+  }
+
+  private allowRegistration(req: Request): boolean {
+    const now = Date.now();
+    // Without a configured reverse proxy the socket peer is the only trusted source.
+    const ip = (this.config.cloudronProxyIps.length ? req.ip : req.socket.remoteAddress) ?? "unknown";
+    while (this.registrations.length && this.registrations[0].at <= now - REGISTRATION_WINDOW_MS) {
+      this.registrations.shift();
+    }
+    if (this.registrations.length >= 32 || this.registrations.filter(r => r.ip === ip).length >= 8) return false;
+    this.registrations.push({ ip, at: now });
+    return true;
+  }
+
+  private prunePendingClients(): void {
+    this.pruneEphemeral();
+    const now = Date.now();
+    const active = new Set(this.tokens.filter(t => !t.revoked && Date.parse(t.refreshExpiresAt) > now).map(t => t.clientId));
+    for (const tx of this.consentTxs.values()) active.add(tx.clientId);
+    for (const code of this.authCodes.values()) active.add(code.clientId);
+    this.clients = this.clients.filter(c => !c.pendingUntil || c.pendingUntil > now || active.has(c.clientId));
   }
 
   /**
@@ -332,10 +359,10 @@ export class McpOAuthService {
       tokenEndpointAuthMethod !== "none" ? `kbx_secret_${crypto.randomBytes(24).toString("base64url")}` : undefined;
     const nowIso = new Date().toISOString();
 
-    if (this.clients.length >= MAX_REGISTERED_CLIENTS) {
-      // Evict oldest unused client
-      this.clients.sort((a, b) => Date.parse(a.lastUsedAt) - Date.parse(b.lastUsedAt));
-      this.clients.shift();
+    this.prunePendingClients();
+    if (this.clients.length >= MAX_REGISTERED_CLIENTS ||
+        this.clients.filter(c => c.pendingUntil).length >= MAX_PENDING_CLIENTS) {
+      throw new RegistrationCapacityError("OAuth client registration capacity reached");
     }
 
     this.clients.push({
@@ -345,7 +372,8 @@ export class McpOAuthService {
       redirectUris,
       tokenEndpointAuthMethod,
       createdAt: nowIso,
-      lastUsedAt: nowIso
+      lastUsedAt: nowIso,
+      pendingUntil: Date.now() + PENDING_CLIENT_TTL_MS
     });
     await this.persistClients();
 
@@ -363,6 +391,7 @@ export class McpOAuthService {
 
   async getClient(clientId: string): Promise<OAuthClientRecord | null> {
     await this.load();
+    this.prunePendingClients();
     return this.clients.find((c) => c.clientId === clientId) ?? null;
   }
 
@@ -467,6 +496,12 @@ export class McpOAuthService {
       accessExpiresAt: new Date(now + ACCESS_TOKEN_TTL_SECONDS * 1000).toISOString(),
       refreshExpiresAt: new Date(now + REFRESH_TOKEN_TTL_SECONDS * 1000).toISOString()
     };
+    const client = this.clients.find(c => c.clientId === opts.clientId);
+    if (client) {
+      client.lastUsedAt = record.createdAt;
+      delete client.pendingUntil;
+      await this.persistClients();
+    }
     this.tokens.push(record);
     await this.persistTokens();
     return {
@@ -563,9 +598,18 @@ export class McpOAuthService {
       res.setHeader("Cache-Control", "no-store");
       try {
         const body = req.body && typeof req.body === "object" ? (req.body as Record<string, unknown>) : {};
+        if (!this.allowRegistration(req)) {
+          res.setHeader("Retry-After", String(REGISTRATION_WINDOW_MS / 1000));
+          res.status(429).json({ error: "temporarily_unavailable" });
+          return;
+        }
         const result = await this.registerClient(body);
         res.status(201).json(result);
       } catch (err) {
+        if (err instanceof RegistrationCapacityError) {
+          res.status(503).json({ error: "temporarily_unavailable", error_description: err.message });
+          return;
+        }
         res.status(400).json({
           error: "invalid_client_metadata",
           error_description: err instanceof Error ? err.message : String(err)
@@ -605,6 +649,13 @@ export class McpOAuthService {
       const client = await this.getClient(clientId);
       if (!client || !client.redirectUris.includes(redirectUri)) {
         res.status(400).type("text/plain").send("Invalid client_id or unregistered redirect_uri");
+        return;
+      }
+      if (!scope) {
+        const u = new URL(redirectUri);
+        u.searchParams.set("error", "invalid_scope");
+        if (state) u.searchParams.set("state", state);
+        res.redirect(302, u.toString());
         return;
       }
       if (responseType !== "code") {
@@ -701,9 +752,15 @@ export class McpOAuthService {
       <input type="hidden" name="nonce" value="${escapeHtml(nonce)}" />
       <label class="label" for="scope">Granted scope</label>
       <select id="scope" name="scope">
-        <option value="mcp:read"${scope === "read" ? " selected" : ""}>mcp:read — Read-only (list, read files, screenshots)</option>
-        <option value="mcp:exec"${scope === "exec" ? " selected" : ""}>mcp:exec — Execute (start/stop/hibernate, exec, snapshots, desktop)</option>
-        <option value="mcp:full"${scope === "full" ? " selected" : ""}>mcp:full — Full lifecycle (create/delete VMs & templates)</option>
+        ${allowedConsentScopes(scope).map(option => {
+          const labels = {
+            read: "Read-only (list, read files, screenshots)",
+            exec: "Execute (start/stop/hibernate, exec, snapshots, desktop)",
+            full: "Full lifecycle (create/delete VMs & templates)"
+          };
+          const value = tokenScopeToOAuthScope(option);
+          return `<option value="${value}"${option === scope ? " selected" : ""}>${value} — ${labels[option]}</option>`;
+        }).join("\n")}
       </select>
       <div class="actions">
         <button class="deny" type="submit" name="decision" value="deny">Deny</button>
@@ -755,6 +812,12 @@ export class McpOAuthService {
         }
 
         const grantedScope = parseOAuthScopeToTokenScope(body.scope, tx.scope);
+        if (!grantedScope || !allowedConsentScopes(tx.scope).includes(grantedScope)) {
+          redirect.searchParams.set("error", "invalid_scope");
+          if (tx.state) redirect.searchParams.set("state", tx.state);
+          res.redirect(302, redirect.toString());
+          return;
+        }
         const code = crypto.randomBytes(32).toString("base64url");
         this.authCodes.set(code, {
           code,
@@ -807,7 +870,6 @@ export class McpOAuthService {
           res.status(401).json({ error: "invalid_client", error_description: "Client authentication failed" });
           return;
         }
-        client.lastUsedAt = new Date().toISOString();
 
         if (grantType === "authorization_code") {
           const code = typeof body.code === "string" ? body.code.trim() : "";

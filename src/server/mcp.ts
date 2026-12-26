@@ -947,7 +947,7 @@ export function createMcpServer(deps: McpDeps): McpServerBundle {
         },
         serverInfo: {
           name: "kernbox",
-          version: "0.21.1"
+          version: "0.21.2"
         },
         instructions:
           "Kernbox provides isolated personal Linux 7.x sandboxes (Alpine/Debian/BusyBox + imported linux/arm64 OCI images) with SSH-over-WebSocket (VS Code/Cursor Remote-SSH), Scale-to-Zero Auto-Hibernate, Computer-Use (/dev/fb0 screenshots + evdev input), Wayland (wland) multi-window desktops, MCP Tasks, Resources, Prompts, and Custom Domains. Use kernbox_list_instances, kernbox_import_oci_image, or kernbox_create_instance, then kernbox_exec, kernbox_setup_ssh, kernbox_hibernate_instance, kernbox_screenshot, kernbox_desktop_input, kernbox_list_ports, kernbox_create_domain, kernbox_build_template, and kernbox_read_file/kernbox_write_file."
