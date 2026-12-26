@@ -446,8 +446,6 @@ function disconnectWs(resetTerm = true): void {
     activeLocalUnsub = null;
   }
   activeLocalTermKey = null;
-  desktopCtrl?.unmount();
-  waylandCtrl?.unmount();
   searchAddon?.clearDecorations();
   if (resetTerm && term) {
     term.reset();
@@ -455,7 +453,13 @@ function disconnectWs(resetTerm = true): void {
   state.connState = "disconnected";
 }
 
+function disposeDesktop(): void {
+  desktopCtrl?.unmount();
+  waylandCtrl?.unmount();
+}
+
 function disposeTerminal(): void {
+  disposeDesktop();
   disconnectWs(false);
   if (resizeObserver) {
     resizeObserver.disconnect();
@@ -3585,6 +3589,7 @@ function renderModal(): void {
           btn.textContent = "Resuming...";
         }
         try {
+          disposeDesktop();
           disconnectWs();
           await browserVms.restoreLocalSnapshot(inst);
           state.modal = null;
@@ -3707,6 +3712,7 @@ function renderModal(): void {
           btn.textContent = "Restoring...";
           try {
             disconnectWs();
+            disposeDesktop();
             await api.restoreSnapshot(inst.id, snapId);
             state.modal = null;
             state.activeTabId = inst.desktop ? DESKTOP_TAB_ID : "default";
@@ -6617,7 +6623,7 @@ function renderApp(connectIfRunning: boolean): void {
     tabbarEl.style.display = "flex";
     const isDesktopActive = inst.desktop && state.activeTabId === DESKTOP_TAB_ID;
     const desktopTabHtml = inst.desktop
-      ? `<div class="term-tab desktop-tab ${isDesktopActive ? "active" : ""}" data-tab-id="${DESKTOP_TAB_ID}" title="Graphical Linux Desktop (/dev/fb0)">
+      ? `<div class="term-tab desktop-tab ${isDesktopActive ? "active" : ""}" data-tab-id="${DESKTOP_TAB_ID}" title="Graphical Linux Desktop (${inst.desktopBackend === "wayland" ? "Wayland" : "/dev/fb0"})">
            ${inst.displayActive ? `<span class="desktop-live-dot"></span>` : ""}
            <span>🖥️ Desktop</span>
          </div>`
@@ -6654,7 +6660,7 @@ function renderApp(connectIfRunning: boolean): void {
                <button class="btn-ghost btn-sm" id="btn-reconnect" title="Reconnect terminal">↻</button>`
             : ""
         }
-        <span id="conn-pill" class="conn-pill ${inst.computeMode === "browser" ? "connected" : state.connState}">${inst.computeMode === "browser" ? "local" : state.connState}</span>
+        ${isDesktopActive ? "" : `<span id="conn-pill" class="conn-pill ${inst.computeMode === "browser" ? "connected" : state.connState}">${inst.computeMode === "browser" ? "local" : state.connState}</span>`}
       </div>
     `;
 
@@ -6703,6 +6709,7 @@ function renderApp(connectIfRunning: boolean): void {
 
     overlayEl.innerHTML = "";
     if (isDesktopActive) {
+      if (activeWs || activeLocalUnsub) disconnectWs(false);
       xtermHostEl.style.display = "none";
       document.getElementById("term-keybar")?.classList.remove("visible");
       document.getElementById("search-bar")!.style.display = "none";
@@ -6716,7 +6723,8 @@ function renderApp(connectIfRunning: boolean): void {
       }
     } else {
       desktopCtrl?.unmount();
-      waylandCtrl?.unmount();
+      // The compositor owns the running guest apps. Keep it connected across shell tabs.
+      if (!inst.desktop || inst.desktopBackend !== "wayland") waylandCtrl?.unmount();
       desktopHostEl.classList.remove("visible");
       xtermHostEl.style.display = "block";
       document.getElementById("term-keybar")?.classList.toggle("visible", state.keybarVisible);

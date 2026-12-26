@@ -2,6 +2,16 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.20.2] - 2026-12-26
+
+### Fixed
+
+- Decode and encode the length-prefixed Wayland relay stream across WebSocket packet boundaries.
+- Keep the desktop visible during status refreshes and preserve the compositor when switching between shell tabs and Desktop.
+- Maximize the first Wayland window on narrow screens and show the shell connection status only in shell tabs.
+
+After updating, save work, reload the web app and open Desktop. If a previous launch already failed, use **▶ foot** there or stop and start the VM. No template rebuild is required for this fix.
+
 ## [0.20.1] - 2026-12-26
 
 ### Fixed

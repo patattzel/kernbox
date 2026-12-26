@@ -31,7 +31,7 @@ async function inflateRaw(compressed: Uint8Array): Promise<Uint8Array> {
  * Multiplexed WebSocket Link + HandleSource talking to Kernbox's `/ws/instances/:id/wayland`
  * bridge (`src/server/wayland-bridge.ts`) for Server-Compute VMs.
  */
-function createServerWaylandTransport(wsUrl: string): {
+export function createServerWaylandTransport(wsUrl: string, createStreamLink: typeof import("wland/client").createStreamLink): {
   link: Link;
   buffers: HandleSource<number>;
   close: () => void;
@@ -39,7 +39,20 @@ function createServerWaylandTransport(wsUrl: string): {
   let ws: WebSocket | null = null;
   let callbacks: LinkCallbacks | null = null;
   let disposed = false;
+  // Each WS data packet carries an arbitrary fragment of a vsock stream,
+  // not a compositor message. Use the same record codec as Browser Compute.
+  let stream: ReturnType<typeof createStreamLink> | undefined;
+  let input: ReadableStreamDefaultController<Uint8Array> | undefined;
   let activeConnId = 0;
+  const endStream = () => {
+    if (!stream) return;
+    const previous = stream;
+    stream = undefined;
+    input = undefined;
+    activeConnId = 0;
+    previous.close();
+    if (!disposed) callbacks?.onClose({ takenOver: false });
+  };
   let nextReqId = 1;
   let reconnectTimer: number | null = null;
   let reconnectDelayMs = 600;
@@ -83,30 +96,43 @@ function createServerWaylandTransport(wsUrl: string): {
 
       if (op === WL_MSG_STREAM_OPEN) {
         const connId = view.getUint32(1, false);
-        if (activeConnId !== 0 && activeConnId !== connId) {
-          callbacks?.onClose({ takenOver: false });
-        }
+        if (!callbacks || connId === activeConnId) return;
+        endStream();
         activeConnId = connId;
-        callbacks?.onOpen();
+        stream = createStreamLink({
+          readable: new ReadableStream<Uint8Array>({ start(controller) { input = controller; } }),
+          writable: new WritableStream<Uint8Array>({
+            write(bytes) {
+              if (disposed || activeConnId !== connId || ws !== sock) return;
+              const pkt = new Uint8Array(5 + bytes.byteLength);
+              pkt[0] = WL_MSG_STREAM_DATA;
+              new DataView(pkt.buffer).setUint32(1, connId, false);
+              pkt.set(bytes, 5);
+              sendBin(pkt);
+            }
+          })
+        });
+        stream.start({
+          ...callbacks,
+          onClose() {
+            if (activeConnId !== connId || ws !== sock) return;
+            const pkt = new Uint8Array(5);
+            pkt[0] = WL_MSG_STREAM_CLOSE;
+            new DataView(pkt.buffer).setUint32(1, connId, false);
+            sendBin(pkt);
+            endStream();
+          }
+        });
         return;
       }
 
       if (op === WL_MSG_STREAM_CLOSE) {
-        const connId = view.getUint32(1, false);
-        if (connId === activeConnId) {
-          activeConnId = 0;
-          callbacks?.onClose({ takenOver: false });
-        }
+        if (view.getUint32(1, false) === activeConnId) endStream();
         return;
       }
 
       if (op === WL_MSG_STREAM_DATA) {
-        const connId = view.getUint32(1, false);
-        if (connId !== activeConnId) return;
-        const payload = ev.data.slice(5);
-        if (payload.byteLength > 0) {
-          callbacks?.onMessage(payload);
-        }
+        if (view.getUint32(1, false) === activeConnId && bytes.length > 5) input?.enqueue(bytes.subarray(5));
         return;
       }
 
@@ -134,10 +160,7 @@ function createServerWaylandTransport(wsUrl: string): {
 
     sock.addEventListener("close", () => {
       if (ws === sock) ws = null;
-      if (activeConnId !== 0) {
-        activeConnId = 0;
-        callbacks?.onClose({ takenOver: false });
-      }
+      endStream();
       rejectAllPending("Wayland WebSocket closed");
       if (!disposed) {
         reconnectTimer = window.setTimeout(() => {
@@ -159,18 +182,14 @@ function createServerWaylandTransport(wsUrl: string): {
       connect();
     },
     send(bytes) {
-      if (disposed || activeConnId === 0 || !ws || ws.readyState !== WebSocket.OPEN) return;
-      const pkt = new Uint8Array(5 + bytes.byteLength);
-      pkt[0] = WL_MSG_STREAM_DATA;
-      new DataView(pkt.buffer).setUint32(1, activeConnId >>> 0, false);
-      pkt.set(bytes, 5);
-      ws.send(pkt);
+      stream?.send(bytes);
     },
     get bufferedAmount() {
-      return ws ? ws.bufferedAmount : 0;
+      return (ws?.bufferedAmount ?? 0) + (stream?.bufferedAmount ?? 0);
     },
     close() {
       disposed = true;
+      endStream();
       if (reconnectTimer !== null) {
         window.clearTimeout(reconnectTimer);
         reconnectTimer = null;
@@ -278,6 +297,7 @@ export class WaylandViewController {
 
     this.unmount();
     this.activeInstanceId = inst.id;
+    this.fitFirstWindow = true;
     this.activeMode = inst.computeMode;
     const seq = ++this.mountSeq;
 
@@ -387,6 +407,8 @@ export class WaylandViewController {
     void this.startCompositor(inst, seq, kbdSelect);
   }
 
+  private fitFirstWindow = false;
+
   private async startCompositor(
     inst: InstanceView,
     seq: number,
@@ -478,7 +500,7 @@ export class WaylandViewController {
       } else {
         const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
         const wsUrl = `${proto}//${window.location.host}/ws/instances/${encodeURIComponent(inst.id)}/wayland`;
-        const transport = createServerWaylandTransport(wsUrl);
+        const transport = createServerWaylandTransport(wsUrl, wlandClient.createStreamLink);
         link = transport.link;
         buffers = transport.buffers;
         this.closeTransport = transport.close;
@@ -536,6 +558,13 @@ export class WaylandViewController {
   private renderTaskbar(): void {
     if (!this.taskbarEl) return;
     const wins = this.wland ? this.wland.windows() : [];
+    if (this.fitFirstWindow && wins.length && this.stageEl?.clientWidth) {
+      this.fitFirstWindow = false;
+      const first = wins[0];
+      if (this.stageEl.clientWidth < 600 && !first.maximized && !first.fullscreen) {
+        first.setMaximized(true);
+      }
+    }
     if (this.idleEl) {
       this.idleEl.style.display = wins.length > 0 ? "none" : "flex";
     }
@@ -600,6 +629,8 @@ export class WaylandViewController {
   }
 
   unmount(): void {
+    // The framebuffer and Wayland controllers share one host. Only its owner may clear it.
+    if (!this.activeInstanceId) return;
     this.mountSeq++;
     this.fullscreenCleanup?.();
     this.fullscreenCleanup = null;

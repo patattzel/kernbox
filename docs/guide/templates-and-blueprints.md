@@ -61,7 +61,9 @@ Blueprint builds run in a temporary build VM (`1024 MiB` RAM by default for Debi
 3. Click **`🚀 Use`** to launch an isolated desktop or agent box (pair it with **Auto-Hibernate** so it drops to 0 B RAM when idle!).
 4. For `computer-use-desktop`, your AI agent can immediately observe `/dev/fb0` via **`kernbox_screenshot`** (`POST /api/instances/:id/screenshot`) and drive GUI actions via **`kernbox_desktop_input`** (`POST /api/instances/:id/display/actions`). For `wayland-desktop-debian`, switch to the **🖥️ Desktop** tab to open multiple native Wayland windows (`foot`, `mousepad`, etc.) directly in your browser.
 
-### Startup and upgrades in v0.20.1
+### Startup and upgrades
+
+**Wayland in v0.20.2** — If you saw `no compositor` in v0.20.1, reload the web app after the Cloudron update. Open **Desktop** and use **▶ foot** if the previous process already exited. You can also save your work, stop the VM and start it again. The existing Wayland template and disk can be reused. Switching between Startup and Desktop keeps the compositor connected.
 
 On a fresh boot, the Wayland preset waits for the **Desktop** tab to attach before starting `wland foot`. If you see an old “no compositor” message in Startup, open Desktop and choose **▶ foot**. A connected shell only confirms the terminal connection. The Computer-Use desktop starts independently and waits for Xorg to respond before it opens the window manager and terminal.
 
