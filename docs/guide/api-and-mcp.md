@@ -28,7 +28,7 @@ Works across **both** `/mcp`, `/api/*` REST endpoints, and `kernbox-ssh` (`WS /w
    - **`full`** — Full lifecycle control: create/clone/resize/delete instances, import `linux/arm64` OCI images, and build/rebuild/delete custom templates.
 
 ![REST API & MCP Access modal](../screenshot-mcp.png)
-<p class="kb-caption">Generating scoped kbx_... Personal Access Tokens and viewing the live OpenAPI 3.1 schema.</p>
+<p class="kb-caption">Choose the token scope and expiry before generating a personal access token. The OpenAPI link is in the upper right.</p>
 
 ::: info Token Safety
 Tokens are stored **SHA-256 hashed** and shown only once on creation. Even a `full`-scope token can **never** read or edit Secret Vault values or create additional tokens.

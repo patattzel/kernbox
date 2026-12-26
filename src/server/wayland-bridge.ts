@@ -28,8 +28,10 @@ const COMPRESS_THRESHOLD_BYTES = 4096;
 export function attachServerWaylandBridge(
   vm: WorkerKernel,
   ws: WebSocket,
-  onActivity?: () => void
+  onActivity?: () => void,
+  onListening?: () => void
 ): () => void {
+  if (ws.readyState !== WebSocket.OPEN) return () => {};
   if (!vm.vsock || !vm.shm) {
     ws.close(1011, "VM does not have vsock/kwshm enabled for Wayland");
     return () => {};
@@ -301,5 +303,6 @@ export function attachServerWaylandBridge(
 
   ws.on("close", cleanup);
   ws.on("error", cleanup);
+  onListening?.();
   return cleanup;
 }

@@ -301,7 +301,9 @@ export class TerminalSession {
     this.closed = true;
     const notice = Buffer.from(
       this.retainAfterExit
-        ? "\r\n\x1b[90m[Startup command finished — review logs above or open a new Shell tab]\x1b[0m\r\n"
+        ? this.pty.exitCode === 0
+          ? "\r\n[Startup command completed · exit 0]\r\n"
+          : "\r\n[Startup command failed · " + (this.pty.exitCode == null ? "interrupted" : "exit " + this.pty.exitCode) + " · review logs above]\r\n"
         : "\r\n\x1b[90m[Shell exited — open a new tab or reconnect to start a fresh shell]\x1b[0m\r\n"
     );
     this.scrollback.push(notice);
@@ -320,7 +322,22 @@ export class TerminalSession {
   }
 }
 
+// Detachable PTYs keep their session ID on wake. Keep that attach handle private
+// and derive a stable tab identifier scoped to this user and instance.
+function shellTabId(instanceKey: string, pty: Pty): string {
+  if (!pty.sessionId) return `tab-${crypto.randomBytes(8).toString("hex")}`;
+  const digest = crypto.createHash("sha256").update(instanceKey).update("\0").update(pty.sessionId).digest("hex");
+  return `tab-${digest.slice(0, 24)}`;
+}
+
+function terminalTitles(rt: RunningInstance): Record<string, string> {
+  return Object.fromEntries([...rt.terminals.values()].map(term => [shellTabId(rt.key, term.pty), term.title]));
+}
+
 interface RunningInstance {
+  oci?: boolean;
+  autoWaylandFoot?: boolean;
+  launchingFoot?: Promise<void>;
   key: string;
   userId: string;
   instanceId: string;
@@ -608,7 +625,14 @@ export class VmManager {
     };
   }
 
+  private checkServerCapacity(userId: string) {
+    if (this.countUserRunning(userId) >= this.config.maxRunningPerUser) {
+      throw new Error("Running instance limit reached (" + this.config.maxRunningPerUser + "). Create stopped or choose Browser compute.");
+    }
+  }
+
   async createInstance(params: {
+    autoStart?: boolean;
     userId: string;
     name: string;
     distro: DistroId;
@@ -664,6 +688,7 @@ export class VmManager {
     const distro: DistroId = tpl ? tpl.distro : params.distro;
     const hasCustomDistro = Boolean(tpl?.customDistroFile === "distro.ext4");
     const computeMode = hasCustomDistro ? "server" : sanitizeComputeMode(params.computeMode ?? tpl?.computeMode);
+    if (params.autoStart && computeMode === "server") this.checkServerCapacity(params.userId);
     const desktop = params.desktop !== undefined ? Boolean(params.desktop) : Boolean(tpl?.desktop);
     const desktopSize = sanitizeDesktopSize(params.desktopSize ?? tpl?.desktopSize);
     const desktopBackend = sanitizeDesktopBackend(params.desktopBackend ?? tpl?.desktopBackend);
@@ -1120,7 +1145,8 @@ export class VmManager {
                 network: meta.network,
                 mac: deterministicMacForInstance(meta.id),
                 hasTailscale: Boolean(meta.network && meta.tailscale?.enabled),
-                hasNetBird: Boolean(rt.netbirdEnabled)
+                hasNetBird: Boolean(rt.netbirdEnabled),
+                terminalTitles: terminalTitles(rt)
               }
             });
           },
@@ -1307,7 +1333,8 @@ export class VmManager {
             network: meta.network,
             mac: deterministicMacForInstance(meta.id),
             hasTailscale: Boolean(meta.network && meta.tailscale?.enabled),
-            hasNetBird: Boolean(rt.netbirdEnabled)
+            hasNetBird: Boolean(rt.netbirdEnabled),
+            terminalTitles: terminalTitles(rt)
           }
         });
       },
@@ -1413,13 +1440,12 @@ export class VmManager {
 
     // Reserve synchronously before the first await, including restores.
     if (this.resizing.has(k)) throw new Error("Disk resize in progress");
-    if (this.countUserRunning(userId) >= this.config.maxRunningPerUser) {
-      throw new Error(`Running instance limit reached (max ${this.config.maxRunningPerUser} running per user)`);
-    }
+    this.checkServerCapacity(userId);
 
     this.egressPolicies.set(k, meta.egressPolicy);
 
     const rt: RunningInstance = {
+      oci: Boolean(meta.customDistroFile),
       key: k,
       userId,
       instanceId,
@@ -1710,12 +1736,20 @@ export class VmManager {
           await this.snapshots.clearHibernateCheckpoint(paths.dir).catch(err =>
             console.warn("Could not remove consumed checkpoint", err));
         }
+        // wlandr dials vsock:1023 immediately. Only the Desktop WebSocket binds it.
+        // Keep arbitrary user scripts and restored sessions on their existing paths.
+        const deferFoot = enableWayland && meta.startupCommand.trim() === "wland foot";
+        rt.autoWaylandFoot = deferFoot;
         rt.status = "running";
         rt.lastActivityMs = Date.now();
 
         // Re-attach surviving detachable terminal sessions from a restored live snapshot
         // so running shells, editors, or dev servers continue seamlessly with replay output.
         if (restoreTtys.length > 0) {
+          const titles = restoreOpt?.snapMeta.terminalTitles ?? {};
+          for (const name of Object.values(titles)) {
+            if (/^Shell [1-9]\d{0,5}$/.test(name)) rt.nextTabNum = Math.max(rt.nextTabNum, Number(name.slice(6)) + 1);
+          }
           for (const ttySnap of restoreTtys) {
             try {
               const pty = await vm.attach(ttySnap, {
@@ -1723,8 +1757,10 @@ export class VmManager {
                 rows: ttySnap.rows || 30,
                 replay: true
               });
-              const id = `tab-${crypto.randomBytes(4).toString("hex")}`;
-              const title = `Shell ${rt.nextTabNum++}`;
+              const key = shellTabId(rt.key, pty);
+              const saved = titles[key];
+              const id = saved === "⚡ Startup" ? "startup" : key;
+              const title = id === "startup" || /^Shell [1-9]\d{0,5}$/.test(saved) ? saved : `Shell ${rt.nextTabNum++}`;
               const session = new TerminalSession(id, title, pty, () => {
                 rt.terminals.delete(id);
               });
@@ -1750,7 +1786,7 @@ export class VmManager {
         }
 
         // Run optional startup command on fresh boots (restored snapshots already have their running state)
-        if (!restoreOpt && meta.startupCommand.trim()) {
+        if (!restoreOpt && !deferFoot && meta.startupCommand.trim()) {
           await this.spawnStartupTerminal(rt, meta).catch((err) => {
             console.warn(`[vm:${meta.id}] Failed to spawn startup command: ${err instanceof Error ? err.message : String(err)}`);
           });
@@ -3218,11 +3254,16 @@ export class VmManager {
     return this.spawnTerminal(userId, instanceId, size);
   }
 
+  private ociEnvironment() {
+    return "[ ! -r /etc/profile.d/kernbox-oci-env.sh ] || . /etc/profile.d/kernbox-oci-env.sh\n";
+  }
+
   private async spawnStartupTerminal(rt: RunningInstance, meta: InstanceMeta): Promise<void> {
     const cmd = meta.startupCommand.trim();
     if (!cmd || !rt.vm || rt.status !== "running") return;
     const secretEnv = this.buildRuntimeEnv(rt, await this.secrets.resolveEffectiveSecrets(meta.userId, meta.id));
-    const script = `[ -f /etc/profile ] && . /etc/profile >/dev/null 2>&1 || true\ncd /work 2>/dev/null || true\n${cmd}`;
+    const script = `[ -f /etc/profile ] && . /etc/profile >/dev/null 2>&1 || true\n` +
+      (meta.customDistroFile ? this.ociEnvironment() : "") + `cd /work 2>/dev/null || true\n${cmd}`;
     const pty = await rt.vm.spawn("/bin/sh", ["-c", script], {
       cols: 100,
       rows: 30,
@@ -3254,8 +3295,11 @@ export class VmManager {
     const rows = Math.max(5, Math.min(200, size?.rows ?? 30));
     const secretEnv = this.buildRuntimeEnv(rt, await this.secrets.resolveEffectiveSecrets(userId, instanceId));
 
-    const pty =
-      meta?.distro === "base"
+    const pty = meta?.customDistroFile
+      ? await rt.vm.spawn("/bin/sh", ["-c", this.ociEnvironment() + "exec /bin/sh -i"], {
+          cols, rows, term: "xterm-256color", env: secretEnv, detachable: true, detachTimeout: 120_000
+        })
+      : meta?.distro === "base"
         ? await rt.vm.spawn("/bin/sh", [], {
             cols,
             rows,
@@ -3273,7 +3317,7 @@ export class VmManager {
             detachTimeout: 120_000
           });
 
-    const id = `tab-${crypto.randomBytes(4).toString("hex")}`;
+    const id = shellTabId(rt.key, pty);
     const title = `Shell ${rt.nextTabNum++}`;
     const session = new TerminalSession(id, title, pty, () => {
       rt.terminals.delete(id);
@@ -3420,7 +3464,29 @@ export class VmManager {
       return () => {};
     }
     rt.lastActivityMs = Date.now();
-    return attachServerWaylandBridge(rt.vm, ws, () => this.touchActivity(userId, instanceId));
+    const running = rt;
+    return attachServerWaylandBridge(rt.vm, ws, () => this.touchActivity(userId, instanceId), () => {
+      // A reload tears down the browser compositor. Only the built-in foot
+      // launcher may restart, never arbitrary startup commands or restored PTYs.
+      if (!running.autoWaylandFoot || meta.startupCommand.trim() !== "wland foot") return;
+      const launch = async () => {
+        const previous = running.terminals.get("startup");
+        if (previous && !previous.isClosed) {
+          // A fast reconnect can arrive before the old guest process exits.
+          await Promise.race([previous.pty.ended, new Promise(resolve => setTimeout(resolve, 2000))]);
+          if (!previous.isClosed) return;
+        }
+        if (ws.readyState !== ws.OPEN || running.status !== "running") return;
+        await this.spawnStartupTerminal(running, meta);
+      };
+      const task = (running.launchingFoot ?? Promise.resolve()).then(launch).catch(err => {
+        console.warn(`[vm:${meta.id}] Failed to start Wayland terminal:`, err);
+      });
+      running.launchingFoot = task;
+      void task.then(() => {
+        if (running.launchingFoot === task) running.launchingFoot = undefined;
+      });
+    });
   }
 
   async execInInstance(
@@ -3483,6 +3549,11 @@ export class VmManager {
         const safeCwd = opts.cwd.replace(/'/g, "'\\''");
         execCmd = "/bin/sh";
         execArgs = ["-c", `cd '${safeCwd}' && exec "$@"`, "--", baseCmd, ...baseArgs];
+      }
+
+      if (rt.oci && !mergedEnv.PATH) {
+        execArgs = ["-c", this.ociEnvironment() + 'exec "$@"', "--", execCmd, ...execArgs];
+        execCmd = "/bin/sh";
       }
 
       let timer: NodeJS.Timeout | null = null;

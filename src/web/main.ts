@@ -32,6 +32,8 @@ import {
   type UserLimits,
   type WorkFileEntry
 } from "./api";
+import { STARTER_BLUEPRINT_PRESETS as BLUEPRINT_PRESETS } from "../server/blueprints";
+import { revision } from "./work-sync";
 import { BrowserVmManager } from "./browser-vm";
 import {
   buildDesktopInstallScript,
@@ -44,195 +46,61 @@ import { WaylandViewController } from "./wayland-view";
 
 const DESKTOP_TAB_ID = "__desktop__";
 
-const K3S_STARTUP_PRESET =
-  "sh -c 'if ! command -v k3s >/dev/null 2>&1; then curl -sfL https://get.k3s.io | INSTALL_K3S_SKIP_ENABLE=true sh -; fi; exec k3s server --disable=traefik --write-kubeconfig-mode=644'";
+const K3S_STARTUP_PRESET = [
+  "set -e",
+  "command -v apk >/dev/null || { echo 'Use Alpine for the k3s preset'; exit 1; }",
+  "sudo -n apk add --no-cache openrc iptables curl",
+  "if ! command -v k3s >/dev/null; then",
+  "  curl -fsSL https://get.k3s.io -o /tmp/kernbox-k3s-install.sh",
+  "  INSTALL_K3S_SKIP_ENABLE=true sh /tmp/kernbox-k3s-install.sh",
+  "fi",
+  "guest_ip=$(ip -4 addr show dev eth0 scope global | awk '/inet / { sub(/\\/.*/, \"\", $2); print $2; exit }')",
+  "case $guest_ip in 10.*) ;; *) echo 'Expected the private guest IPv4 address on eth0'; exit 1 ;; esac",
+  "exec sudo -n k3s server --disable=traefik --bind-address=$guest_ip --snapshotter=native"
+].join("\n");
+const RUNNER_PRESET = "cd /work/runner && test -x ./act_runner && test -s .runner || { echo 'Install and register act_runner in /work/runner first'; exit 1; }\nexec ./act_runner daemon";
 
-interface BlueprintPreset {
-  id: string;
-  label: string;
-  name: string;
-  distro: DistroId;
-  description: string;
-  recipe: string;
-  startupCommand?: string;
-  desktop?: boolean;
-  desktopBackend?: DesktopBackend;
-  memoryMiB?: number;
-  cpus?: number;
-  diskSizeGiB?: number;
-}
-
-const BLUEPRINT_PRESETS: BlueprintPreset[] = [
-  {
-    id: "rakazo-agent-alpine",
-    label: "🚀 Rakazo Agent Sandbox (Alpine)",
-    name: "rakazo-agent-sandbox",
-    distro: "alpine",
-    description: "Rakazo AI agent sandbox with git, Python 3, Node.js, curl, jq & ripgrep",
-    recipe: [
-      'grep -q "/community" /etc/apk/repositories || sed -n "s#/main#/community#p" /etc/apk/repositories >> /etc/apk/repositories',
-      "apk add --no-cache git python3 py3-pip nodejs npm curl jq ripgrep bash openssh-client ca-certificates",
-      "git --version && python3 --version && node -v && rg --version && jq --version"
-    ].join("\n")
-  },
-  {
-    id: "rakazo-agent-debian",
-    label: "🚀 Rakazo Agent Sandbox (Debian)",
-    name: "rakazo-agent-debian",
-    distro: "debian",
-    description: "Debian 13 Rakazo AI agent sandbox with git, Python 3, Node.js, curl, jq & ripgrep",
-    recipe: [
-      "apt-get update -q",
-      "apt-get install -y --no-install-recommends git python3 python3-venv python3-pip nodejs npm curl jq ripgrep bash openssh-client ca-certificates",
-      "apt-get clean && rm -rf /var/lib/apt/lists/*",
-      "git --version && python3 --version && node -v && rg --version && jq --version"
-    ].join("\n")
-  },
-  {
-    id: "computer-use-desktop",
-    label: "🖥️ Computer-Use Desktop (Debian)",
-    name: "computer-use-desktop",
-    distro: "debian",
-    desktop: true,
-    desktopBackend: "fbdev",
-    memoryMiB: 1024,
-    cpus: 2,
-    diskSizeGiB: 8,
-    description: "AI Computer-Use GUI sandbox (Xorg fbdev + Openbox + xterm + xdotool + Python 3) ready for MCP screenshot & evdev input",
-    startupCommand: "/usr/local/bin/start-computer-use-desktop",
-    recipe: [
-      "export DEBIAN_FRONTEND=noninteractive",
-      "apt-get update -q",
-      "apt-get install -y --no-install-recommends xserver-xorg-core xserver-xorg-video-fbdev xserver-xorg-input-evdev xinit openbox tint2 xterm xdotool xclip x11-xkb-utils fonts-dejavu-core python3 python3-pip curl jq git ca-certificates",
-      "cat > /usr/local/bin/start-computer-use-desktop <<'EOF'",
-      "#!/bin/sh",
-      "set -e",
-      "export DISPLAY=:0",
-      "mkdir -p /root/.config/openbox",
-      "if ! pgrep -x Xorg >/dev/null 2>&1; then",
-      "  Xorg :0 -nolisten tcp -noreset >/tmp/xorg.log 2>&1 &",
-      "  for i in $(seq 1 30); do [ -S /tmp/.X11-unix/X0 ] && break; sleep 0.2; done",
-      "fi",
-      "pgrep -x openbox >/dev/null 2>&1 || openbox >/tmp/openbox.log 2>&1 &",
-      "pgrep -x tint2 >/dev/null 2>&1 || tint2 >/tmp/tint2.log 2>&1 &",
-      "pgrep -x xterm >/dev/null 2>&1 || xterm -fa 'DejaVu Sans Mono' -fs 11 -geometry 96x28+24+24 >/tmp/xterm.log 2>&1 &",
-      "echo 'Computer-Use Desktop ready on DISPLAY=:0'",
-      "sleep infinity",
-      "EOF",
-      "chmod 755 /usr/local/bin/start-computer-use-desktop",
-      "apt-get clean && rm -rf /var/lib/apt/lists/*"
-    ].join("\n")
-  },
-  {
-    id: "wayland-desktop-debian",
-    label: "🪟 Wayland Desktop (Debian + wland)",
-    name: "wayland-desktop-debian",
-    distro: "debian",
-    desktop: true,
-    desktopBackend: "wayland",
-    memoryMiB: 1024,
-    cpus: 2,
-    diskSizeGiB: 8,
-    description: "Native multi-window Wayland compositor (wland) with foot terminal, Mousepad editor, XWayland & Mesa",
-    startupCommand: "wland foot",
-    recipe: [
-      "export DEBIAN_FRONTEND=noninteractive",
-      "apt-get update -q",
-      "apt-get install -y --no-install-recommends foot mousepad xwayland wl-clipboard libwayland-client0 libwayland-egl1 libegl1 libgles2 libvulkan1 mesa-vulkan-drivers dbus-x11 fonts-dejavu-core fonts-liberation git curl jq ca-certificates",
-      "apt-get clean && rm -rf /var/lib/apt/lists/*",
-      "foot --version && which wland || true"
-    ].join("\n")
-  },
-  {
-    id: "agent-alpine",
-    label: "🤖 Agent Toolkit (Alpine)",
-    name: "agent-base-alpine",
-    distro: "alpine",
-    description: "git, uv, Go, Python 3, ripgrep, jq, curl, bash & OpenSSH",
-    recipe: [
-      'grep -q "/community" /etc/apk/repositories || sed -n "s#/main#/community#p" /etc/apk/repositories >> /etc/apk/repositories',
-      "apk add --no-cache git curl bash jq ripgrep python3 py3-pip go openssh-client ca-certificates",
-      "curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh",
-      "kernbox-compat /usr/local/bin/uv >/dev/null 2>&1 || true",
-      "git --version && uv --version && go version"
-    ].join("\n")
-  },
-  {
-    id: "agent-debian",
-    label: "🤖 Agent Toolkit (Debian)",
-    name: "agent-base-debian",
-    distro: "debian",
-    description: "Debian 13 with git, uv, Go, Python 3, ripgrep, jq & build tools",
-    recipe: [
-      "apt-get update -q",
-      "apt-get install -y --no-install-recommends git curl jq ripgrep python3 python3-venv golang-go openssh-client ca-certificates",
-      "curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh",
-      "kernbox-compat /usr/local/bin/uv >/dev/null 2>&1 || true",
-      "apt-get clean",
-      "git --version && uv --version && go version"
-    ].join("\n")
-  },
-  {
-    id: "dev-node-py",
-    label: "🌐 Node + Python (Alpine)",
-    name: "dev-node-python",
-    distro: "alpine",
-    description: "git, Node.js, npm, Python 3, uv, ripgrep & jq",
-    recipe: [
-      'grep -q "/community" /etc/apk/repositories || sed -n "s#/main#/community#p" /etc/apk/repositories >> /etc/apk/repositories',
-      "apk add --no-cache git curl bash jq ripgrep nodejs npm python3 ca-certificates",
-      "curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh",
-      "kernbox-compat /usr/local/bin/uv >/dev/null 2>&1 || true",
-      "node -v && uv --version"
-    ].join("\n")
-  },
-  {
-    id: "zeronetx-tor",
-    label: "🧅 ZeroNetX + Tor (Debian)",
-    name: "zeronetx-tor",
-    distro: "debian",
-    description: "Debian 13 with Tor hidden services + ZeroNetX on :43110 (pair with a Custom Domain or Wildcard Subdomain)",
-    recipe: [
-      "printf '#!/bin/sh\\nexit 101\\n' > /usr/sbin/policy-rc.d && chmod +x /usr/sbin/policy-rc.d",
-      "echo '>>> Installing Debian 13 packages (background service start is intentionally paused during template build)...'",
-      "apt-get update -q",
-      "apt-get install -y --no-install-recommends curl ca-certificates tor python3 python3-venv python3-pip python3-setuptools python3-gevent python3-msgpack python3-base58 python3-socks python3-rsa python3-pyasn1 python3-websocket python3-maxminddb",
-      "rm -f /usr/sbin/policy-rc.d",
-      "update-rc.d tor disable 2>/dev/null || true; chmod -x /etc/init.d/tor 2>/dev/null || true",
-      "rm -rf /home/user/ZeroNetX && mkdir -p /home/user/ZeroNetX/plugins/NameYo /home/user/ZeroNetX/plugins/PeerMessage /home/user/ZeroNetX/data /home/user/tor-data",
-      "curl -fsSL https://github.com/ZeroNetX/ZeroNet/archive/refs/heads/py3-latest.tar.gz | tar -xz --strip-components=1 -C /home/user/ZeroNetX",
-      "curl -fsSL https://github.com/ZeroNetX/ZeroNet-Plugins/archive/refs/heads/master.tar.gz | tar -xz --strip-components=1 -C /home/user/ZeroNetX/plugins",
-      "curl -fsSL https://github.com/ZeroNetX/Plugin-NameYo/archive/refs/heads/master.tar.gz | tar -xz --strip-components=1 -C /home/user/ZeroNetX/plugins/NameYo",
-      "curl -fsSL https://github.com/ZeroNetX/Plugin-PeerMessage/archive/refs/heads/py3.tar.gz | tar -xz --strip-components=1 -C /home/user/ZeroNetX/plugins/PeerMessage",
-      "sed -i 's/yield self\\.formatRedirect(url)/yield from self.formatRedirect(url)/' /home/user/ZeroNetX/src/Ui/UiRequest.py",
-      "python3 -m venv --system-site-packages /opt/zeronetx-venv",
-      "/opt/zeronetx-venv/bin/pip install --no-cache-dir --no-build-isolation --prefer-binary gevent-ws https://github.com/ZeroNetX/pymerkletools/archive/refs/heads/dev.tar.gz",
-      "/opt/zeronetx-venv/bin/pip install --no-cache-dir --only-binary :all: coincurve || true",
-      "cat <<'TORCFG' > /etc/tor/torrc.kernbox",
-      "SocksPort 127.0.0.1:9052",
-      "ControlPort 127.0.0.1:9053",
-      "CookieAuthentication 1",
-      "DataDirectory /home/user/tor-data",
-      "TORCFG",
-      "cat <<'LAUNCHER' > /usr/local/bin/start-zeronetx",
-      "#!/bin/sh",
-      "set -eu",
-      "mkdir -p /home/user/tor-data /home/user/ZeroNetX/data /work/zeronet-log",
-      "chmod 700 /home/user/tor-data",
-      "tor -f /etc/tor/torrc.kernbox --RunAsDaemon 1",
-      "for _ in 1 2 3 4 5 6 7 8 9 10; do [ -f /home/user/tor-data/control_auth_cookie ] && break; sleep 1; done",
-      "cd /home/user/ZeroNetX",
-      "exec /opt/zeronetx-venv/bin/python3 /home/user/ZeroNetX/zeronet.py --config_file /home/user/ZeroNetX/zeronet.conf --data_dir /home/user/ZeroNetX/data --log_dir /work/zeronet-log --ui_ip 127.0.0.1 --ui_port 43110 --open_browser False --tor enable --tor_controller 127.0.0.1:9053 --tor_proxy 127.0.0.1:9052 --connected_limit 32",
-      "LAUNCHER",
-      "chmod +x /usr/local/bin/start-zeronetx",
-      "ln -sf /usr/local/bin/start-zeronetx /home/user/ZeroNetX/start.sh",
-      "chown -R user:user /home/user/ZeroNetX /home/user/tor-data",
-      "apt-get clean && rm -rf /var/lib/apt/lists/*",
-      "tor --version && su -s /bin/sh user -c '/opt/zeronetx-venv/bin/python3 /home/user/ZeroNetX/zeronet.py --version'"
-    ].join("\n"),
-    startupCommand: "exec /usr/local/bin/start-zeronetx"
+function startupPresets(prefix: "new" | "edit", memory: number[], cpus: number[]) {
+  const field = (name: string) => document.getElementById(prefix + "-" + name) as HTMLInputElement;
+  const command = field("startup-cmd");
+  const hint = document.createElement("small");
+  hint.setAttribute("role", "status");
+  command.after(hint);
+  let undo: Array<() => void> = [];
+  const set = (name: string, value: string | boolean) => {
+    const el = field(name);
+    const key = typeof value === "boolean" ? "checked" : "value";
+    const old = el[key];
+    undo.push(() => { if (el[key] === value) Object.assign(el, { [key]: old }); });
+    Object.assign(el, { [key]: value });
+  };
+  const reset = () => {
+    undo.forEach(fn => fn());
+    undo = [];
+    hint.textContent = "";
+  };
+  command.addEventListener("input", reset);
+  for (const preset of ["bootsh", "runner", "k3s"]) {
+    field("preset-" + preset).addEventListener("click", () => {
+      reset();
+      if (preset === "bootsh") {
+        command.value = "sh /work/boot.sh";
+        return;
+      }
+      set("idle-policy", "keep");
+      if (preset === "runner") {
+        command.value = RUNNER_PRESET;
+        set("autostart-boot", true);
+        hint.textContent = "Install /work/runner/act_runner and register it first (.runner). Server stays on and restarts on boot.";
+        return;
+      }
+      command.value = K3S_STARTUP_PRESET;
+      hint.textContent = "Alpine with internet, sudo, 1024 MiB and 2 CPUs required. The API listens on the VM’s private eth0 address. Check nodes and system pods with sudo k3s kubectl get nodes,pods -A.";
+      if (+field("mem").value < 1024) set("mem", String(memory.find(m => m >= 1024) ?? memory.at(-1)));
+      if (+field("cpus").value < 2) set("cpus", String(cpus.find(c => c >= 2) ?? cpus.at(-1)));
+    });
   }
-];
+}
 
 const BRAND_SVG = `<svg class="brand-icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <rect width="64" height="64" rx="14" fill="#0f172a"/>
@@ -253,6 +121,9 @@ function classifyGuestPort(port: number): GuestPortMeta {
   switch (port) {
     case 43110:
       return { label: "ZeroNetX UI", internal: false };
+    case 6443:
+    case 10250:
+      return { label: "Kubernetes", internal: true, note: "Keep Kubernetes control ports inside the VM." };
     case 9050:
     case 9052:
       return { label: "Tor SOCKS", internal: true, note: "Internal Tor SOCKS proxy — keep private inside the VM." };
@@ -337,6 +208,9 @@ interface BeforeInstallPromptEvent extends Event {
 }
 
 interface EditingFileState {
+  instanceId: string;
+  revision: string;
+  saving?: boolean;
   path: string;
   content: string;
   size: number;
@@ -503,9 +377,7 @@ async function refreshTemplates(): Promise<void> {
     state.templates = res.templates;
     state.templateBuilds = res.builds;
     const running = res.builds.find((b) => b.status === "running");
-    if (running && (!state.activeBuildJob || state.activeBuildJob.id === running.id)) {
-      state.activeBuildJob = running;
-    }
+    state.activeBuildJob = running ?? res.builds.find(b => b.id === state.activeBuildJob?.id) ?? state.activeBuildJob;
   } catch {
     // ignore transient fetch errors
   }
@@ -562,6 +434,15 @@ function toast(message: string, kind: "info" | "success" | "error" = "info"): vo
 
 function closeActiveModal(refocusTerminal = false): void {
   if (!state.modal) return;
+  if (state.modal === "templates" && !canLeaveBuilder()) return;
+  if (state.modal === "edit-file") {
+    if (state.editingFile?.saving) return;
+    if (state.editingFile?.dirty && !window.confirm("Discard unsaved changes? Cancel to keep editing.")) {
+      document.getElementById("inline-file-editor")?.focus();
+      return;
+    }
+    state.editingFile = null;
+  }
   stopTemplateBuildPoll();
   state.newlyCreatedToken = null;
   state.modal = null;
@@ -607,6 +488,10 @@ function effectiveInstance(raw: InstanceView): InstanceView {
   };
 }
 
+function serverRunning() {
+  return state.instances.filter(i => i.computeMode === "server" && ["running","starting","waking"].includes(i.status)).length;
+}
+
 function selectedInstance(): InstanceView | null {
   const raw = state.instances.find((i) => i.id === state.selectedId) ?? null;
   return raw ? effectiveInstance(raw) : null;
@@ -632,8 +517,6 @@ function disconnectWs(resetTerm = true): void {
     activeLocalUnsub = null;
   }
   activeLocalTermKey = null;
-  desktopCtrl?.unmount();
-  waylandCtrl?.unmount();
   searchAddon?.clearDecorations();
   if (resetTerm && term) {
     term.reset();
@@ -641,7 +524,13 @@ function disconnectWs(resetTerm = true): void {
   state.connState = "disconnected";
 }
 
+function disposeDesktop(): void {
+  desktopCtrl?.unmount();
+  waylandCtrl?.unmount();
+}
+
 function disposeTerminal(): void {
+  disposeDesktop();
   disconnectWs(false);
   if (resizeObserver) {
     resizeObserver.disconnect();
@@ -1077,19 +966,20 @@ function updateConnBadge(): void {
   const el = document.getElementById("conn-pill");
   if (!el) return;
   el.className = `conn-pill ${state.connState}`;
-  el.textContent = state.connState;
+  el.textContent = "Shell · " + state.connState;
 }
 
-async function refreshInstances(reconnectIfNeeded = true): Promise<void> {
+async function refreshInstances(reconnectIfNeeded = true, initial = false): Promise<void> {
   if (!state.auth?.authenticated) return;
   try {
     const [{ instances }, { distros }] = await Promise.all([api.listInstances(), api.distros()]);
+    if (!Array.isArray(instances) || !Array.isArray(distros)) throw new Error("Invalid server response");
     state.instances = instances;
     state.distros = distros;
 
     let selectionChanged = false;
     if (!state.selectedId || !instances.some((i) => i.id === state.selectedId)) {
-      state.selectedId = instances[0]?.id ?? null;
+      changeSelection(instances[0]?.id ?? null);
       if (state.selectedId) localStorage.setItem("kernbox:selectedId", state.selectedId);
       else localStorage.removeItem("kernbox:selectedId");
       state.activeTabId = null;
@@ -1103,7 +993,9 @@ async function refreshInstances(reconnectIfNeeded = true): Promise<void> {
       if (active.status === "running") {
         const isDesktop = state.activeTabId === DESKTOP_TAB_ID && active.desktop;
         if (!isDesktop && (!state.activeTabId || !active.terminals.some((t) => t.id === state.activeTabId))) {
-          state.activeTabId = active.terminals[0]?.id ?? (active.computeMode === "browser" ? null : "default");
+          state.activeTabId = active.desktop && active.desktopBackend === "wayland"
+            ? DESKTOP_TAB_ID
+            : active.terminals[0]?.id ?? (active.computeMode === "browser" ? null : "default");
         }
       } else {
         if (term || activeWsKey?.startsWith(`${active.id}:`) || activeLocalTermKey?.startsWith(`${active.id}:`)) {
@@ -1115,29 +1007,51 @@ async function refreshInstances(reconnectIfNeeded = true): Promise<void> {
     const shouldConnect = reconnectIfNeeded || (selectionChanged && !state.busyAction && state.modal !== "create");
     renderApp(shouldConnect);
   } catch (err) {
+    if (initial) throw err;
     console.error("Failed to refresh instances:", err);
   }
+}
+
+let filesRequest = 0;
+let filesOwner: string | null = null;
+function changeSelection(id: string | null) {
+  if (id === state.selectedId) return;
+  state.selectedId = id;
+  filesRequest++;
+  filesOwner = null;
+  state.files = [];
+  state.filesPath = "";
+  state.filesLoading = false;
+  document.getElementById("files-drawer")?.replaceChildren();
 }
 
 async function refreshFiles(): Promise<void> {
   const inst = selectedInstance();
   if (!inst || !state.filesOpen) return;
+  const request = ++filesRequest;
+  const path = state.filesPath;
+  filesOwner = inst.id;
+  const current = () => request === filesRequest && state.selectedId === inst.id && path === state.filesPath;
   state.filesLoading = true;
+  state.files = [];
   renderFilesDrawer();
   try {
-    const res = await api.listFiles(inst.id, state.filesPath);
-    state.files = res.files;
+    if (browserVms.getRecord(inst.id)?.workDirty) await browserVms.syncWorkToServer(inst.id);
+    const res = await api.listFiles(inst.id, path);
+    if (current()) state.files = res.files;
   } catch (err) {
-    toast(err instanceof Error ? err.message : String(err), "error");
+    if (current()) toast(err instanceof Error ? err.message : String(err), "error");
   } finally {
-    state.filesLoading = false;
-    renderFilesDrawer();
+    if (current()) {
+      state.filesLoading = false;
+      renderFilesDrawer();
+    }
   }
 }
 
 async function selectInstance(id: string): Promise<void> {
   if (state.selectedId === id) return;
-  state.selectedId = id;
+  changeSelection(id);
   localStorage.setItem("kernbox:selectedId", id);
   state.activeTabId = null;
   state.filesPath = "";
@@ -1145,7 +1059,9 @@ async function selectInstance(id: string): Promise<void> {
   disposeTerminal();
   const inst = selectedInstance();
   if (inst && inst.status === "running") {
-    state.activeTabId = inst.terminals[0]?.id ?? (inst.computeMode === "browser" ? (inst.desktop ? DESKTOP_TAB_ID : null) : "default");
+    state.activeTabId = inst.desktop && inst.desktopBackend === "wayland"
+      ? DESKTOP_TAB_ID
+      : inst.terminals[0]?.id ?? (inst.computeMode === "browser" ? (inst.desktop ? DESKTOP_TAB_ID : null) : "default");
   }
   renderApp(true);
   if (state.filesOpen) {
@@ -1162,14 +1078,17 @@ async function handleStart(id: string, opts?: { cold?: boolean }): Promise<void>
   try {
     if (raw?.computeMode === "browser") {
       await browserVms.start(raw);
-      state.selectedId = id;
+      changeSelection(id);
       const tabs = browserVms.getTerminalSummaries(id);
       state.activeTabId = raw.desktop ? DESKTOP_TAB_ID : tabs[0]?.id ?? null;
       toast("Local Browser-VM booted (0% server load)", "success");
     } else {
-      await api.startInstance(id, opts);
-      state.selectedId = id;
-      state.activeTabId = "default";
+      const previousTab = wasHibernated && state.selectedId === id ? state.activeTabId : null;
+      const { instance } = await api.startInstance(id, opts);
+      changeSelection(id);
+      state.activeTabId = previousTab && instance.terminals.some(tab => tab.id === previousTab)
+        ? previousTab
+        : instance.desktop ? DESKTOP_TAB_ID : "default";
       await refreshInstances(true);
       toast(wasHibernated ? "Instance woke from hibernation" : "Instance booted", "success");
     }
@@ -1232,11 +1151,11 @@ async function handleRestart(id: string): Promise<void> {
       await browserVms.stop(id);
       await browserVms.start(raw);
       const tabs = browserVms.getTerminalSummaries(id);
-      state.activeTabId = tabs[0]?.id ?? null;
+      state.activeTabId = raw.desktop ? DESKTOP_TAB_ID : tabs[0]?.id ?? null;
       toast("Browser-VM restarted", "success");
     } else {
       await api.restartInstance(id);
-      state.activeTabId = "default";
+      state.activeTabId = raw?.desktop ? DESKTOP_TAB_ID : "default";
       await refreshInstances(true);
       toast("Instance restarted", "success");
     }
@@ -1253,7 +1172,7 @@ async function handleClone(id: string): Promise<void> {
   renderApp(false);
   try {
     const { instance } = await api.cloneInstance(id);
-    state.selectedId = instance.id;
+    changeSelection(instance.id);
     localStorage.setItem("kernbox:selectedId", instance.id);
     state.activeTabId = null;
     disposeTerminal();
@@ -1697,6 +1616,11 @@ function renderFilesDrawer(): void {
   const inst = selectedInstance();
   if (!drawer || !inst) return;
 
+  if (filesOwner !== inst.id && state.filesOpen) {
+    void refreshFiles();
+    return;
+  }
+  const rec = browserVms.getRecord(inst.id);
   const segments = state.filesPath ? state.filesPath.split("/").filter(Boolean) : [];
   let accum = "";
   const crumbsHtml = [
@@ -1750,18 +1674,20 @@ function renderFilesDrawer(): void {
         <button class="btn btn-sm" id="btn-new-file" title="Create &amp; edit new text file">+ File</button>
         <button class="btn btn-sm" id="btn-mkdir" title="New folder">+ Dir</button>
         <button class="btn btn-sm" id="btn-upload" title="Upload file">Upload</button>
-        <button class="btn-ghost btn-sm" id="btn-files-refresh" title="Refresh">↻</button>
+        <button class="btn-ghost btn-sm" id="btn-files-refresh" aria-label="Refresh files" title="Refresh">↻</button>
         <button class="btn-ghost btn-sm mobile-only" id="btn-files-close" title="Close">✕</button>
       </div>
       <input type="file" id="file-upload-input" multiple style="display:none;" />
     </div>
+    <div class="files-hint" role="status">${escapeHtml(inst.name)}${rec ? " · " + escapeHtml(rec.workNotice ?? (rec.workSyncing ? "Syncing…" : rec.workDirty ? "Guest changes pending" : "Browser ↔ Cloudron")) : ""}</div>
     <div class="files-breadcrumb">${crumbsHtml}</div>
     <div class="files-list">${listHtml}</div>
     <div class="files-hint">
-      Click any text/code file to edit inline · Synced live to <code>/work</code>${inst.sharedMount !== "off" ? ` · <code>/shared</code> (${inst.sharedMount})` : ""}.
+      Click a text file to edit${rec ? " · Sync to fetch external changes · 2 MiB/file, 16 MiB total" : ""}${inst.sharedMount !== "off" ? ` · <code>/shared</code> (${inst.sharedMount})` : ""}.
     </div>
   `;
 
+  if (state.filesLoading) drawer.querySelectorAll<HTMLButtonElement>("button:not(#btn-files-close)").forEach(b => b.disabled = true);
   drawer.querySelectorAll<HTMLButtonElement>(".crumb-btn").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.filesPath = btn.dataset.dir || "";
@@ -1778,8 +1704,13 @@ function renderFilesDrawer(): void {
       } else if (btn.dataset.openType === "file") {
         if (btn.dataset.editable === "1") {
           try {
+            const request = filesRequest;
+            if (browserVms.getRecord(inst.id)?.workDirty) await browserVms.syncWorkToServer(inst.id);
             const loaded = await api.readFileContent(inst.id, p);
+            if (request !== filesRequest || state.modal || !state.filesOpen || inst.id !== state.selectedId) return;
             state.editingFile = {
+              instanceId: inst.id,
+              revision: loaded.revision,
               path: loaded.path,
               content: loaded.content,
               size: loaded.size,
@@ -1818,6 +1749,7 @@ function renderFilesDrawer(): void {
       if (!window.confirm(`Delete "/work/${p}"?`)) return;
       try {
         await api.deleteFile(inst.id, p);
+        await browserVms.syncWorkToServer(inst.id, true);
         await refreshFiles();
         toast("Deleted", "success");
       } catch (err) {
@@ -1840,6 +1772,8 @@ function renderFilesDrawer(): void {
     const clean = fileName.trim().replace(/^\/+/, "");
     const target = state.filesPath ? `${state.filesPath}/${clean}` : clean;
     state.editingFile = {
+      instanceId: inst.id,
+      revision: "new",
       path: target,
       content: "",
       size: 0,
@@ -1857,6 +1791,7 @@ function renderFilesDrawer(): void {
     const target = state.filesPath ? `${state.filesPath}/${folder.trim()}` : folder.trim();
     try {
       await api.mkdir(inst.id, target);
+      await browserVms.syncWorkToServer(inst.id, true);
       await refreshFiles();
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), "error");
@@ -1880,17 +1815,32 @@ function renderFilesDrawer(): void {
   drawer.ondrop = async (e) => {
     e.preventDefault();
     drawer.classList.remove("drag-over");
-    if (e.dataTransfer?.files?.length) {
+    if (!state.filesLoading && inst.id === state.selectedId && e.dataTransfer?.files?.length) {
       await uploadFileList(inst.id, e.dataTransfer.files);
     }
   };
 }
 
 async function uploadFileList(instanceId: string, files: FileList): Promise<void> {
+  const path = state.filesPath;
+  const entries = state.files;
   for (const file of Array.from(files)) {
-    const target = state.filesPath ? `${state.filesPath}/${file.name}` : file.name;
+    const target = path ? path + "/" + file.name : file.name;
     try {
-      await api.uploadFile(instanceId, target, file);
+      if (browserVms.isRunning(instanceId) && file.size > 2 * 1024 * 1024)
+        throw new Error("Browser /work supports files up to 2 MiB.");
+      const existing = entries.find(f => f.path === target);
+      let expected: string | undefined = "new";
+      if (existing) {
+        if (!window.confirm("Replace /work/" + target + "?")) continue;
+        if (existing.size <= 2 * 1024 * 1024) {
+          const res = await fetch(api.downloadUrl(instanceId, target), {cache: "no-store"});
+          if (!res.ok) throw new Error("Refresh the file list first.");
+          expected = await revision(new Uint8Array(await res.arrayBuffer()));
+        } else expected = undefined;
+      }
+      await api.uploadFile(instanceId, target, file, expected);
+      await browserVms.syncWorkToServer(instanceId, true);
       toast(`Uploaded ${file.name}`, "success");
     } catch (err) {
       toast(`Upload failed (${file.name}): ${err instanceof Error ? err.message : String(err)}`, "error");
@@ -1924,6 +1874,42 @@ function idlePolicy(prefix: "new" | "edit", keep: boolean, hibernate: boolean): 
       <option value="stop" ${!keep && !hibernate ? "selected" : ""}>Stop · discard RAM</option>
     </select>
   </div>`;
+}
+
+function canLeaveBuilder(selector = ".blueprint-builder") {
+  return !document.querySelector(selector + "[data-dirty]") || window.confirm("Discard your template draft? Cancel to keep editing.");
+}
+
+// Transfer drafts only within the open dialog. No registry credentials in storage.
+function captureBuilder(layer: HTMLElement) {
+  const forms = [...layer.querySelectorAll<HTMLDetailsElement>(".blueprint-builder")];
+  const active = document.activeElement;
+  const scroll = layer.querySelector(".modal")?.scrollTop;
+  return () => {
+    for (const old of forms) {
+      const next = layer.querySelector<HTMLDetailsElement>("#" + old.id);
+      if (!next) continue;
+      next.open = old.open;
+      Object.assign(next.dataset, old.dataset);
+      for (const input of old.querySelectorAll<HTMLInputElement>("input, select, textarea")) {
+        const target = next.querySelector<HTMLInputElement>("#" + input.id);
+        if (!target) continue;
+        target.value = input.value;
+        target.disabled = input.disabled;
+        if (input.type === "checkbox") target.checked = input.checked;
+        if (input === active) {
+          target.focus({ preventScroll: true });
+          if (input.selectionStart !== null) target.setSelectionRange(input.selectionStart, input.selectionEnd);
+          target.scrollTop = input.scrollTop;
+        }
+      }
+      old.querySelectorAll("details").forEach((d,i) => { next.querySelectorAll("details")[i].open = d.open; });
+      old.querySelectorAll(".preset-pill").forEach((p,i) => {
+        next.querySelectorAll(".preset-pill")[i].classList.toggle("is-active", p.classList.contains("is-active"));
+      });
+    }
+    if (scroll != null) layer.querySelector(".modal")!.scrollTop = scroll;
+  };
 }
 
 let modalTrigger: HTMLElement | null = null;
@@ -2144,8 +2130,8 @@ function renderModal(): void {
               <div class="field" style="margin-bottom:8px;">
                 <label for="new-swap-mode">Guest Swap (prevents OOM on builds &amp; Desktop)</label>
                 <select id="new-swap-mode" class="input">
-                  <option value="zram" ${!initialTpl?.swapMode || initialTpl.swapMode === "zram" ? "selected" : ""}>zram — Compressed RAM swap (50% of RAM, zero disk I/O)</option>
-                  <option value="zswap" ${initialTpl?.swapMode === "zswap" ? "selected" : ""}>zswap — Compressed RAM + /data/swapfile on OS disk (100% of RAM)</option>
+                  <option value="zram" ${!initialTpl?.swapMode || initialTpl.swapMode === "zram" ? "selected" : ""}>zram · 50% RAM</option>
+                  <option value="zswap" ${initialTpl?.swapMode === "zswap" ? "selected" : ""}>zswap · 100% RAM + disk</option>
                   <option value="off" ${initialTpl?.swapMode === "off" ? "selected" : ""}>Off — No swap</option>
                 </select>
               </div>
@@ -2155,7 +2141,7 @@ function renderModal(): void {
                   <input type="checkbox" id="new-desktop" ${initialTpl?.desktop ? "checked" : ""} />
                   <span>🖥️ Graphical Desktop</span>
                 </label>
-                <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+                <div id="desktop-options">
                   <label for="new-desktop-backend">Desktop backend</label>
                   <select id="new-desktop-backend" class="input" style="width:auto;padding:4px 8px;font-size:12px;" title="Display backend: Framebuffer (/dev/fb0 Xorg + Computer-Use) or Wayland (wland multi-window compositor)">
                     <option value="fbdev" ${!initialTpl || initialTpl.desktopBackend !== "wayland" ? "selected" : ""}>Framebuffer (/dev/fb0 · Xorg)</option>
@@ -2206,7 +2192,7 @@ function renderModal(): void {
 
               <div id="new-server-only-opts" style="display:${chosenCompute === "browser" ? "none" : "block"};">
                 <details class="collapsible-section" id="new-adv-details" ${advOpen ? "open" : ""}>
-                  <summary>⚙ Advanced: /shared Folder, Idle behavior &amp; Startup Command</summary>
+                  <summary>⚙ Advanced · Sharing, idle behavior &amp; restart</summary>
                   <div class="collapsible-body">
                     <div class="field" style="margin-top:6px;margin-bottom:8px;">
                       <label for="new-shared-mount">📂 Per-User Shared Folder (<code>/shared</code> across your VMs)</label>
@@ -2233,6 +2219,11 @@ function renderModal(): void {
                       <input type="checkbox" id="new-autostart-boot" />
                       <span>Auto-start after app / container restart</span>
                     </label>
+
+                  </div>
+                </details>
+              </div>
+
                     <div class="field" style="margin-top:8px;margin-bottom:0;">
                       <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px;flex-wrap:wrap;">
                         <label for="new-startup-cmd" style="margin:0;">Startup Command (optional)</label>
@@ -2244,10 +2235,6 @@ function renderModal(): void {
                       </div>
                       <textarea id="new-startup-cmd" class="input" rows="2" placeholder="e.g. sh /work/boot.sh" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false">${escapeHtml(initialTpl?.startupCommand || "")}</textarea>
                     </div>
-                  </div>
-                </details>
-              </div>
-
               <label class="checkbox-row" style="margin-top:12px;">
                 <input type="checkbox" id="new-autostart" checked />
                 <span>Start instance immediately</span>
@@ -2263,7 +2250,28 @@ function renderModal(): void {
       </div>
     `;
 
+    let preferredStart = true;
+    const startNow = document.getElementById("new-autostart") as HTMLInputElement;
+    startNow.addEventListener("change", () => { preferredStart = startNow.checked; });
     const updateSummary = () => {
+      const customRoot = sourceMode === "template" && state.templates.some(t => t.id === chosenTemplateId && t.customDistroFile);
+      const local = layer!.querySelector<HTMLButtonElement>('[data-compute="browser"]');
+      if (local) {
+        local.disabled = customRoot;
+        local.title = customRoot ? "OCI images require server compute" : "";
+      }
+      const full = chosenCompute === "server" && serverRunning() >= limits.maxRunningPerUser;
+      if (startNow.disabled !== full) {
+        startNow.checked = !full && preferredStart;
+        startNow.disabled = full;
+      }
+      const submit = document.getElementById("create-submit") as HTMLButtonElement;
+      if (!submit.disabled) submit.textContent = full ? "Create stopped" : "Create Instance";
+      for (const card of layer!.querySelectorAll(".base-distro-card, .template-pick-card, .runtime-card")) {
+        card.setAttribute("aria-pressed", String(card.classList.contains("selected")));
+      }
+      const desktopOptions = document.getElementById("desktop-options")!;
+      desktopOptions.hidden = !(document.getElementById("new-desktop") as HTMLInputElement).checked;
       const value = (id: string) => (document.getElementById(id) as HTMLInputElement).value;
       const checked = (id: string) => (document.getElementById(id) as HTMLInputElement).checked;
       const policy = value("new-idle-policy");
@@ -2272,11 +2280,14 @@ function renderModal(): void {
       const summary = document.getElementById("new-summary");
       if (summary) summary.textContent = [
         `${value("new-mem")} MiB RAM`, checked("new-net") ? "online" : "offline",
-        checked("new-autostart") ? "start now" : "start later", chosenCompute === "server" ? idle : "browser"
-      ].join(" · ");
+        full ? (customRoot ? "Server full · start later" : "Server full · start later or choose Browser") : checked("new-autostart") ? "start now" : "start later",
+        chosenCompute === "server" ? idle : "browser",
+        chosenCompute === "server" && checked("new-autostart-boot") ? "restart on boot" : ""
+      ].filter(Boolean).join(" · ");
     };
     const form = layer.querySelector("form")!;
     form.addEventListener("input", updateSummary);
+    form.addEventListener("change", updateSummary);
     form.addEventListener("click", () => queueMicrotask(() => { if (form.isConnected) updateSummary(); }));
     updateSummary();
     const syncRuntimeVisibility = () => {
@@ -2299,6 +2310,7 @@ function renderModal(): void {
       layer!.querySelectorAll(".template-pick-card").forEach((c) => c.classList.remove("selected"));
       cardEl?.classList.add("selected");
       syncRuntimeVisibility();
+      (document.getElementById("new-autostart-boot") as HTMLInputElement).checked = false;
       const memSel = document.getElementById("new-mem") as HTMLSelectElement | null;
       if (memSel) {
         const targetMem = memOptions.find((m) => m >= tpl.memoryMiB) ?? memOptions[memOptions.length - 1];
@@ -2350,6 +2362,11 @@ function renderModal(): void {
       if (panelBase) panelBase.style.display = mode === "base" ? "block" : "none";
       if (panelTpl) panelTpl.style.display = mode === "template" ? "block" : "none";
       if (mode === "base") {
+        if (chosenTemplateId) {
+          const startup = document.getElementById("new-startup-cmd") as HTMLTextAreaElement;
+          const previous = state.templates.find(t => t.id === chosenTemplateId);
+          if (startup.value === previous?.startupCommand) startup.value = "";
+        }
         chosenTemplateId = null;
         const diskSel = document.getElementById("new-disk") as HTMLSelectElement | null;
         if (diskSel) {
@@ -2422,29 +2439,7 @@ function renderModal(): void {
       ensureDesktopMem();
     });
 
-    layer.querySelector("#new-preset-bootsh")?.addEventListener("click", () => {
-      (document.getElementById("new-startup-cmd") as HTMLTextAreaElement).value = "sh /work/boot.sh";
-    });
-    layer.querySelector("#new-preset-runner")?.addEventListener("click", () => {
-      (document.getElementById("new-startup-cmd") as HTMLTextAreaElement).value = "cd /work/runner && ./act_runner daemon";
-      (document.getElementById("new-idle-policy") as HTMLSelectElement).value = "keep";
-      (document.getElementById("new-autostart-boot") as HTMLInputElement).checked = true;
-    });
-    layer.querySelector("#new-preset-k3s")?.addEventListener("click", () => {
-      (document.getElementById("new-startup-cmd") as HTMLTextAreaElement).value = K3S_STARTUP_PRESET;
-      (document.getElementById("new-idle-policy") as HTMLSelectElement).value = "keep";
-      const memSel = document.getElementById("new-mem") as HTMLSelectElement | null;
-      if (memSel && Number(memSel.value) < 1024) {
-        const target = memOptions.find((m) => m >= 1024) ?? memOptions[memOptions.length - 1];
-        if (target) memSel.value = String(target);
-      }
-      const cpuSel = document.getElementById("new-cpus") as HTMLSelectElement | null;
-      if (cpuSel && Number(cpuSel.value) < 2) {
-        const target = cpuOptions.find((c) => c >= 2);
-        if (target) cpuSel.value = String(target);
-      }
-    });
-
+    startupPresets("new", memOptions, cpuOptions);
     layer.querySelector("#create-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       if (sourceMode === "template" && !chosenTemplateId) {
@@ -2491,7 +2486,7 @@ function renderModal(): void {
           ? Math.min(1440, parsedIdleTimeout)
           : undefined;
       const autoStartOnBoot = chosenCompute === "server" && (document.getElementById("new-autostart-boot") as HTMLInputElement).checked;
-      const startupCommand = chosenCompute === "server" ? (document.getElementById("new-startup-cmd") as HTMLTextAreaElement).value.trim() : "";
+      const startupCommand = (document.getElementById("new-startup-cmd") as HTMLTextAreaElement).value.trim();
       const autoStart = (document.getElementById("new-autostart") as HTMLInputElement).checked;
       const includeTemplateWork =
         (document.getElementById("new-tpl-include-work") as HTMLInputElement | null)?.checked ?? true;
@@ -2499,7 +2494,7 @@ function renderModal(): void {
       submitBtn.disabled = true;
       submitBtn.textContent = autoStart ? "Creating & booting..." : "Creating...";
       try {
-        const { instance } = await api.createInstance({
+        const { instance, startError } = await api.createInstance({
           name,
           distro: chosenDistro,
           ...(sourceMode === "template" && chosenTemplateId ? { templateId: chosenTemplateId, includeTemplateWork } : {}),
@@ -2530,12 +2525,14 @@ function renderModal(): void {
         });
         state.modal = null;
         renderModal();
-        state.selectedId = instance.id;
+        changeSelection(instance.id);
         localStorage.setItem("kernbox:selectedId", instance.id);
         state.activeTabId = autoStart ? (desktop ? DESKTOP_TAB_ID : chosenCompute === "browser" ? null : "default") : null;
         disposeTerminal();
         await refreshInstances(chosenCompute === "server" && autoStart);
-        if (chosenCompute === "browser" && autoStart) {
+        if (startError) {
+          toast("Created " + instance.name + " · start failed. Retry with Start. " + startError, "error");
+        } else if (chosenCompute === "browser" && autoStart) {
           await handleStart(instance.id);
         } else {
           toast(`Created "${instance.name}"${sourceMode === "template" && chosenTemplateId ? " from template" : ""}`, "success");
@@ -2632,7 +2629,7 @@ function renderModal(): void {
         });
         state.modal = null;
         renderModal();
-        state.selectedId = instance.id;
+        changeSelection(instance.id);
         localStorage.setItem("kernbox:selectedId", instance.id);
         state.activeTabId = null;
         disposeTerminal();
@@ -2645,10 +2642,9 @@ function renderModal(): void {
       }
     });
   } else if (state.modal === "preview" && inst) {
-    const detectedPorts = state.instancePorts;
-    const webPorts = detectedPorts.filter((p) => !classifyGuestPort(p).internal);
-    const internalPorts = detectedPorts.filter((p) => classifyGuestPort(p).internal);
-    const defaultPort = webPorts.length > 0 ? webPorts[0] : detectedPorts.length > 0 ? detectedPorts[0] : 8000;
+    const zeroNet = /zeronet/i.test(inst.name + " " + inst.startupCommand);
+    const suggestedPort = (ports: number[]) => zeroNet ? 43110 : ports.find(p => !classifyGuestPort(p).internal) ?? 8000;
+    const defaultPort = suggestedPort(state.instancePorts);
     const wildcardDomain = state.limits?.previewWildcardDomain || "";
     const maxDomains = state.limits?.maxDomainsPerUser ?? 5;
     const allowPublicDomains = state.limits?.allowPublicDomainRoutes !== false;
@@ -2672,42 +2668,11 @@ function renderModal(): void {
         : "";
     const buildDomainUrl = (host: string) =>
       `${window.location.protocol}//${host}${window.location.port ? `:${window.location.port}` : ""}/`;
+    const privateRoot = (p: number) => state.instanceDomains.find(d => d.port === p && d.access === "private")?.hostname;
+    const requiresRoot = (p: number) => p === 43110 && zeroNet;
     const previewUrlForPort = (p: number) =>
+      requiresRoot(p) && privateRoot(p) ? buildDomainUrl(privateRoot(p)!) :
       wildcardDomain ? buildDomainUrl(`${p}-${inst.id}.${wildcardDomain}`) : `/preview/${encodeURIComponent(inst.id)}/${p}/`;
-
-    const portsStripHtml =
-      inst.status !== "running"
-        ? `<span style="color:var(--text-muted);font-size:12px;">Start the instance to auto-detect listening TCP ports.</span>`
-        : state.portsLoading
-          ? `<span style="color:var(--text-muted);font-size:12px;">Scanning <code>/proc/net/tcp</code>…</span>`
-          : detectedPorts.length === 0
-            ? `<span style="color:var(--text-muted);font-size:12px;">No listening TCP ports detected yet — start a dev server, ZeroNetX, or OpenTerminal inside the VM and click <strong>↻ Scan</strong>.</span>`
-            : webPorts.length === 0
-              ? `<span style="color:var(--text-muted);font-size:12px;">No HTTP/Web UI ports detected yet (only internal daemon ports below). Click <strong>↻ Scan</strong> once your web server starts.</span>`
-              : webPorts
-                  .map((p) => {
-                    const meta = classifyGuestPort(p);
-                    const tag = meta.label ? `<span class="port-chip-tag">· ${escapeHtml(meta.label)}</span>` : "";
-                    return `
-                  <div class="port-chip-group">
-                    <button type="button" class="port-chip-open" data-port-open="${p}" title="${wildcardDomain ? `Open Root-Path Subdomain Preview for port ${p}` : `Open Private Preview for port ${p} (HTTP + WebSocket)`}">🌐 :${p}${tag} ↗</button>
-                    <button type="button" class="port-chip-select" data-port-pick="${p}" title="Select port ${p} below">Use</button>
-                  </div>`;
-                  })
-                  .join("");
-
-    const internalPortsHtml =
-      inst.status === "running" && !state.portsLoading && internalPorts.length > 0
-        ? `<div class="internal-ports-row">
-             <span>Internal daemon/P2P ports (no domain binding needed):</span>
-             ${internalPorts
-               .map((p) => {
-                 const meta = classifyGuestPort(p);
-                 return `<button type="button" class="internal-port-pill" data-port-pick="${p}" title="${escapeHtml(meta.note || "Internal non-HTTP daemon port")} (click only if you specifically want to select :${p})">:${p}${meta.label ? ` ${escapeHtml(meta.label)}` : ""}</button>`;
-               })
-               .join("")}
-           </div>`
-        : "";
 
     const domainsHtml =
       state.instanceDomains.length === 0
@@ -2812,8 +2777,7 @@ function renderModal(): void {
                 <span style="font-size:12px;font-weight:600;color:var(--text-secondary);">🔎 Active Web / HTTP Ports</span>
                 <button type="button" class="btn btn-sm" id="btn-scan-ports" ${inst.status !== "running" || state.portsLoading ? "disabled" : ""}>↻ Scan</button>
               </div>
-              <div class="port-chip-list">${portsStripHtml}</div>
-              ${internalPortsHtml}
+              <div id="port-scan-results"></div>
             </div>
             <form id="preview-form" style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;margin-bottom:14px;">
               <div class="field" style="flex:1;min-width:120px;margin:0;">
@@ -2909,7 +2873,17 @@ function renderModal(): void {
       }
       if (portWarnEl) {
         const meta = p >= 1 && p <= 65535 ? classifyGuestPort(p) : { internal: false };
-        if (meta.internal) {
+        const pathButton = layer!.querySelector<HTMLButtonElement>("#preview-form button[type=submit]");
+        if (pathButton) {
+          pathButton.disabled = inst.status !== "running" || (requiresRoot(p) && !privateRoot(p));
+          pathButton.textContent = requiresRoot(p) ? (privateRoot(p) ? "Open private alias ↗" : "Root domain required") : wildcardDomain ? "Subpath ↗" : "Private Preview ↗";
+        }
+        if (requiresRoot(p)) {
+          portWarnEl.style.display = "block";
+          portWarnEl.textContent = "ZeroNetX uses root paths for its frames and WebSocket. " + (privateRoot(p)
+            ? "Open the private alias " + privateRoot(p) + " or go directly to /Config on a current template. For older templates, open / first." : wildcardDomain ? "Use Subdomain Preview." :
+              "Add a dedicated alias in Cloudron → Location and bind it below to port 43110 with Private access.");
+        } else if (meta.internal) {
           portWarnEl.style.display = "block";
           portWarnEl.textContent = `⚠️ Port :${p} (${meta.label || "Internal"}) is an internal daemon/P2P port — ${meta.note || "you normally don't want to bind this to a web domain."}`;
         } else {
@@ -2920,36 +2894,96 @@ function renderModal(): void {
     };
     previewPortInput?.addEventListener("input", syncSelectedPortUi);
     syncSelectedPortUi();
-    layer.querySelector("#btn-scan-ports")?.addEventListener("click", async () => {
+    // Port discovery must not replace a form the user has already started editing.
+    const results = layer.querySelector<HTMLElement>("#port-scan-results")!;
+    const scan = layer.querySelector<HTMLButtonElement>("#btn-scan-ports")!;
+    let portPicked = false;
+    previewPortInput?.addEventListener("input", () => { portPicked = true; });
+    const renderPorts = () => {
+      const detectedPorts = state.instancePorts;
+      const webPorts = detectedPorts.filter(p => !classifyGuestPort(p).internal);
+      const internalPorts = detectedPorts.filter(p => classifyGuestPort(p).internal);
+      const portsStripHtml =
+        inst.status !== "running"
+          ? `<span style="color:var(--text-muted);font-size:12px;">Start the instance to auto-detect listening TCP ports.</span>`
+          : state.portsLoading
+            ? `<span style="color:var(--text-muted);font-size:12px;">Scanning <code>/proc/net/tcp</code>…</span>`
+            : detectedPorts.length === 0
+              ? `<span style="color:var(--text-muted);font-size:12px;">No listening TCP ports detected yet — start a dev server, ZeroNetX, or OpenTerminal inside the VM and click <strong>↻ Scan</strong>.</span>`
+              : webPorts.length === 0
+                ? `<span style="color:var(--text-muted);font-size:12px;">No HTTP/Web UI ports detected yet (only internal daemon ports below). Click <strong>↻ Scan</strong> once your web server starts.</span>`
+                : webPorts
+                    .map((p) => {
+                      const meta = classifyGuestPort(p);
+                      const tag = meta.label ? `<span class="port-chip-tag">· ${escapeHtml(meta.label)}</span>` : "";
+                      return `
+                    <div class="port-chip-group">
+                      <button type="button" class="port-chip-open" data-port-open="${p}" title="${wildcardDomain ? `Open Root-Path Subdomain Preview for port ${p}` : `Open Private Preview for port ${p} (HTTP + WebSocket)`}">🌐 :${p}${tag} ↗</button>
+                      <button type="button" class="port-chip-select" data-port-pick="${p}" title="Select port ${p} below">Use</button>
+                    </div>`;
+                    })
+                    .join("");
+
+      const internalPortsHtml =
+        inst.status === "running" && !state.portsLoading && internalPorts.length > 0
+          ? `<div class="internal-ports-row">
+               <span>Internal daemon/P2P ports (no domain binding needed):</span>
+               ${internalPorts
+                 .map((p) => {
+                   const meta = classifyGuestPort(p);
+                   return `<button type="button" class="internal-port-pill" data-port-pick="${p}" title="${escapeHtml(meta.note || "Internal non-HTTP daemon port")} (click only if you specifically want to select :${p})">:${p}${meta.label ? ` ${escapeHtml(meta.label)}` : ""}</button>`;
+                 })
+                 .join("")}
+             </div>`
+          : "";
+
+      results.innerHTML = `<div class="port-chip-list">${portsStripHtml}</div>${internalPortsHtml}`;
+      results.querySelectorAll<HTMLButtonElement>("[data-port-open]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const p = Number(btn.dataset.portOpen);
+          if (p >= 1 && p <= 65535) {
+            if (requiresRoot(p) && !wildcardDomain && !privateRoot(p)) {
+              if (!previewPortInput) return;
+              portPicked = true;
+              previewPortInput.value = String(p);
+              syncSelectedPortUi();
+              portWarnEl?.scrollIntoView({block:"center"});
+              return;
+            }
+            window.open(previewUrlForPort(p), "_blank", "noopener");
+          }
+        });
+      });
+      results.querySelectorAll<HTMLButtonElement>("[data-port-pick]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const p = Number(btn.dataset.portPick);
+          if (previewPortInput && p >= 1 && p <= 65535) {
+            portPicked = true;
+            previewPortInput.value = String(p);
+            syncSelectedPortUi();
+            previewPortInput.focus();
+          }
+        });
+      });
+    };
+    const scanPorts = async () => {
+      scan.disabled = true;
       state.portsLoading = true;
-      renderModal();
-      try {
-        state.instancePorts = (await api.listPorts(inst.id, true)).ports;
-      } catch {
-        state.instancePorts = [];
-      } finally {
-        state.portsLoading = false;
-        if (state.modal === "preview") renderModal();
+      renderPorts();
+      const ports = await api.listPorts(inst.id, true).then(r => r.ports, () => [] as number[]);
+      if (!results.isConnected || selectedInstance()?.id !== inst.id) return;
+      state.portsLoading = false;
+      state.instancePorts = ports;
+      scan.disabled = false;
+      renderPorts();
+      if (previewPortInput && !portPicked && document.activeElement !== previewPortInput) {
+        previewPortInput.value = String(suggestedPort(ports));
+        syncSelectedPortUi();
       }
-    });
-    layer.querySelectorAll<HTMLButtonElement>("[data-port-open]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const p = Number(btn.dataset.portOpen);
-        if (p >= 1 && p <= 65535) {
-          window.open(previewUrlForPort(p), "_blank", "noopener");
-        }
-      });
-    });
-    layer.querySelectorAll<HTMLButtonElement>("[data-port-pick]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const p = Number(btn.dataset.portPick);
-        if (previewPortInput && p >= 1 && p <= 65535) {
-          previewPortInput.value = String(p);
-          syncSelectedPortUi();
-          previewPortInput.focus();
-        }
-      });
-    });
+    };
+    scan.addEventListener("click", () => void scanPorts());
+    if (state.portsLoading && inst.status === "running") void scanPorts();
+    else renderPorts();
     layer.querySelector("#btn-wildcard-preview")?.addEventListener("click", () => {
       const port = Number((document.getElementById("preview-port") as HTMLInputElement).value);
       if (wildcardDomain && port >= 1 && port <= 65535) {
@@ -2962,7 +2996,8 @@ function renderModal(): void {
       e.preventDefault();
       const port = Number((document.getElementById("preview-port") as HTMLInputElement).value);
       if (port >= 1 && port <= 65535) {
-        window.open(`/preview/${encodeURIComponent(inst.id)}/${port}/`, "_blank", "noopener");
+        if (requiresRoot(port) && !privateRoot(port)) return;
+        window.open(requiresRoot(port) ? previewUrlForPort(port) : `/preview/${encodeURIComponent(inst.id)}/${port}/`, "_blank", "noopener");
         state.modal = null;
         renderModal();
       }
@@ -3172,8 +3207,8 @@ function renderModal(): void {
               <div class="field" style="margin-bottom:8px;">
                 <label for="edit-swap-mode">Guest Swap (applies on next start)</label>
                 <select id="edit-swap-mode" class="input">
-                  <option value="zram" ${inst.swapMode === "zram" ? "selected" : ""}>zram — Compressed RAM swap (50% of RAM, zero disk I/O)</option>
-                  <option value="zswap" ${inst.swapMode === "zswap" ? "selected" : ""}>zswap — Compressed RAM + /data/swapfile on OS disk (100% of RAM)</option>
+                  <option value="zram" ${inst.swapMode === "zram" ? "selected" : ""}>zram · 50% RAM</option>
+                  <option value="zswap" ${inst.swapMode === "zswap" ? "selected" : ""}>zswap · 100% RAM + disk</option>
                   <option value="off" ${!inst.swapMode || inst.swapMode === "off" ? "selected" : ""}>Off — No swap</option>
                 </select>
               </div>
@@ -3562,28 +3597,7 @@ function renderModal(): void {
         toast(err instanceof Error ? err.message : String(err), "error");
       }
     });
-    layer.querySelector("#edit-preset-bootsh")?.addEventListener("click", () => {
-      (document.getElementById("edit-startup-cmd") as HTMLTextAreaElement).value = "sh /work/boot.sh";
-    });
-    layer.querySelector("#edit-preset-runner")?.addEventListener("click", () => {
-      (document.getElementById("edit-startup-cmd") as HTMLTextAreaElement).value = "cd /work/runner && ./act_runner daemon";
-      (document.getElementById("edit-idle-policy") as HTMLSelectElement).value = "keep";
-      (document.getElementById("edit-autostart-boot") as HTMLInputElement).checked = true;
-    });
-    layer.querySelector("#edit-preset-k3s")?.addEventListener("click", () => {
-      (document.getElementById("edit-startup-cmd") as HTMLTextAreaElement).value = K3S_STARTUP_PRESET;
-      (document.getElementById("edit-idle-policy") as HTMLSelectElement).value = "keep";
-      const memSel = document.getElementById("edit-mem") as HTMLSelectElement | null;
-      if (memSel && Number(memSel.value) < 1024) {
-        const target = memOptions.find((m) => m >= 1024) ?? memOptions[memOptions.length - 1];
-        if (target) memSel.value = String(target);
-      }
-      const cpuSel = document.getElementById("edit-cpus") as HTMLSelectElement | null;
-      if (cpuSel && Number(cpuSel.value) < 2) {
-        const target = cpuOptions.find((c) => c >= 2);
-        if (target) cpuSel.value = String(target);
-      }
-    });
+    startupPresets("edit", memOptions, cpuOptions);
     layer.querySelector("#rename-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
       const name = (document.getElementById("edit-name") as HTMLInputElement).value.trim();
@@ -3765,6 +3779,7 @@ function renderModal(): void {
           btn.textContent = "Resuming...";
         }
         try {
+          disposeDesktop();
           disconnectWs();
           await browserVms.restoreLocalSnapshot(inst);
           state.modal = null;
@@ -3887,6 +3902,7 @@ function renderModal(): void {
           btn.textContent = "Restoring...";
           try {
             disconnectWs();
+            disposeDesktop();
             await api.restoreSnapshot(inst.id, snapId);
             state.modal = null;
             state.activeTabId = inst.desktop ? DESKTOP_TAB_ID : "default";
@@ -3936,10 +3952,11 @@ function renderModal(): void {
             </div>
             <button type="button" class="modal-close-x" id="modal-close-x" aria-label="Close">✕</button>
           </div>
-          <textarea id="inline-file-editor" class="code-editor-area" spellcheck="false" autocapitalize="off" autocorrect="off" autocomplete="off">${escapeHtml(ef.content)}</textarea>
+          <div role="alert" id="editor-error"></div>
+          <textarea id="inline-file-editor" aria-label="File contents" class="code-editor-area" spellcheck="false" autocapitalize="off" autocorrect="off" autocomplete="off">${escapeHtml(ef.content)}</textarea>
           <div class="modal-actions" style="justify-content:space-between;flex-wrap:wrap;">
             <div style="display:flex;gap:6px;">
-              ${!ef.isNew ? `<a class="btn btn-sm" href="${escapeHtml(api.downloadUrl(inst.id, ef.path))}" target="_blank" rel="noopener" style="text-decoration:none;">⬇ Download</a>` : ""}
+              ${!ef.isNew ? `<a class="btn btn-sm" href="${escapeHtml(api.downloadUrl(ef.instanceId, ef.path))}" target="_blank" rel="noopener" style="text-decoration:none;">⬇ Download</a>` : ""}
             </div>
             <div style="display:flex;gap:8px;">
               <button type="button" class="btn" id="modal-cancel">Close</button>
@@ -3970,22 +3987,28 @@ function renderModal(): void {
     };
 
     const doSaveFile = async () => {
-      if (!state.editingFile) return;
+      if (state.editingFile !== ef || ef.saving) return;
+      const error = document.getElementById("editor-error")!;
+      error.textContent = "";
+      const draft = textarea.value;
+      ef.saving = true;
       saveBtn.disabled = true;
       saveBtn.textContent = "Saving...";
       try {
-        const res = await api.writeFileContent(inst.id, state.editingFile.path, textarea.value);
-        state.editingFile.content = textarea.value;
-        state.editingFile.size = res.size;
-        state.editingFile.modifiedAt = res.modifiedAt;
-        state.editingFile.dirty = false;
-        state.editingFile.isNew = false;
+        const res = await api.writeFileContent(ef.instanceId, ef.path, draft, ef.revision);
+        ef.revision = res.revision;
+        ef.size = res.size;
+        ef.modifiedAt = res.modifiedAt;
+        ef.isNew = false;
+        await browserVms.syncWorkToServer(ef.instanceId, true);
+        ef.dirty = textarea.value !== draft;
         updateEditorMeta();
         if (state.filesOpen) void refreshFiles();
-        toast(`Saved /work/${state.editingFile.path}`, "success");
+        toast("Saved /work/" + ef.path + (ef.dirty ? " · newer changes pending" : ""), "success");
       } catch (err) {
-        toast(err instanceof Error ? err.message : String(err), "error");
+        error.textContent = err instanceof Error ? err.message : String(err);
       } finally {
+        ef.saving = false;
         saveBtn.disabled = false;
         saveBtn.textContent = "💾 Save File";
       }
@@ -4012,11 +4035,7 @@ function renderModal(): void {
       }
     });
     saveBtn.addEventListener("click", () => void doSaveFile());
-    const closeEditor = () => {
-      if (state.editingFile?.dirty && !window.confirm("Discard unsaved changes?")) return;
-      state.editingFile = null;
-      closeActiveModal();
-    };
+    const closeEditor = () => closeActiveModal();
     layer.querySelector("#modal-close-x")?.addEventListener("click", closeEditor);
     layer.querySelector("#modal-cancel")?.addEventListener("click", closeEditor);
     window.setTimeout(() => textarea.focus(), 30);
@@ -4244,6 +4263,7 @@ function renderModal(): void {
     });
   } else if (state.modal === "templates") {
     const limits = state.limits;
+    const restoreDraft = captureBuilder(layer);
     const maxTpls = limits?.maxTemplatesPerUser ?? 16;
     const ownedCount = state.templates.filter((t) => t.isOwner).length;
     const activeJob = state.activeBuildJob;
@@ -4537,6 +4557,7 @@ function renderModal(): void {
       }
     });
 
+    restoreDraft();
     let editingTemplateId: string | null = null;
     const bpNameEl = document.getElementById("bp-name") as HTMLInputElement;
     const bpDistroEl = document.getElementById("bp-distro") as HTMLSelectElement;
@@ -4551,7 +4572,26 @@ function renderModal(): void {
     const bpEditLabel = document.getElementById("bp-edit-label") as HTMLElement;
     const bpDetailsEl = document.getElementById("bp-details") as HTMLDetailsElement;
 
+    for (const details of layer.querySelectorAll<HTMLElement>(".blueprint-builder")) {
+      details.addEventListener("input", () => {
+        details.dataset.dirty = "true";
+        details.dataset.version = String(Number(details.dataset.version ?? 0) + 1);
+      });
+    }
+    if (bpDetailsEl.dataset.editing) {
+      editingTemplateId = bpDetailsEl.dataset.editing;
+      bpEditBanner.style.display = "flex";
+      bpEditLabel.textContent = "Rebuild " + bpNameEl.value + " in place";
+      bpSubmitEl.textContent = "Rebuild " + bpNameEl.value;
+    }
+    const confirmUpdate = (id: string, nextRecipe: string, startup: string) => {
+      const current = state.templates.find(t => t.id === id);
+      if (!current || !current.isOwner) return false;
+      return window.confirm("Replace template “" + current.name + "” in place? Future instances will use this version.\n\nCurrent recipe\n" +
+        (current.recipe || "—") + "\nStartup: " + (current.startupCommand || "—") + "\n\nNew recipe\n" + nextRecipe + "\nStartup: " + (startup || "—"));
+    };
     const exitEditMode = () => {
+      delete bpDetailsEl.dataset.editing;
       editingTemplateId = null;
       bpEditBanner.style.display = "none";
       bpNameEl.disabled = false;
@@ -4574,6 +4614,7 @@ function renderModal(): void {
         }
         try {
           const { job } = await api.getTemplateBuild(pollJobId);
+          if (!bpDetailsEl.isConnected || state.modal !== "templates" || state.activeBuildJob?.id !== pollJobId) return;
           state.activeBuildJob = job;
           const curLog = document.getElementById("tpl-build-log");
           if (curLog && job.log !== lastRenderedLog) {
@@ -4595,6 +4636,7 @@ function renderModal(): void {
           if (job.status !== "running") {
             stopTemplateBuildPoll();
             await refreshTemplates();
+            if (!bpDetailsEl.isConnected || state.modal !== "templates") return;
             renderApp(false);
             renderModal();
             if (job.status === "succeeded") {
@@ -4619,6 +4661,7 @@ function renderModal(): void {
     });
 
     layer.querySelector("#tpl-save-current")?.addEventListener("click", () => {
+      if (!canLeaveBuilder()) return;
       stopTemplateBuildPoll();
       state.modal = "save-template";
       renderModal();
@@ -4627,64 +4670,25 @@ function renderModal(): void {
     layer.querySelectorAll<HTMLButtonElement>("[data-bp-preset]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const preset = BLUEPRINT_PRESETS.find((p) => p.id === btn.dataset.bpPreset);
-        if (!preset) return;
+        if (!preset || !canLeaveBuilder("#bp-details")) return;
+        delete bpDetailsEl.dataset.dirty;
         layer!.querySelectorAll(".preset-pill").forEach((b) => b.classList.remove("is-active"));
         btn.classList.add("is-active");
-        const existingSamePreset = !editingTemplateId
-          ? state.templates.find((t) => t.isOwner && t.name === preset.name && t.distro === preset.distro)
-          : undefined;
-        const bpDesktopEl = document.getElementById("bp-desktop") as HTMLInputElement | null;
-        const bpDesktopBackendEl = document.getElementById("bp-desktop-backend") as HTMLSelectElement | null;
-        if (editingTemplateId && bpDistroEl.value === preset.distro) {
-          // Stay in edit mode so clicking a preset pill updates the currently edited template in place
-          bpDescEl.value = preset.description;
-          bpRecipeEl.value = preset.recipe;
-          bpStartupEl.value = preset.startupCommand || "";
-          if (bpDesktopEl) bpDesktopEl.checked = Boolean(preset.desktop);
-          if (bpDesktopBackendEl) bpDesktopBackendEl.value = preset.desktopBackend === "wayland" ? "wayland" : "fbdev";
-          if (preset.diskSizeGiB) {
-            const targetDisk = bpDiskOptions.find((g) => g >= preset.diskSizeGiB!) ?? bpDiskOptions[bpDiskOptions.length - 1];
-            if (targetDisk) bpDiskEl.value = String(targetDisk);
-          }
-          bpEditLabel.textContent = `✎ Loaded latest "${preset.label}" recipe into "${bpNameEl.value}" — submitting will rebuild in place`;
-          toast(`Loaded latest "${preset.label}" recipe into "${bpNameEl.value}"`, "info");
-        } else if (existingSamePreset) {
-          // Prevent creating duplicate templates with the same preset name: switch to in-place update mode
-          editingTemplateId = existingSamePreset.id;
-          bpNameEl.value = existingSamePreset.name;
-          bpNameEl.disabled = true;
-          bpDistroEl.value = existingSamePreset.distro;
-          bpDistroEl.disabled = true;
-          const tplDisk = existingSamePreset.diskSizeGiB ?? preset.diskSizeGiB ?? bpDefaultDisk;
-          const targetDisk = bpDiskOptions.find((g) => g >= tplDisk) ?? bpDiskOptions[bpDiskOptions.length - 1];
-          if (targetDisk) bpDiskEl.value = String(targetDisk);
-          bpDescEl.value = preset.description;
-          bpRecipeEl.value = preset.recipe;
-          bpStartupEl.value = preset.startupCommand || "";
-          if (bpDesktopEl) bpDesktopEl.checked = Boolean(preset.desktop ?? existingSamePreset.desktop);
-          if (bpDesktopBackendEl) {
-            bpDesktopBackendEl.value =
-              (preset.desktopBackend ?? existingSamePreset.desktopBackend) === "wayland" ? "wayland" : "fbdev";
-          }
-          bpKeepAliveEl.checked = existingSamePreset.keepAlive;
-          bpSharedEl.checked = existingSamePreset.shared;
-          bpEditLabel.textContent = `↻ Updating existing "${existingSamePreset.name}" with latest preset — submitting will rebuild in place`;
-          bpEditBanner.style.display = "flex";
-          bpSubmitEl.textContent = `↻ Update & Rebuild "${existingSamePreset.name}"`;
-        } else {
-          exitEditMode();
-          bpNameEl.value = preset.name;
-          bpDistroEl.value = preset.distro;
-          if (preset.diskSizeGiB) {
-            const targetDisk = bpDiskOptions.find((g) => g >= preset.diskSizeGiB!) ?? bpDiskOptions[bpDiskOptions.length - 1];
-            if (targetDisk) bpDiskEl.value = String(targetDisk);
-          }
-          bpDescEl.value = preset.description;
-          bpRecipeEl.value = preset.recipe;
-          bpStartupEl.value = preset.startupCommand || "";
-          if (bpDesktopEl) bpDesktopEl.checked = Boolean(preset.desktop);
-          if (bpDesktopBackendEl) bpDesktopBackendEl.value = preset.desktopBackend === "wayland" ? "wayland" : "fbdev";
-        }
+        exitEditMode();
+        let name = preset.name;
+        let suffix = 1;
+        while (state.templates.some(t => t.name === name)) name = preset.name.slice(0, 38) + "-copy-" + suffix++;
+        bpNameEl.value = name;
+        bpDistroEl.value = preset.distro;
+        bpDiskEl.value = String(bpDiskOptions.find(g => g >= (preset.diskSizeGiB ?? bpDefaultDisk)) ?? bpDiskOptions.at(-1));
+        bpDescEl.value = preset.description;
+        bpRecipeEl.value = preset.recipe;
+        bpStartupEl.value = preset.startupCommand || "";
+        (document.getElementById("bp-desktop") as HTMLInputElement).checked = Boolean(preset.desktop);
+        (document.getElementById("bp-desktop-backend") as HTMLSelectElement).value = preset.desktopBackend ?? "fbdev";
+        bpKeepAliveEl.checked = false;
+        bpSharedEl.checked = false;
+        if (name !== preset.name) toast("Creating a private copy. Use Update Preset on the existing template to replace it.", "info");
       });
     });
 
@@ -4723,6 +4727,10 @@ function renderModal(): void {
           ...(password ? { password } : {})
         });
         state.activeBuildJob = job;
+        if (!submitBtn.isConnected) return;
+        const details = submitBtn.closest("details")!;
+        delete details.dataset.dirty;
+        (details.querySelector("#oci-pass") as HTMLInputElement).value = "";
         renderApp(false);
         renderModal();
       } catch (err) {
@@ -4737,14 +4745,12 @@ function renderModal(): void {
         const id = btn.dataset.tplUpdatePreset!;
         const presetId = btn.dataset.presetId!;
         const preset = BLUEPRINT_PRESETS.find((p) => p.id === presetId);
-        if (!preset) return;
+        if (!preset || !confirmUpdate(id, preset.recipe, preset.startupCommand ?? "")) return;
         btn.disabled = true;
         try {
-          await api.updateTemplate(id, {
-            description: preset.description,
-            startupCommand: preset.startupCommand || ""
-          });
           const { job } = await api.rebuildTemplate(id, {
+            description: preset.description,
+            startupCommand: preset.startupCommand || "",
             recipe: preset.recipe,
             desktop: preset.desktop,
             desktopBackend: preset.desktopBackend
@@ -4763,6 +4769,9 @@ function renderModal(): void {
       btn.addEventListener("click", () => {
         const tpl = state.templates.find((t) => t.id === btn.dataset.tplEdit);
         if (!tpl) return;
+        if (!canLeaveBuilder("#bp-details")) return;
+        delete bpDetailsEl.dataset.dirty;
+        bpDetailsEl.dataset.editing = tpl.id;
         editingTemplateId = tpl.id;
         layer!.querySelectorAll(".preset-pill").forEach((b) => b.classList.remove("is-active"));
         bpNameEl.value = tpl.name;
@@ -4802,12 +4811,14 @@ function renderModal(): void {
         "fbdev") as DesktopBackend;
       const keepAlive = bpKeepAliveEl.checked;
       const shared = bpSharedEl.checked;
+      if (editingTemplateId && !confirmUpdate(editingTemplateId, recipe, startupCommand)) return;
+      const submittedVersion = bpDetailsEl.dataset.version;
       bpSubmitEl.disabled = true;
       bpSubmitEl.textContent = editingTemplateId ? "Rebuilding VM..." : "Starting build VM...";
       try {
         if (editingTemplateId) {
-          await api.updateTemplate(editingTemplateId, { description, startupCommand, keepAlive, shared });
           const { job } = await api.rebuildTemplate(editingTemplateId, {
+            description, startupCommand, keepAlive, shared,
             recipe,
             diskSizeGiB,
             desktop,
@@ -4829,6 +4840,12 @@ function renderModal(): void {
           });
           state.activeBuildJob = job;
         }
+        if (!bpDetailsEl.isConnected) return;
+        if (bpDetailsEl.dataset.version === submittedVersion) {
+          delete bpDetailsEl.dataset.dirty;
+          exitEditMode();
+          (bpDetailsEl.querySelector("form") as HTMLFormElement).reset();
+        }
         renderApp(false);
         renderModal();
       } catch (err) {
@@ -4840,6 +4857,7 @@ function renderModal(): void {
 
     layer.querySelectorAll<HTMLButtonElement>("[data-tpl-use]").forEach((btn) => {
       btn.addEventListener("click", () => {
+        if (!canLeaveBuilder()) return;
         stopTemplateBuildPoll();
         state.createFromTemplateId = btn.dataset.tplUse || null;
         state.modal = "create";
@@ -4850,6 +4868,8 @@ function renderModal(): void {
     layer.querySelectorAll<HTMLButtonElement>("[data-tpl-rebuild]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const id = btn.dataset.tplRebuild!;
+        const tpl = state.templates.find(t => t.id === id);
+        if (!tpl || !confirmUpdate(id, tpl.recipe ?? "", tpl.startupCommand ?? "")) return;
         btn.disabled = true;
         try {
           const { job } = await api.rebuildTemplate(id);
@@ -5625,16 +5645,6 @@ function renderModal(): void {
       }
       state.modal = "preview";
       renderModal();
-      if (inst.status === "running") {
-        try {
-          state.instancePorts = (await api.listPorts(inst.id, true)).ports;
-        } catch {
-          state.instancePorts = [];
-        } finally {
-          state.portsLoading = false;
-          if (state.modal === "preview") renderModal();
-        }
-      }
     });
     layer.querySelector("#ma-export")?.addEventListener("click", () => {
       closeSheet();
@@ -5955,7 +5965,7 @@ function ensureWorkspaceShell(): void {
         <div class="main-body">
           <div class="terminal-stage" id="terminal-stage">
             <div id="search-bar" class="search-bar" style="display:none;">
-              <input id="search-input" class="input" type="text" placeholder="Search terminal..." />
+              <input id="search-input" aria-label="Search terminal" class="input" type="text" placeholder="Search terminal..." />
               <button class="btn btn-sm" id="search-prev" title="Previous match (Shift+Enter)" aria-label="Previous match">↑</button>
               <button class="btn btn-sm" id="search-next" title="Next match (Enter)" aria-label="Next match">↓</button>
               <button class="btn-ghost btn-sm" id="search-close" title="Close search (Esc)" aria-label="Close search">✕</button>
@@ -6182,9 +6192,10 @@ function renderApp(connectIfRunning: boolean): void {
   // Quota counter
   const quotaEl = document.getElementById("instance-quota")!;
   const effectiveInstances = state.instances.map(effectiveInstance);
-  const runningCount = effectiveInstances.filter((i) => i.status === "running" || i.status === "starting").length;
+  const runningCount = serverRunning();
+  const localCount = effectiveInstances.filter(i => i.computeMode === "browser" && ["running","starting"].includes(i.status)).length;
   quotaEl.textContent = state.limits
-    ? `${state.instances.length}/${state.limits.maxInstancesPerUser} · ${runningCount} on`
+    ? `${state.instances.length}/${state.limits.maxInstancesPerUser} · ${runningCount}/${state.limits.maxRunningPerUser} server${localCount ? " · " + localCount + " local" : ""}`
     : `${state.instances.length}`;
 
   // Show sort selector at 2+ instances and quick search filter at 3+ instances
@@ -6533,11 +6544,14 @@ function renderApp(connectIfRunning: boolean): void {
           inst.computeMode !== "browser" && isRunning && inst.listeningPorts && inst.listeningPorts.length > 0
             ? (() => {
                 const webOnly = inst.listeningPorts.filter((p) => !classifyGuestPort(p).internal);
-                const visible = (webOnly.length > 0 ? webOnly : inst.listeningPorts).slice(0, 2);
+                const zeroNet = /zeronet/i.test(inst.name + " " + inst.startupCommand);
+                const visible = zeroNet && webOnly.includes(43110) ? [43110] : webOnly.slice(0, 2);
                 return visible
                   .map((p) => {
                     const wc = state.limits?.previewWildcardDomain || "";
                     const meta = classifyGuestPort(p);
+                    if (!wc && p === 43110 && zeroNet)
+                      return '<button class="flag-chip accent" id="chip-root-preview" title="Open private root domain settings">:43110 · Domain</button>';
                     const href = wc
                       ? `${window.location.protocol}//${p}-${inst.id}.${wc}${window.location.port ? `:${window.location.port}` : ""}/`
                       : `/preview/${encodeURIComponent(inst.id)}/${p}/`;
@@ -6582,7 +6596,7 @@ function renderApp(connectIfRunning: boolean): void {
       }
       ${
         inst.computeMode === "browser" && isRunning
-          ? `<button class="btn btn-sm" id="act-sync-work" title="Sync browser /work files to server storage">⇅ Sync</button>`
+          ? `<button class="btn btn-sm" id="act-sync-work" title="Sync /work between browser and Cloudron">⇅ Sync</button>`
           : ""
       }
       ${
@@ -6675,9 +6689,10 @@ function renderApp(connectIfRunning: boolean): void {
   });
   document.getElementById("act-sync-work")?.addEventListener("click", async () => {
     try {
-      const count = await browserVms.syncWorkToServer(inst.id);
+      await browserVms.syncWorkToServer(inst.id, true);
       if (state.filesOpen) void refreshFiles();
-      toast(`Synced ${count} file(s) from browser /work to Cloudron`, "success");
+      const rec = browserVms.getRecord(inst.id);
+      toast(rec?.workNotice ?? (rec?.workDirty ? "New guest changes pending" : "/work synced · Browser ↔ Cloudron"), rec?.workNotice ? "info" : "success");
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err), "error");
     }
@@ -6738,18 +6753,9 @@ function renderApp(connectIfRunning: boolean): void {
     }
     state.modal = "preview";
     renderModal();
-    if (inst.status === "running") {
-      try {
-        state.instancePorts = (await api.listPorts(inst.id, true)).ports;
-      } catch {
-        state.instancePorts = [];
-      } finally {
-        state.portsLoading = false;
-        if (state.modal === "preview") renderModal();
-      }
-    }
   };
   document.getElementById("act-preview")?.addEventListener("click", () => void openPreviewModal());
+  document.getElementById("chip-root-preview")?.addEventListener("click", () => void openPreviewModal());
   document.getElementById("chip-domains")?.addEventListener("click", () => void openPreviewModal());
   document.getElementById("chip-shares")?.addEventListener("click", () => void openPreviewModal());
   document.getElementById("dm-settings")?.addEventListener("click", () => {
@@ -6793,11 +6799,13 @@ function renderApp(connectIfRunning: boolean): void {
   const desktopHostEl = document.getElementById("desktop-host")!;
 
   // Terminal & Desktop tabs bar
+  // Do not recreate a disposed terminal while an asynchronous shutdown is in flight.
+  if (isRunning && ["stop", "restart", "hibernate"].some(action => state.busyAction === action + ":" + inst.id)) return;
   if (isRunning) {
     tabbarEl.style.display = "flex";
     const isDesktopActive = inst.desktop && state.activeTabId === DESKTOP_TAB_ID;
     const desktopTabHtml = inst.desktop
-      ? `<div class="term-tab desktop-tab ${isDesktopActive ? "active" : ""}" data-tab-id="${DESKTOP_TAB_ID}" title="Graphical Linux Desktop (/dev/fb0)">
+      ? `<div class="term-tab desktop-tab ${isDesktopActive ? "active" : ""}" data-tab-id="${DESKTOP_TAB_ID}" title="Graphical Linux Desktop (${inst.desktopBackend === "wayland" ? "Wayland" : "/dev/fb0"})">
            ${inst.displayActive ? `<span class="desktop-live-dot"></span>` : ""}
            <span>🖥️ Desktop</span>
          </div>`
@@ -6822,19 +6830,19 @@ function renderApp(connectIfRunning: boolean): void {
           ${desktopTabHtml}
           ${tabsHtml}
         </div>
-        <button class="btn-ghost btn-sm tabbar-add-btn" id="btn-add-tab" title="New shell tab">+<span class="tabbar-add-label"> Shell</span></button>
+        <button class="btn-ghost btn-sm tabbar-add-btn" id="btn-add-tab" aria-label="New shell tab" title="New shell tab">+<span class="tabbar-add-label"> Shell</span></button>
       </div>
       <div class="tabbar-tools">
         ${
           !isDesktopActive
-            ? `<button class="btn-ghost btn-sm" id="btn-keybar-toggle" title="Toggle extra keys bar">⌨</button>
+            ? `<button class="btn-ghost btn-sm" id="btn-keybar-toggle" aria-label="Toggle extra keys" title="Toggle extra keys bar">⌨</button>
                <button class="btn-ghost btn-sm" id="btn-search-toggle" title="Find in terminal">Find</button>
                <button class="btn-ghost btn-sm" id="btn-font-dec" title="Smaller font (${state.fontSize}px)">A-</button>
                <button class="btn-ghost btn-sm" id="btn-font-inc" title="Larger font (${state.fontSize}px)">A+</button>
-               <button class="btn-ghost btn-sm" id="btn-reconnect" title="Reconnect terminal">↻</button>`
+               <button class="btn-ghost btn-sm" id="btn-reconnect" aria-label="Reconnect shell" title="Reconnect terminal">↻</button>`
             : ""
         }
-        <span id="conn-pill" class="conn-pill ${inst.computeMode === "browser" ? "connected" : state.connState}">${inst.computeMode === "browser" ? "local" : state.connState}</span>
+        ${isDesktopActive ? "" : `<span id="conn-pill" class="conn-pill ${inst.computeMode === "browser" ? "connected" : state.connState}">${inst.computeMode === "browser" ? "local" : "Shell · " + state.connState}</span>`}
       </div>
     `;
 
@@ -6874,6 +6882,7 @@ function renderApp(connectIfRunning: boolean): void {
       state.searchOpen = !state.searchOpen;
       const bar = document.getElementById("search-bar")!;
       bar.style.display = state.searchOpen ? "flex" : "none";
+      requestAnimationFrame(() => fitAddon?.fit());
       if (state.searchOpen) {
         (document.getElementById("search-input") as HTMLInputElement).focus();
       } else {
@@ -6883,6 +6892,7 @@ function renderApp(connectIfRunning: boolean): void {
 
     overlayEl.innerHTML = "";
     if (isDesktopActive) {
+      if (activeWs || activeLocalUnsub) disconnectWs(false);
       xtermHostEl.style.display = "none";
       document.getElementById("term-keybar")?.classList.remove("visible");
       document.getElementById("search-bar")!.style.display = "none";
@@ -6896,7 +6906,8 @@ function renderApp(connectIfRunning: boolean): void {
       }
     } else {
       desktopCtrl?.unmount();
-      waylandCtrl?.unmount();
+      // The compositor owns the running guest apps. Keep it connected across shell tabs.
+      if (!inst.desktop || inst.desktopBackend !== "wayland") waylandCtrl?.unmount();
       desktopHostEl.classList.remove("visible");
       xtermHostEl.style.display = "block";
       document.getElementById("term-keybar")?.classList.toggle("visible", state.keybarVisible);
@@ -7061,7 +7072,7 @@ async function bootstrapAuthenticated(): Promise<void> {
     state.unkernelVersion = me.unkernelVersion;
     browserVms.setUnkernelVersion(me.unkernelVersion);
   }
-  await Promise.all([refreshInstances(true), refreshTemplates(), pollGuestNotifications()]);
+  await Promise.all([refreshInstances(true, true), refreshTemplates(), pollGuestNotifications()]);
   if (state.filesOpen) void refreshFiles();
 
   if (pollTimer) window.clearInterval(pollTimer);
@@ -7141,8 +7152,13 @@ function setupMobileViewportAndPwa(): void {
 async function init(): Promise<void> {
   setupMobileViewportAndPwa();
   setupHoverTooltips();
+  window.addEventListener("focus", async () => {
+    if (!state.auth?.authenticated) return;
+    await refreshTemplates();
+    renderApp(false);
+  });
   window.addEventListener("beforeunload", (e) => {
-    if (browserVms.hasActiveOrDirtyVms()) {
+    if (document.querySelector(".blueprint-builder[data-dirty]") || state.editingFile?.dirty || browserVms.hasActiveOrDirtyVms()) {
       browserVms.flushAllDirtyWorkBestEffort();
       e.preventDefault();
       e.returnValue = "";
@@ -7176,14 +7192,24 @@ async function init(): Promise<void> {
       setSidebarOpen(false);
     }
   });
-  try {
-    await bootstrapAuthenticated();
-  } catch (err) {
-    rootEl.innerHTML = `<div class="login-shell"><div class="login-card">
-      <h3>Failed to reach Kernbox server</h3>
-      <p style="color:var(--text-secondary);">${escapeHtml(err instanceof Error ? err.message : String(err))}</p>
-    </div></div>`;
-  }
+  const connect = async () => {
+    try {
+      await bootstrapAuthenticated();
+    } catch (err) {
+      rootEl.innerHTML = `<div class="login-shell"><div class="login-card">
+        <h3>Waiting for Kernbox</h3>
+        <p role="status"></p>
+        <button type="button" class="btn" id="retry-connect">Retry now</button>
+      </div></div>`;
+      rootEl.querySelector("p")!.textContent = (err instanceof Error ? err.message : String(err)) + " Retrying in 5 seconds.";
+      const timer = window.setTimeout(connect, 5000);
+      rootEl.querySelector("#retry-connect")!.addEventListener("click", () => {
+        window.clearTimeout(timer);
+        void connect();
+      }, { once: true });
+    }
+  };
+  await connect();
 }
 
 void init();

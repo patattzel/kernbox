@@ -1,3 +1,5 @@
+import { FrameAssets } from "./frame-assets.js";
+import { changeWorkFile, fileRevision, WorkConflict } from "./work-files.js";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -274,6 +276,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
   };
 
   // Single-use short-lived tickets for primary -> custom-domain auth handoff (jti -> expiresAtMs)
+  const frameAssets = new FrameAssets();
   const MAX_PENDING_DOMAIN_TICKETS = 2048;
   const pendingDomainTickets = new Map<string, number>();
   const pruneExpiredDomainTickets = () => {
@@ -379,6 +382,10 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
 
     const domCookieName = domainAuthCookieName(isHttpsPrimary);
+    const frameScope = target.access === "private" && target.kind === "explicit" && target.port === 43110
+      ? JSON.stringify([hostname, target.scopeKey, target.userId, target.instanceId, target.port])
+      : undefined;
+    let assetPath: string | null = null;
 
     // One-time auth ticket redemption endpoint on the custom domain itself
     if (req.path === "/__kernbox_auth" && req.method.toUpperCase() === "GET") {
@@ -416,6 +423,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     if (req.path === "/__kernbox_logout" && (req.method.toUpperCase() === "GET" || req.method.toUpperCase() === "POST")) {
       res.setHeader("Cache-Control", "no-store");
       res.setHeader("Referrer-Policy", "no-referrer");
+      if (frameScope) frameAssets.revoke(frameScope);
       res.append("Set-Cookie", `${domCookieName}=; ${domainAuthCookieAttrs(0)}`);
       res.redirect(302, `${config.appOrigin}/`);
       return;
@@ -433,7 +441,10 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         verified.r === target.scopeKey &&
         (target.kind === "explicit" ? verified.u === target.userId : true);
 
-      if (!cookieValid) {
+      if (frameScope && req.method === "GET" && req.headers["sec-fetch-mode"] === "no-cors") {
+        assetPath = frameAssets.take(frameScope, req.originalUrl, String(req.headers["sec-fetch-dest"] || ""));
+      }
+      if (!cookieValid && !assetPath) {
         res.setHeader("Cache-Control", "no-store");
         res.setHeader("X-Robots-Tag", "noindex, nofollow");
         const accept = typeof req.headers.accept === "string" ? req.headers.accept : "";
@@ -448,7 +459,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         return;
       }
 
-      resolvedUserId = verified.u;
+      if (cookieValid) resolvedUserId = verified.u;
 
       // CSRF protection on mutating requests for private custom domains
       const method = req.method.toUpperCase();
@@ -484,6 +495,8 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       port: target.port,
       hostname,
       isPrivate: target.access === "private",
+      frameScope,
+      assetPath,
       preserveHost: target.preserveHost
     });
   });
@@ -700,6 +713,12 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
 
     const dest = `${primaryOriginUrl.protocol}//${targetHostname}${portSuffix}/__kernbox_auth?ticket=${encodeURIComponent(ticket)}&next=${encodeURIComponent(safeNext)}`;
     res.redirect(302, dest);
+  });
+
+  // Session-specific responses must never outlive a deployment or account switch.
+  app.use(["/auth", "/api"], (_req, res, next) => {
+    res.setHeader("Cache-Control", "private, no-store");
+    next();
   });
 
   // Auth routes
@@ -1245,6 +1264,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       const netbirdSetupKey = typeof req.body?.netbirdSetupKey === "string" ? req.body.netbirdSetupKey : undefined;
 
       let instance = await vmManager.createInstance({
+        autoStart: req.body?.autoStart === true,
         userId: req.user!.id,
         name,
         distro,
@@ -1280,11 +1300,16 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         netbirdSetupKey
       });
       if (req.body?.autoStart === true && instance.computeMode === "server") {
-        instance = await vmManager.startInstance(req.user!.id, instance.id);
+        try {
+          instance = await vmManager.startInstance(req.user!.id, instance.id);
+        } catch (err) {
+          res.status(201).json({ instance, startError: errorMessage(err) });
+          return;
+        }
       }
       res.status(201).json({ instance });
     } catch (err) {
-      res.status(400).json({ error: errorMessage(err) });
+      res.status(errorMessage(err).includes("limit reached") ? 429 : 400).json({ error: errorMessage(err) });
     }
   });
 
@@ -2268,6 +2293,14 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     res.json({ ok: true });
   });
 
+  function workFailure(res: express.Response, err: unknown) {
+    const code = (err as NodeJS.ErrnoException)?.code;
+    const missing = code === "ENOENT";
+    const message = missing ? "File or folder no longer available. Refresh /work and try again."
+      : code ? "Could not access the workspace file. Check its name and permissions." : errorMessage(err);
+    res.status(err instanceof WorkConflict ? 409 : missing ? 404 : 400).json({error: message});
+  }
+
   // Workspace (/work) file browser API — backed directly in Cloudron /app/data
   api.get("/instances/:id/files", async (req: AuthenticatedRequest, res) => {
     const id = paramStr(req.params.id);
@@ -2285,7 +2318,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       const files = await storage.listWorkFiles(req.user!.id, id, relPath);
       res.json({ path: relPath, files });
     } catch (err) {
-      res.status(400).json({ error: errorMessage(err) });
+      workFailure(res, err);
     }
   });
 
@@ -2318,7 +2351,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       res.setHeader("Content-Type", "application/octet-stream");
       fs.createReadStream(absPath).pipe(res);
     } catch (err) {
-      res.status(400).json({ error: errorMessage(err) });
+      workFailure(res, err);
     }
   });
 
@@ -2362,11 +2395,12 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       res.json({
         path: relPath,
         content: raw.toString("utf8"),
+        revision: fileRevision(raw),
         size: raw.byteLength,
         modifiedAt: st.mtime.toISOString()
       });
     } catch (err) {
-      res.status(400).json({ error: errorMessage(err) });
+      workFailure(res, err);
     }
   });
 
@@ -2394,42 +2428,12 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
     try {
       const absPath = await storage.resolveSafeWorkPath(req.user!.id, id, relPath, { allowMissing: true });
-      const parentDir = path.dirname(absPath);
-      await fsp.mkdir(parentDir, { recursive: true });
-      let fileMode = 0o644;
-      const existingStat = await fsp.lstat(absPath).catch(() => null);
-      if (existingStat) {
-        if (existingStat.isSymbolicLink()) {
-          throw new Error("Refusing to overwrite symbolic link");
-        }
-        if (!existingStat.isFile()) {
-          throw new Error("Target path is not a regular file");
-        }
-        fileMode = existingStat.mode & 0o777;
-      }
-      const tmpPath = path.join(parentDir, `.kernbox-edit-${crypto.randomBytes(6).toString("hex")}.tmp`);
-      const flags = fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY | (fs.constants.O_NOFOLLOW ?? 0);
-      const fh = await fsp.open(tmpPath, flags, fileMode);
-      try {
-        await fh.writeFile(content, "utf8");
-        await fh.chmod(fileMode);
-      } catch (writeErr) {
-        await fh.close().catch(() => {});
-        await fsp.rm(tmpPath, { force: true }).catch(() => {});
-        throw writeErr;
-      }
-      await fh.close();
-      try {
-        // POSIX rename atomically replaces the directory entry without ever following a symlink at absPath
-        await fsp.rename(tmpPath, absPath);
-      } catch (renameErr) {
-        await fsp.rm(tmpPath, { force: true }).catch(() => {});
-        throw renameErr;
-      }
+      const data = Buffer.from(content);
+      await changeWorkFile(absPath, data, req.get("X-Work-Revision"));
       const st = await fsp.lstat(absPath);
-      res.json({ ok: true, path: relPath, size: bytes, modifiedAt: st.mtime.toISOString() });
+      res.json({ ok: true, path: relPath, size: bytes, revision: fileRevision(data), modifiedAt: st.mtime.toISOString() });
     } catch (err) {
-      res.status(400).json({ error: errorMessage(err) });
+      workFailure(res, err);
     }
   });
 
@@ -2457,10 +2461,10 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         const absPath = await storage.resolveSafeWorkPath(req.user!.id, id, relPath, { allowMissing: true });
         await fsp.mkdir(path.dirname(absPath), { recursive: true });
         const body = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
-        await fsp.writeFile(absPath, body);
+        await changeWorkFile(absPath, body, req.get("X-Work-Revision"));
         res.status(201).json({ ok: true, path: relPath, size: body.byteLength });
       } catch (err) {
-        res.status(400).json({ error: errorMessage(err) });
+        workFailure(res, err);
       }
     }
   );
@@ -2486,7 +2490,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       await fsp.mkdir(absPath, { recursive: true });
       res.status(201).json({ ok: true, path: relPath });
     } catch (err) {
-      res.status(400).json({ error: errorMessage(err) });
+      workFailure(res, err);
     }
   });
 
@@ -2507,11 +2511,15 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       return;
     }
     try {
-      const absPath = await storage.resolveSafeWorkPath(req.user!.id, id, relPath, { allowSymlinkLeaf: true });
-      await fsp.rm(absPath, { recursive: true, force: true });
+      const expected = req.get("X-Work-Revision");
+      const absPath = await storage.resolveSafeWorkPath(req.user!.id, id, relPath, {
+        allowSymlinkLeaf: true, allowMissing: expected !== undefined
+      });
+      if (expected !== undefined) await changeWorkFile(absPath, null, expected);
+      else await fsp.rm(absPath, { recursive: true, force: true });
       res.json({ ok: true });
     } catch (err) {
-      res.status(400).json({ error: errorMessage(err) });
+      workFailure(res, err);
     }
   });
 
@@ -2773,11 +2781,16 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       port: number;
       hostname: string;
       isPrivate: boolean;
+      frameScope?: string;
+      assetPath: string | null;
       preserveHost: boolean;
     }
   ) => {
     try {
-      const subPath = req.originalUrl || "/";
+      const subPath = opts.assetPath || req.originalUrl || "/";
+      const framePage = opts.frameScope && !opts.assetPath && req.method === "GET" &&
+        req.headers["sec-fetch-dest"] === "iframe" && req.headers["sec-fetch-site"] === "same-origin" &&
+        typeof req.query.wrapper_nonce === "string";
       const forwardHeaders = new Headers();
       for (const [k, v] of Object.entries(req.headers)) {
         const lower = k.toLowerCase();
@@ -2800,6 +2813,11 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         if (typeof val === "string" && !/[\r\n\0]/.test(k) && !/[\r\n\0]/.test(val)) {
           forwardHeaders.set(k, val);
         }
+      }
+      if (framePage) {
+        forwardHeaders.set("accept-encoding", "identity");
+        forwardHeaders.delete("if-none-match");
+        forwardHeaders.delete("if-modified-since");
       }
       // Forward guest app's own cookies while stripping Kernbox session/domain-auth cookies
       const guestCookies = filterGuestCookieHeader(req.headers.cookie);
@@ -2898,6 +2916,31 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         if (sanitized) {
           res.append("Set-Cookie", sanitized);
         }
+      }
+
+      if (opts.assetPath || framePage) res.setHeader("Cache-Control", "private, no-store");
+      if (framePage && opts.frameScope && guestRes.status === 200 && guestContentType.startsWith("text/html") &&
+          !guestRes.headers.has("content-encoding") && guestRes.body) {
+        // Only buffer small wrapper documents. Stream larger responses unchanged.
+        const reader = guestRes.body.getReader();
+        const chunks: Uint8Array[] = [];
+        let bytes = 0;
+        while (bytes <= 512 * 1024) {
+          const chunk = await reader.read();
+          if (chunk.done) {
+            const page = new URL("https://" + opts.hostname + subPath);
+            if (!isHttpsPrimary) page.protocol = "http:";
+            const html = frameAssets.rewrite(Buffer.concat(chunks).toString("utf8"), page, opts.frameScope);
+            res.removeHeader("ETag");
+            res.removeHeader("Content-Length");
+            res.end(html);
+            return;
+          }
+          bytes += chunk.value.length;
+          chunks.push(chunk.value);
+        }
+        reader.releaseLock();
+        for (const chunk of chunks) res.write(chunk);
       }
 
       // Stream guest response directly to prevent heap OOM on large ZeroNet / media downloads
@@ -3321,6 +3364,11 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         res.sendFile(`${basePath}.gz`);
         return;
       }
+      next();
+    });
+    app.get("/", (_req, res, next) => {
+      res.setHeader("X-Kernbox-Shell", "1");
+      res.setHeader("Cache-Control", "no-cache");
       next();
     });
     app.use(express.static(config.webDistDir, { index: "index.html" }));

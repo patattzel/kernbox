@@ -1,3 +1,4 @@
+import { FrameAssets } from "../src/server/frame-assets.js";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -925,6 +926,29 @@ describe("Custom Domain & Wildcard Subdomain End-to-End Integration & Security",
     }
   });
 
+  it("limits sandbox resources to one local static reference and expires unused requests", () => {
+    let time = 0;
+    const assets = new FrameAssets(() => time);
+    const page = new URL("https://sec.example.com/Config/uimedia/plugins/uiconfig/config.html");
+    const get = () => {
+      const html = assets.rewrite('<script src="js/all.js?rev=1&amp;lang=en"></script><img src="https://external.example/img.png"><script src="/api/x.js"></script>', page, "scope");
+      assert.equal(html.match(/__kbx_asset=/g)?.length, 1);
+      return html.split('"')[1].replaceAll("&amp;", "&").slice(page.origin.length);
+    };
+    const path = get();
+    assert.equal(assets.take("other", path, "script"), null);
+    assert.equal(assets.take("scope", path.replace("all.js", "other.js"), "script"), null);
+    assert.equal(assets.take("scope", path, "image"), null);
+    assert.equal(assets.take("scope", path, "script"), "/Config/uimedia/plugins/uiconfig/js/all.js?rev=1&lang=en");
+    assert.equal(assets.take("scope", path, "script"), null);
+    const old = get();
+    time += 60_001;
+    assert.equal(assets.take("scope", old, "script"), null);
+    const logout = get();
+    assets.revoke("scope");
+    assert.equal(assets.take("scope", logout, "script"), null);
+  });
+
   it("enforces __Host-kernbox_dom_auth, HTTPS-only Origin, HSTS stripping, and /__kernbox_logout on HTTPS primary origins", async () => {
     const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "kernbox-dom-https-"));
     let handle: KernboxServerHandle | null = null;
@@ -997,6 +1021,31 @@ describe("Custom Domain & Wildcard Subdomain End-to-End Integration & Security",
       assert.match(domSc, /HttpOnly/i);
       assert.doesNotMatch(domSc, /Domain=/i);
       const domCookie = domSc.split(";")[0];
+
+      // A sandboxed ZeroNet document loads its linked assets without a Lax login cookie.
+      const originalFetch = handle.vmManager.fetchFromGuest;
+      handle.vmManager.fetchFromGuest = async (_user, _vm, _port, path) => {
+        if (path.startsWith("/Config/uimedia/index.html?")) {
+          return new Response('<link rel="stylesheet" href="css/all.css?rev={rev}">', { headers: { "Content-Type": "text/html" } });
+        }
+        assert.equal(path, "/Config/uimedia/css/all.css?rev={rev}");
+        return new Response("body{}", { headers: { "Content-Type": "text/css" } });
+      };
+      const frame = await rawHttpRequest({
+        port: handle.port, host: "sec.example.com", path: "/Config/uimedia/index.html?wrapper_nonce=fixture",
+        headers: { Cookie: domCookie, "Sec-Fetch-Site": "same-origin", "Sec-Fetch-Dest": "iframe" }
+      });
+      assert.equal(frame.status, 200);
+      assert.match(frame.body, /__kbx_asset=/);
+      const asset = new URL(frame.body.split('"')[3].replaceAll("&amp;", "&"));
+      const request = {
+        port: handle.port, host: "sec.example.com", path: asset.pathname + asset.search,
+        headers: { "Sec-Fetch-Mode": "no-cors", "Sec-Fetch-Dest": "style" }
+      };
+      assert.equal((await rawHttpRequest({ ...request, method: "POST" })).status, 401);
+      assert.equal((await rawHttpRequest(request)).body, "body{}");
+      assert.equal((await rawHttpRequest(request)).status, 401);
+      handle.vmManager.fetchFromGuest = originalFetch;
 
       // HTTP scheme Origin downgrade must be rejected on HTTPS deployment
       const downgradePost = await rawHttpRequest({

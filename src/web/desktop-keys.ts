@@ -1,3 +1,4 @@
+import { XORG_CONFIG } from "../server/blueprints";
 // Lightweight DOM KeyboardEvent.code -> Linux input-event-codes.h keycode map
 // Used by both Server-VM (WS display) and Browser-VM (local evdev) Desktop canvases.
 
@@ -233,51 +234,7 @@ export function buildDesktopInstallScript(
 ): string {
   const xkbCmd = `setxkbmap ${xkbArgsForLayout(layout).join(" ")} 2>/dev/null || true`;
   const writeConfigAndLaunch = `sudo mkdir -p /etc/X11/xorg.conf.d && sudo tee /etc/X11/xorg.conf.d/10-kernbox.conf >/dev/null <<'EOF'
-Section "ServerFlags"
-    Option "AutoAddDevices" "false"
-    Option "DontVTSwitch" "true"
-EndSection
-
-Section "Device"
-    Identifier "KernboxFB"
-    Driver "fbdev"
-    Option "fbdev" "/dev/fb0"
-EndSection
-
-Section "Screen"
-    Identifier "KernboxScreen"
-    Device "KernboxFB"
-    DefaultDepth 24
-EndSection
-
-Section "InputDevice"
-    Identifier "KernboxKeyboard"
-    Driver "evdev"
-    Option "Device" "/dev/input/event0"
-    Option "CoreKeyboard" "true"
-EndSection
-
-Section "InputDevice"
-    Identifier "KernboxMouse"
-    Driver "evdev"
-    Option "Device" "/dev/input/event1"
-    Option "SendCoreEvents" "true"
-EndSection
-
-Section "InputDevice"
-    Identifier "KernboxTablet"
-    Driver "evdev"
-    Option "Device" "/dev/input/event2"
-    Option "CorePointer" "true"
-EndSection
-
-Section "ServerLayout"
-    Identifier "KernboxLayout"
-    Screen "KernboxScreen"
-    InputDevice "KernboxKeyboard" "CoreKeyboard"
-    InputDevice "KernboxTablet" "CorePointer"
-    InputDevice "KernboxMouse" "SendCoreEvents"
-EndSection
+${XORG_CONFIG}
 EOF
 mkdir -p ~/.config/tint2 ~/.config/openbox
 cat > ~/.config/tint2/tint2rc <<'EOF'

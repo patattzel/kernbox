@@ -1,6 +1,6 @@
 <script setup>
 import domainsVideo from '../showcase-domains.mp4'
-import posterZeronet from '../screenshot-zeronet.png'
+import posterDomains from '../screenshot-domains.png'
 </script>
 
 # Custom Domains, Wildcard Subdomains & Port Previews
@@ -34,7 +34,7 @@ Because Kernbox enables `"multiDomain": true` in `CloudronManifest.json`, Cloudr
 4. Inside Kernbox, click **`🌐 Domains & Preview`** in the topbar, pick a listening Web UI port, click an alias chip (or type a subdomain under your wildcard), choose **🔒 Private (Owner only)** or **🌍 Public (No login)**, and click **`Bind :PORT`**.
 
 ![Preview and Custom Domains modal](../screenshot-domains.png)
-<p class="kb-caption">Click to zoom: live detected port :43110, automatic *.apps.yourdomain.com wildcard preview, bound zeronet.yourdomain.com route, and 1-click Cloudron alias chips.</p>
+<p class="kb-caption">The sample HTTP service listens on port 8080. Only the owner can open lab.example.org. Use port 43110 for the ZeroNetX example below.</p>
 
 ::: tip What does "Preserve external Host header" do?
 Leave this **unchecked** (default) for **ZeroNetX**, Vite, Webpack, Jupyter, and most dev servers — Kernbox rewrites `Host` (and matching same-domain `Origin`/`Referer` headers for HTTP & WebSockets) to `127.0.0.1:<port>` so apps that enforce loopback `Host` or strict `Origin == Host` WebSocket checks work right away. Turn it **on** only for apps that specifically inspect their public external hostname (for example, reverse-proxy-aware OAuth callbacks or multi-tenant web frameworks).
@@ -59,6 +59,16 @@ When a Server-Compute VM is **hibernated** (`💤 Hibernate` or `autoHibernate: 
 
 ## Real-World Walkthrough: Running ZeroNetX + Tor
 
+From 0.20.8, build a fresh template and create a new instance to use the updated launcher and plugins. Existing instances retain their guest files. On older templates open `/` before `/Config`. On new templates both `/Config` and `/Plugins` work as the first request. If peers have not supplied ZeroHello, the root page provides local controls and a link to download progress. Reload the root page once the dashboard has arrived.
+
+Run `zeronetx-tor-status` in the VM shell. Exit code 0 means bootstrap reached 100% and Tor reports an established circuit. This local check makes no external HTTP request. For an optional end-to-end test through SOCKS with remote DNS, use the Tor Project check below. It only prints the boolean result.
+
+```sh
+curl -q -fsS --max-time 45 --socks5-hostname 127.0.0.1:9052 https://check.torproject.org/api/ip | python3 -c 'import json,sys; print(json.load(sys.stdin)["IsTor"])'
+```
+
+This tests one outbound request. It does not verify incoming connections or force other applications to use Tor.
+
 ZeroNetX is a decentralized P2P web platform whose UI expects root `/`, sandboxed site iframes, and WebSockets on port `43110`. Here is how to get it running cleanly:
 
 1. **Add an alias in Cloudron**: Go to **Cloudron → Kernbox → Location → Aliases** and add `zeronet.yourdomain.com` (or `*.apps.yourdomain.com`).
@@ -77,9 +87,9 @@ ZeroNetX is a decentralized P2P web platform whose UI expects root `/`, sandboxe
 
 <DemoVideo
   :src="domainsVideo"
-  :poster="posterZeronet"
+  :poster="posterDomains"
   duration="0:12"
-  caption="Watch the 12-second walkthrough: binding a Cloudron alias domain in one click and selecting the ZeroNetX + Tor (Debian) Blueprint preset."
+  caption="Bind lab.example.org privately to port 8080, then load the ZeroNetX + Tor preset in the Blueprint Builder."
 />
 
 ::: info How Tor works with ZeroNetX in Kernbox (`--tor enable` vs `always`)

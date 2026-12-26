@@ -239,6 +239,25 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
     assert.equal(unauth.status, 401);
   });
 
+  it("rejects an immediate start at capacity before persisting a new VM", async () => {
+    const user = new CookieClient(baseUrl);
+    await user.json("/auth/dev-login", { method: "POST", body: JSON.stringify({ username: "quota" }) });
+    const create = (name: string, autoStart = true) => user.json<{instance:{id:string}}>("/api/instances", {
+      method: "POST", body: JSON.stringify({ name, autoStart, distro:"base", memoryMiB:128, cpus:1, network:false })
+    });
+    try {
+      assert.equal((await create("slot-one")).status,201);
+      assert.equal((await create("slot-two")).status,201);
+      assert.equal((await create("blocked")).status,429);
+      assert.equal((await create("later",false)).status,201);
+      const { data } = await user.json<{instances:unknown[]}>("/api/instances");
+      assert.equal(data.instances.length,3);
+    } finally {
+      const { data } = await user.json<{instances:{id:string}[]}>("/api/instances");
+      for (const vm of data.instances) await user.fetch("/api/instances/" + vm.id, {method:"DELETE"});
+    }
+  });
+
   it("enforces strict multi-user isolation, path-traversal protection, real VM boot, /work sync, WS PTY scrollback, clone, and OS reset", async () => {
     const alice = new CookieClient(baseUrl);
     const bob = new CookieClient(baseUrl);
@@ -1650,6 +1669,24 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
     assert.ok(finalJob.templateId);
     const builtTplId = finalJob.templateId;
     assert.match(finalJob.log, /BP_TOOL_V1/);
+
+    // A failed rebuild must not apply pending edits to the working image.
+    const failed = await alice.json<{ job: { id: string } }>(`/api/templates/${builtTplId}/rebuild`, {
+      method: "POST",
+      body: JSON.stringify({ recipe: "exit 23", startupCommand: "echo WRONG", shared: true })
+    });
+    assert.equal(failed.status, 202);
+    let status = "running";
+    for (let i = 0; i < 60 && status === "running"; i++) {
+      await new Promise(r => setTimeout(r, 250));
+      const poll = await alice.json<{ job: { status: string } }>(`/api/templates/builds/${failed.data.job.id}`);
+      status = poll.data.job.status;
+    }
+    assert.equal(status, "failed");
+    const saved = await alice.json<{ templates: Array<{ id: string; startupCommand: string; shared: boolean }> }>("/api/templates");
+    const unchanged = saved.data.templates.find(t => t.id === builtTplId);
+    assert.equal(unchanged?.startupCommand, "echo BP_BOOT");
+    assert.equal(unchanged?.shared, false);
 
     // Rebuild the same template with V2 recipe
     const rebuildStart = await alice.json<{ job: { id: string } }>(`/api/templates/${builtTplId}/rebuild`, {

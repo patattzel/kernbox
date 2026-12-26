@@ -2,6 +2,74 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.20.8] - 2026-12-26
+
+### Fixed
+
+- Initialize ZeroNetX local controls on direct visits to Config and Plugins. Keep them accessible while waiting for ZeroHello peers and load downloaded trackers from the data directory.
+- Add `zeronetx-tor-status` for bootstrap and circuit checks. Rebuild the ZeroNetX template and create a new instance to apply these changes.
+
+## [0.20.7] - 2026-12-26
+
+### Fixed
+
+- Bind the Alpine k3s preset to the VM's private eth0 address so system pods can reach the Kubernetes service. Select the preset again to update an existing startup command.
+- Preserve domain and port inputs across scans. Prefer the ZeroNetX web port and keep internal services out of the quick preview links.
+
+## [0.20.6] - 2026-12-26
+
+### Fixed
+
+- Load local CSS, scripts and images in ZeroNetX sandbox frames on private aliases using short-lived, single-use asset URLs. Keep private login cookies and the iframe sandbox unchanged.
+- Restore shell numbers and the Startup tab label from new server checkpoints.
+
+## [0.20.5] - 2026-12-26
+
+### Fixed
+
+- Retry initial connection after a restart. Reject maintenance pages returned as API responses, uploads or workspace files. Keep the application shell available through a Cloudron restart.
+
+## [0.20.4] - 2026-12-26
+
+### Fixed
+
+- Allow the ZeroNetX recipe to build and start with local trackers when the optional external tracker service times out or returns an HTTP error. Rebuild the template with the new recipe to apply this change.
+
+## [0.20.3] - 2026-12-26
+
+### Fixed
+
+- Protect editor and template drafts, check file revisions and keep conflicting browser changes as separate files.
+- Sync browser workspaces in both directions and reset the file list when switching instances.
+- Check server capacity before creation. Report partial success if a later start fails.
+- Restore OCI shell environments, repair the Alpine k3s preset and show startup exit status.
+- Offer private root access for ZeroNetX. Show Wayland relay status and reconnect the built-in foot launcher after wake.
+- Make preset updates explicit, refresh the catalog on focus and improve mobile controls and accessible selection states.
+
+## [0.20.2] - 2026-12-26
+
+### Fixed
+
+- Decode and encode the length-prefixed Wayland relay stream across WebSocket packet boundaries.
+- Keep the desktop visible during status refreshes and preserve the compositor when switching between shell tabs and Desktop.
+- Maximize the first Wayland window on narrow screens and show the shell connection status only in shell tabs.
+
+After updating, save work, reload the web app and open Desktop. If a previous launch already failed, use **▶ foot** there or stop and start the VM. No template rebuild is required for this fix.
+
+## [0.20.1] - 2026-12-26
+
+### Fixed
+
+- Start the Wayland preset's foot terminal once the Desktop connection is listening. Validate required applications during the build.
+- Use a single set of blueprints for the UI and server. Configure Xorg for the VM framebuffer and input devices, keep user settings under HOME and wait for the display.
+- Check Tor control authentication and SOCKS availability before starting ZeroNetX.
+- Run startup commands on fresh browser VM boots and preserve the working template settings if a rebuild fails.
+- Recover sparse space on small disk images after expansion when the host reserves unwritten blocks.
+
+### Updating
+
+Open Templates & Blueprints and use **Update Preset** for saved Computer-Use, Wayland and ZeroNetX recipes. Review any custom edits first. Rebuilding a template affects new instances only. Existing server VMs using the exact startup command `wland foot` get the new startup timing on a fresh boot. Open Desktop to connect.
+
 ## [0.20.0] - 2026-12-26
 
 ### Added

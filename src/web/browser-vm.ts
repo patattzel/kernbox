@@ -1,3 +1,4 @@
+import { WorkMirror } from "./work-sync";
 import type { DisplayFrame, Evdev, MemoryFs, Pty, WebBluetoothCentral, WorkerKernel } from "unkernel/web";
 import { api, type DesktopSizePreset, type DistroId, type InstanceStatsView, type InstanceView, type TerminalTabSummary } from "./api";
 
@@ -59,12 +60,18 @@ interface ClosableMedia {
 }
 
 export interface BrowserVmRecord {
+  pendingWaylandFoot?: boolean;
+  waylandFootTab?: LocalTerminalTab;
   instanceId: string;
   status: "starting" | "running" | "stopping" | "error";
   errorMessage?: string;
   diskError?: string;
   vm: WorkerKernel | null;
   workFs: MemoryFs | null;
+  mirror?: WorkMirror;
+  workNotice?: string;
+  workEpoch: number;
+  pendingSync: number;
   workDirty: boolean;
   workSyncing: boolean;
   workSyncTimer: number | null;
@@ -89,8 +96,7 @@ export interface BrowserVmRecord {
 }
 
 const MAX_SCROLLBACK_BYTES = 64 * 1024;
-const MAX_SYNC_FILE_BYTES = 2 * 1024 * 1024;
-const MAX_SYNC_TOTAL_BYTES = 16 * 1024 * 1024;
+
 const SNAP_META_PREFIX = "kernbox:browser-snap:";
 const SNAP_IDB_NAME = "kernbox-browser-snapshots";
 const SNAP_IDB_STORE = "snaps";
@@ -434,8 +440,8 @@ export class BrowserVmManager {
     if (!rec?.vm || rec.status !== "running") {
       throw new Error("Browser instance must be running to capture a local checkpoint");
     }
-    if (rec.workDirty) {
-      await this.syncWorkToServer(inst.id).catch(() => {});
+    if (rec.workDirty || rec.workSyncing) {
+      await this.flushWork(rec);
     }
     const uk = await import("unkernel/web");
     const cleanName = (opts?.name?.trim() || `Browser Checkpoint ${new Date().toISOString().slice(11, 19)}`).slice(0, 48);
@@ -652,6 +658,8 @@ export class BrowserVmManager {
       status: "starting",
       vm: null,
       workFs: null,
+      workEpoch: 0,
+      pendingSync: 0,
       workDirty: false,
       workSyncing: false,
       workSyncTimer: null,
@@ -731,9 +739,11 @@ export class BrowserVmManager {
         // Prepare RAM-backed /work hydrated from Cloudron /app/data/.../work before createKernel
         // so both fresh boot and live snapshot restore mount /work seamlessly.
         const workFs = new uk.MemoryFs();
-        await this.pullWorkFromServer(inst.id, workFs).catch(() => {});
+        rec.mirror = new WorkMirror(inst.id, workFs);
+        await rec.mirror.sync(true);
         rec.workFs = workFs;
         rec.workUnsub = workFs.onChange(() => {
+          rec.workEpoch++;
           rec.workDirty = true;
           this.scheduleWorkSync(inst.id);
         });
@@ -818,7 +828,12 @@ export class BrowserVmManager {
         }
 
         rec.vm = vm;
+        const startup = !decodedRestore ? inst.startupCommand?.trim() : "";
+        rec.pendingWaylandFoot = enableWayland && startup === "wland foot";
         rec.status = "running";
+        if (startup && !rec.pendingWaylandFoot) {
+          await this.runCommandInNewTab(inst, "⚡ Startup", `cd /work || exit 1\n${startup}`);
+        }
 
         // Re-attach surviving detachable PTYs from a restored browser snapshot
         if (restoreTtys.length > 0) {
@@ -881,12 +896,9 @@ export class BrowserVmManager {
   async stop(instanceId: string): Promise<void> {
     const rec = this.records.get(instanceId);
     if (!rec) return;
+    if (rec.workDirty || rec.workSyncing) await this.flushWork(rec);
     rec.status = "stopping";
     this.onChangeCallback();
-
-    if (rec.workDirty) {
-      await this.syncWorkToServer(instanceId).catch(() => {});
-    }
 
     const vm = rec.vm;
     const desktopEnabled = rec.desktopEnabled;
@@ -955,6 +967,22 @@ export class BrowserVmManager {
     return tab;
   }
 
+  async startPendingWaylandFoot(inst: InstanceView): Promise<void> {
+    const rec = this.records.get(inst.id);
+    if (!rec || inst.startupCommand?.trim() !== "wland foot") return;
+    const previous = rec.waylandFootTab;
+    if (!rec.pendingWaylandFoot && !previous?.closed) return;
+    rec.pendingWaylandFoot = false;
+    rec.waylandFootTab = undefined;
+    if (previous) rec.terminals.delete(previous.id);
+    try {
+      rec.waylandFootTab = await this.runCommandInNewTab(inst, "⚡ Startup", "cd /work && exec wland foot");
+    } catch (err) {
+      rec.pendingWaylandFoot = true;
+      throw err;
+    }
+  }
+
   async runCommandInNewTab(inst: InstanceView, title: string, script: string): Promise<LocalTerminalTab> {
     const rec = this.records.get(inst.id);
     if (!rec?.vm || rec.status !== "running") {
@@ -1021,52 +1049,31 @@ export class BrowserVmManager {
     this.onChangeCallback();
   }
 
-  async syncWorkToServer(instanceId: string): Promise<number> {
+  private async flushWork(rec: BrowserVmRecord) {
+    await this.syncWorkToServer(rec.instanceId);
+    if (rec.workDirty) throw new Error("/work is still changing. Stop active writers and try again.");
+  }
+
+  async syncWorkToServer(instanceId: string, pull = false): Promise<void> {
     const rec = this.records.get(instanceId);
-    if (!rec?.workFs || rec.workSyncing) return 0;
+    if (!rec?.mirror) return;
+    const epoch = rec.workEpoch;
+    rec.pendingSync++;
     rec.workSyncing = true;
     this.onChangeCallback();
-    let uploaded = 0;
     try {
-      const mfs = rec.workFs;
-      const walk = async (dir: string): Promise<void> => {
-        let names: string[];
-        try {
-          names = mfs.list(dir);
-        } catch {
-          return;
-        }
-        for (const name of names) {
-          if (!name) continue;
-          const full = dir === "/" ? `/${name}` : `${dir}/${name}`;
-          const rel = full.slice(1);
-          const st = mfs.stat(full);
-          if (!st) continue;
-          if (st.type === "dir") {
-            await api.mkdir(instanceId, rel).catch(() => {});
-            await walk(full);
-          } else if (st.type === "file") {
-            const bytes = mfs.readFile(full);
-            if (bytes.byteLength <= MAX_SYNC_FILE_BYTES) {
-              const res = await fetch(
-                `/api/instances/${encodeURIComponent(instanceId)}/files/upload?path=${encodeURIComponent(rel)}`,
-                {
-                  method: "PUT",
-                  credentials: "same-origin",
-                  headers: { "Content-Type": "application/octet-stream" },
-                  body: bytes as unknown as BodyInit
-                }
-              );
-              if (res.ok) uploaded += 1;
-            }
-          }
-        }
-      };
-      await walk("/");
-      rec.workDirty = false;
-      return uploaded;
+      const conflicts = await rec.mirror.sync(pull);
+      if (epoch === rec.workEpoch) rec.workDirty = false;
+      if (conflicts.length) {
+        rec.workNotice = "Conflict in /work · " + conflicts.join(", ");
+        this.onNotifyCallback?.(rec.workNotice, "info");
+      } else if (!rec.workNotice?.startsWith("Conflict")) rec.workNotice = undefined;
+    } catch (err) {
+      rec.workDirty = true;
+      rec.workNotice = err instanceof Error ? err.message : String(err);
+      throw err;
     } finally {
-      rec.workSyncing = false;
+      rec.workSyncing = --rec.pendingSync > 0;
       this.onChangeCallback();
     }
   }
@@ -1097,28 +1104,6 @@ export class BrowserVmManager {
       rec.workSyncTimer = null;
       void this.syncWorkToServer(instanceId).catch(() => {});
     }, 2500);
-  }
-
-  private async pullWorkFromServer(instanceId: string, workFs: MemoryFs): Promise<void> {
-    let totalBytes = 0;
-    const walk = async (relDir: string, depth: number): Promise<void> => {
-      if (depth > 5 || totalBytes >= MAX_SYNC_TOTAL_BYTES) return;
-      const { files } = await api.listFiles(instanceId, relDir);
-      for (const entry of files) {
-        if (totalBytes >= MAX_SYNC_TOTAL_BYTES) break;
-        if (entry.type === "directory") {
-          workFs.mkdirp(`/${entry.path}`);
-          await walk(entry.path, depth + 1);
-        } else if (entry.type === "file" && entry.size <= MAX_SYNC_FILE_BYTES) {
-          const res = await fetch(api.downloadUrl(instanceId, entry.path), { credentials: "same-origin" });
-          if (!res.ok) continue;
-          const buf = new Uint8Array(await res.arrayBuffer());
-          totalBytes += buf.byteLength;
-          workFs.writeFile(`/${entry.path}`, buf, { mode: 0o644 });
-        }
-      }
-    };
-    await walk("", 0);
   }
 
   private pumpTabOutput(rec: BrowserVmRecord, tab: LocalTerminalTab): void {

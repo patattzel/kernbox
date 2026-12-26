@@ -71,7 +71,21 @@ export async function growExt4DiskImage(dataImgPath: string, targetDiskGiB: numb
   try {
     await copySparseFilePreserve(dataImgPath, image);
     await fsp.truncate(image, targetBytes);
+    const before = await fsp.stat(image);
     await expandFilesystem(image);
+    // resize2fs may reserve large unwritten extents on ext4. On lightly used
+    // disks a sparse copy releases those reservations without touching live data.
+    const grown = await fsp.stat(image);
+    if ((grown.blocks - before.blocks) * 512 > 32 * 1024 ** 2 && (process.platform === "darwin" || grown.blocks * 512 <= 256 * 1024 ** 2)) {
+      const compact = path.join(stage, "compact.img");
+      try {
+        await execFileAsync(process.platform === "darwin" ? "gcp" : "cp", ["--sparse=always", "--reflink=never", image, compact], { timeout: 30000 });
+        const after = await fsp.stat(compact);
+        if (after.size === grown.size && after.blocks < grown.blocks) await fsp.rename(compact, image);
+      } catch {
+        // Non-GNU cp or insufficient staging space. The expanded image is still valid.
+      }
+    }
     await fsp.rm(`${dataImgPath}.kwsnap`, { force: true });
     await fsp.rename(image, dataImgPath);
   } finally {
