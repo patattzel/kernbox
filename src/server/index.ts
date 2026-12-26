@@ -964,9 +964,9 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         req.body?.distro === "alpine" || req.body?.distro === "debian" || req.body?.distro === "base"
           ? req.body.distro
           : undefined;
-      const useDevcontainerImage = req.body?.useDevcontainerImage !== false;
+      const useDevcontainerImage = req.body?.useDevcontainerImage === true;
       const strictDevcontainerImage = req.body?.strictDevcontainerImage === true;
-      const runPostCreate = req.body?.runPostCreate !== false;
+      const runPostCreate = req.body?.runPostCreate === true;
       const memoryMiB = typeof req.body?.memoryMiB === "number" ? req.body.memoryMiB : undefined;
       const cpus = typeof req.body?.cpus === "number" ? req.body.cpus : undefined;
       const diskSizeGiB = typeof req.body?.diskSizeGiB === "number" ? req.body.diskSizeGiB : undefined;
@@ -983,9 +983,6 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       const autoHibernate = typeof req.body?.autoHibernate === "boolean" ? req.body.autoHibernate : undefined;
       const startupCommand = typeof req.body?.startupCommand === "string" ? req.body.startupCommand : undefined;
       const autoStart = req.body?.autoStart !== false;
-      const ociUsername = typeof req.body?.ociUsername === "string" ? req.body.ociUsername : undefined;
-      const ociPassword = typeof req.body?.ociPassword === "string" ? req.body.ociPassword : undefined;
-      const ociAuth = ociUsername || ociPassword ? { username: ociUsername, password: ociPassword } : undefined;
       const allowInsecureHttp = req.body?.allowInsecureHttp === true && config.allowPrivateNetwork;
 
       const job = await vmManager.startGitWorkspaceImport(
@@ -1000,7 +997,6 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
           useDevcontainerImage,
           strictDevcontainerImage,
           runPostCreate,
-          ociAuth,
           allowInsecureHttp,
           memoryMiB,
           cpus,
@@ -1020,11 +1016,11 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
   });
 
-  api.get("/workspaces/imports", auth.requireScope("read"), (req: AuthenticatedRequest, res) => {
+  api.get("/workspaces/imports", auth.requireScope("full"), (req: AuthenticatedRequest, res) => {
     res.json({ jobs: vmManager.listWorkspaceImports(req.user!.id) });
   });
 
-  api.get("/workspaces/imports/:jobId", auth.requireScope("read"), (req: AuthenticatedRequest, res) => {
+  api.get("/workspaces/imports/:jobId", auth.requireScope("full"), (req: AuthenticatedRequest, res) => {
     const jobId = paramStr(req.params.jobId);
     const job = vmManager.getWorkspaceImport(req.user!.id, jobId);
     if (!job) {

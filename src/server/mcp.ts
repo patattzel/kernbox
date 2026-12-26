@@ -600,7 +600,7 @@ const MCP_TOOLS: McpToolDef[] = [
   {
     name: "kernbox_open_repo",
     description:
-      "Clone any HTTPS Git repository (or github:owner/repo), auto-discover .devcontainer/devcontainer.json (importing/caching its linux/arm64 OCI base image if specified), boot a ready-to-code Server-VM with the repo mounted in /work, inject devcontainer env vars, and run postCreateCommand.",
+      "Clone an HTTPS Git repository into /work and boot a Server-VM. Enable images and lifecycle scripts only with explicit user consent for trusted repositories.",
     requiredScope: "full",
     inputSchema: {
       type: "object",
@@ -621,13 +621,13 @@ const MCP_TOOLS: McpToolDef[] = [
         },
         useDevcontainerImage: {
           type: "boolean",
-          default: true,
-          description: "Import/reuse devcontainer.json OCI linux/arm64 image when present (default true)"
+          default: false,
+          description: "Import a trusted repository's linux/arm64 image or reuse your cached template"
         },
         runPostCreate: {
           type: "boolean",
-          default: true,
-          description: "Run devcontainer postCreateCommand in /work after boot (default true)"
+          default: false,
+          description: "Trust repository environment, postCreateCommand and postStartCommand. Commands can read VM secrets."
         },
         autoHibernate: { type: "boolean", description: "Enable scale-to-zero auto-hibernate on idle" },
         memoryMiB: { type: "integer", description: "Guest RAM in MiB" },
@@ -1432,8 +1432,8 @@ async function executeMcpTool(
       name: typeof args.name === "string" ? args.name : undefined,
       distro:
         args.distro === "alpine" || args.distro === "debian" || args.distro === "base" ? args.distro : undefined,
-      useDevcontainerImage: args.useDevcontainerImage !== false,
-      runPostCreate: args.runPostCreate !== false,
+      useDevcontainerImage: args.useDevcontainerImage === true,
+      runPostCreate: args.runPostCreate === true,
       autoHibernate: typeof args.autoHibernate === "boolean" ? args.autoHibernate : undefined,
       memoryMiB: typeof args.memoryMiB === "number" ? args.memoryMiB : undefined,
       cpus: typeof args.cpus === "number" ? args.cpus : undefined,

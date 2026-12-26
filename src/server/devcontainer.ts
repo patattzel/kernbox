@@ -1,6 +1,5 @@
 import { execFile } from "node:child_process";
 import dns from "node:dns/promises";
-import fs from "node:fs";
 import fsp from "node:fs/promises";
 import net from "node:net";
 import path from "node:path";
@@ -10,7 +9,7 @@ import { isAllowedPrivateHost, isBlockedIp, isMetadataOrLinkLocalIp } from "./sa
 const execFileAsync = promisify(execFile);
 
 const BRANCH_RE = /^[A-Za-z0-9._/@-]{1,128}$/;
-const GITHUB_SHORTHAND_RE = /^(?:github:)?([A-Za-z0-9_.-]{1,100})\/([A-Za-z0-9_.-]{1,100})(?:\.git)?$/;
+const GITHUB_SHORTHAND_RE = /^(?:github:)?([A-Za-z0-9_.-]{1,100})\/([A-Za-z0-9_.-]{1,100}?)(?:\.git)?$/;
 
 export interface ParsedGitRepoUrl {
   raw: string;
@@ -139,7 +138,7 @@ export function sanitizeGitBranch(raw: string | undefined): string | undefined {
 export async function assertGitHostAllowed(
   hostname: string,
   opts?: { allowPrivateNetwork?: boolean; allowedPrivateHosts?: readonly string[] }
-): Promise<void> {
+): Promise<string> {
   const cleanHost = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
   if (!cleanHost) {
     throw new Error("Invalid Git hostname");
@@ -159,7 +158,7 @@ export async function assertGitHostAllowed(
 
   if (net.isIP(cleanHost) !== 0) {
     checkIp(cleanHost, false);
-    return;
+    return cleanHost;
   }
 
   const hostAllowed = isAllowedPrivateHost(cleanHost, opts?.allowedPrivateHosts ?? []);
@@ -170,6 +169,7 @@ export async function assertGitHostAllowed(
   for (const rec of records) {
     checkIp(rec.address, hostAllowed);
   }
+  return (records.find((r) => r.family === 4) ?? records[0]).address;
 }
 
 /**
@@ -257,15 +257,20 @@ export function stripJsoncComments(input: string): string {
  * Converts a devcontainer lifecycle command (`string | string[] | Record<string, string | string[]>`)
  * into a single POSIX `/bin/sh` script string.
  */
+function checkedCommand(script: string): string {
+  if (script.length > 2000 || script.includes("\0")) throw new Error("Invalid devcontainer command (max 2000 characters)");
+  return script;
+}
+
 export function formatDevcontainerCommand(spec: unknown): string | undefined {
   if (typeof spec === "string") {
     const trimmed = spec.trim();
-    return trimmed ? trimmed.slice(0, 2000) : undefined;
+    return trimmed ? checkedCommand(trimmed) : undefined;
   }
   if (Array.isArray(spec)) {
-    const parts = spec.filter((p): p is string => typeof p === "string" && p.length > 0);
-    if (parts.length === 0) return undefined;
-    return parts.map(shellSingleQuote).join(" ").slice(0, 2000);
+    if (!spec.length) return undefined;
+    if (!spec.every((part) => typeof part === "string")) throw new Error("Expected a string argument list");
+    return checkedCommand(spec.map(shellSingleQuote).join(" "));
   }
   if (spec && typeof spec === "object") {
     const cmds: string[] = [];
@@ -274,7 +279,7 @@ export function formatDevcontainerCommand(spec: unknown): string | undefined {
       if (formatted) cmds.push(formatted);
     }
     if (cmds.length === 0) return undefined;
-    return cmds.join(" && ").slice(0, 2000);
+    return checkedCommand(cmds.join(" && "));
   }
   return undefined;
 }
@@ -420,9 +425,9 @@ async function sanitizeClonedTree(rootDir: string, maxBytes: number): Promise<{ 
       const full = path.join(curDir, entry.name);
       if (entry.isSymbolicLink()) {
         const linkTarget = await fsp.readlink(full);
-        const resolved = path.resolve(curDir, linkTarget);
-        if (resolved !== realRoot && !resolved.startsWith(realRoot + path.sep)) {
-          await fsp.rm(full, { force: true }).catch(() => {});
+        const resolved = await fsp.realpath(full).catch(() => null);
+        if (path.isAbsolute(linkTarget) || !resolved || (resolved !== realRoot && !resolved.startsWith(realRoot + path.sep))) {
+          await fsp.unlink(full);
         }
         continue;
       }
@@ -471,72 +476,59 @@ export async function cloneGitRepoIntoDir(
   const log = opts.onLog ?? (() => {});
   const parsed = parseGitRepoUrl(opts.repoUrl, { allowInsecureHttp: opts.allowInsecureHttp });
   const branch = sanitizeGitBranch(opts.branch);
-  await assertGitHostAllowed(parsed.hostname, {
+  const url = new URL(parsed.cloneUrl);
+  if (opts.token && url.protocol !== "https:") throw new Error("Git tokens require HTTPS");
+  const address = await assertGitHostAllowed(parsed.hostname, {
     allowPrivateNetwork: opts.allowPrivateNetwork,
     allowedPrivateHosts: opts.allowedPrivateHosts
   });
 
   await fsp.mkdir(path.dirname(opts.targetDir), { recursive: true });
-  if (fs.existsSync(opts.targetDir)) {
-    await fsp.rm(opts.targetDir, { recursive: true, force: true });
+  // Always reserve a fresh directory. Never remove a caller's existing files.
+  await fsp.mkdir(opts.targetDir, { mode: 0o700 });
+  const env: NodeJS.ProcessEnv = {
+    PATH: process.env.PATH,
+    LC_ALL: "C",
+    HOME: "/dev/null",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_ASKPASS: "/bin/false",
+    GIT_ALLOW_PROTOCOL: url.protocol.slice(0, -1)
+  };
+  const args = ["-c", "http.followRedirects=false", "-c", "core.hooksPath=/dev/null"];
+  if (!net.isIP(parsed.hostname.replace(/^\[|\]$/g, ""))) {
+    // Prevent a second lookup by libcurl after the private-network check.
+    const { stdout } = await execFileAsync("git", ["help", "--config"], { env, timeout: 5000 });
+    if (!/^http\.curloptResolve$/im.test(stdout)) throw new Error("Upgrade Git to a version supporting http.curloptResolve");
+    const port = url.port || (url.protocol === "https:" ? "443" : "80");
+    args.push("-c", `http.curloptResolve=${url.hostname}:${port}:${net.isIPv6(address) ? "[" + address + "]" : address}`);
   }
+  if (opts.token?.trim()) {
+    const basic = Buffer.from(`x-access-token:${opts.token.trim()}`).toString("base64");
+    env.GIT_CONFIG_COUNT = "1";
+    env.GIT_CONFIG_KEY_0 = `http.${url.origin}.extraHeader`;
+    env.GIT_CONFIG_VALUE_0 = `Authorization: Basic ${basic}`;
+  }
+  args.push("clone", "--single-branch", "--no-recurse-submodules");
+  if (branch) args.push("--branch", branch);
+  const clone = (shallow: boolean) => execFileAsync(
+    "git", [...args, ...(shallow ? ["--depth", "1"] : []), "--", parsed.cloneUrl, opts.targetDir],
+    { env, cwd: path.dirname(opts.targetDir), timeout: opts.timeoutMs ?? 120_000, maxBuffer: 4 * 1024 * 1024 }
+  );
 
-  const buildCloneArgs = (shallow: boolean): string[] => {
-    const a: string[] = [
-      "-c",
-      "protocol.file.allow=never",
-      "-c",
-      "protocol.ext.allow=never",
-      "-c",
-      "protocol.ssh.allow=never",
-      "-c",
-      "http.followRedirects=false",
-      "-c",
-      "core.hooksPath=/dev/null"
-    ];
-    if (opts.token && opts.token.trim()) {
-      const basic = Buffer.from(`x-access-token:${opts.token.trim()}`, "utf8").toString("base64");
-      a.push("-c", `http.extraHeader=Authorization: Basic ${basic}`);
-    }
-    a.push("clone", "--single-branch", "--no-recurse-submodules");
-    if (shallow) {
-      a.push("--depth", "1");
-    }
-    if (branch) {
-      a.push("--branch", branch);
-    }
-    a.push("--", parsed.cloneUrl, opts.targetDir);
-    return a;
-  };
-
-  log(`[git] Cloning ${parsed.displayUrl}${branch ? ` (${branch})` : ""}...`);
-  const execOpts = {
-    timeout: opts.timeoutMs ?? 120_000,
-    maxBuffer: 4 * 1024 * 1024,
-    env: {
-      ...process.env,
-      GIT_TERMINAL_PROMPT: "0",
-      GIT_ASKPASS: "/bin/true"
-    }
-  };
+  log(`[git] Cloning ${parsed.displayUrl}${branch ? " (" + branch + ")" : ""}...`);
   try {
-    await execFileAsync("git", buildCloneArgs(true), execOpts);
-  } catch (err) {
-    const rawMsg = err instanceof Error ? err.message : String(err);
-    if (/shallow/i.test(rawMsg)) {
-      await fsp.rm(opts.targetDir, { recursive: true, force: true }).catch(() => {});
-      try {
-        await execFileAsync("git", buildCloneArgs(false), execOpts);
-      } catch (err2) {
-        const rawMsg2 = err2 instanceof Error ? err2.message : String(err2);
-        const safeMsg2 = rawMsg2.replace(/Authorization:\s*Basic\s+[A-Za-z0-9+/=]+/gi, "Authorization: Basic ***");
-        throw new Error(`Git clone failed: ${safeMsg2}`);
-      }
-    } else {
-      // Redact any Authorization header from git error output just in case
-      const safeMsg = rawMsg.replace(/Authorization:\s*Basic\s+[A-Za-z0-9+/=]+/gi, "Authorization: Basic ***");
-      throw new Error(`Git clone failed: ${safeMsg}`);
+    try {
+      await clone(true);
+    } catch (err) {
+      if (!/dumb http transport does not support shallow/i.test(String(err))) throw err;
+      await clone(false);
     }
+  } catch (err) {
+    // Neither command diagnostics nor a remote server's response belong in the job log.
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") throw new Error("Git is not installed");
+    throw new Error("Git clone failed. Check the repository URL, branch and access permissions.");
   }
 
   const stats = await sanitizeClonedTree(opts.targetDir, opts.maxBytes ?? 512 * 1024 * 1024);

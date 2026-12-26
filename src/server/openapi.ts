@@ -154,7 +154,7 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
       },
       "/api/workspaces/import-git": {
         post: {
-          summary: "Clone a Git repository (with automatic .devcontainer/devcontainer.json & linux/arm64 OCI image support) into a ready-to-code Server-VM workspace (scope: full)",
+          summary: "Clone a Git repository (with optional .devcontainer/devcontainer.json & linux/arm64 OCI image support) into a ready-to-code Server-VM workspace (scope: full)",
           requestBody: {
             required: true,
             content: {
@@ -168,8 +168,10 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
                     token: { type: "string", description: "Optional Git HTTPS access token for private repositories (never persisted)" },
                     name: { type: "string", description: "Optional workspace instance name override" },
                     distro: { type: "string", enum: ["alpine", "debian", "base"], default: "debian", description: "Fallback base distro when no devcontainer OCI image is used" },
-                    useDevcontainerImage: { type: "boolean", default: true },
-                    runPostCreate: { type: "boolean", default: true },
+                    useDevcontainerImage: { type: "boolean", default: false },
+                    runPostCreate: { type: "boolean", default: false, description: "Trust repository environment and both postCreateCommand and postStartCommand. Commands can read VM secrets." },
+                    autoStart: { type: "boolean", default: true },
+                    strictDevcontainerImage: { type: "boolean", default: false, description: "Import the configured image and fail if it is unavailable" },
                     autoHibernate: { type: "boolean" },
                     memoryMiB: { type: "integer" },
                     cpus: { type: "integer" },
@@ -182,9 +184,15 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
           responses: { "202": { description: "Started Git/devcontainer workspace import job" } }
         }
       },
+      "/api/workspaces/imports": {
+        get: {
+          summary: "List recent Git workspace imports and their logs (scope: full)",
+          responses: { "200": { description: "Recent jobs for the authenticated user" } }
+        }
+      },
       "/api/workspaces/imports/{jobId}": {
         get: {
-          summary: "Poll live status, discovered devcontainer metadata, and logs of a Git workspace import job (scope: read)",
+          summary: "Poll live status, discovered devcontainer metadata, and logs of a Git workspace import job (scope: full)",
           parameters: [{ name: "jobId", in: "path", required: true, schema: { type: "string" } }],
           responses: { "200": { description: "WorkspaceImportJob status and log" } }
         }

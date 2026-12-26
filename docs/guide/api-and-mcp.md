@@ -229,5 +229,5 @@ curl -s -X POST "https://kernbox.yourdomain.com/api/instances/devbox/snapshots" 
 | `kernbox_build_template` | `full` | Build a brand-new golden image from a declarative shell `recipe` inside an ephemeral build VM (supports MCP Tasks) |
 | `kernbox_rebuild_template` | `full` | Rebuild an owned recipe-based template from scratch (with optional updated recipe/defaults; supports MCP Tasks) |
 | `kernbox_import_oci_image` | `full` | Pull and import any `linux/arm64` OCI/Docker image (Docker Hub, GHCR, Quay, MCR, GCR, or private registry) into a reusable template with zero Docker daemon (supports MCP Tasks) |
-| `kernbox_open_repo` | `full` | Clone any HTTPS Git repository (or `github:owner/repo`), auto-discover `.devcontainer/devcontainer.json` (pulling/caching its `linux/arm64` OCI image if present), boot a Server-VM with the repo in `/work`, inject env vars, and run `postCreateCommand` (supports MCP Tasks) |
+| `kernbox_open_repo` | `full` | Clone HTTPS Git or `github:owner/repo` into `/work`. Image import and repository setup both require opt-in. |
 | `kernbox_delete_template` | `full` | Delete an owned custom template (guarded by MCP Elicitation) |

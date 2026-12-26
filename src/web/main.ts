@@ -5589,7 +5589,7 @@ function renderModal(): void {
           </div>
           <p class="modal-desc">
             Clone any HTTPS Git repository (or <code>github:owner/repo</code>) straight into an isolated Server-VM.
-            If <code>.devcontainer/devcontainer.json</code> is present, Kernbox automatically pulls/caches its <code>linux/arm64</code> OCI base image, injects env vars, and runs <code>postCreateCommand</code>.
+            Only enable images or setup for repositories you trust. Code running in this VM can read your VM secrets.
           </p>
           <form id="git-import-form">
             <div class="form-group">
@@ -5620,8 +5620,8 @@ function renderModal(): void {
               </div>
             </div>
             <div style="display:flex;flex-wrap:wrap;gap:14px;margin:8px 0 12px;">
-              <label class="checkbox-label"><input type="checkbox" id="gi-use-oci" checked ${isRunning ? "disabled" : ""} /> Auto-import <code>devcontainer.json</code> OCI image (<code>linux/arm64</code>)</label>
-              <label class="checkbox-label"><input type="checkbox" id="gi-post-create" checked ${isRunning ? "disabled" : ""} /> Run <code>postCreateCommand</code></label>
+              <label class="checkbox-label"><input type="checkbox" id="gi-use-oci" ${isRunning ? "disabled" : ""} /> Auto-import <code>devcontainer.json</code> OCI image (<code>linux/arm64</code>)</label>
+              <label class="checkbox-label"><input type="checkbox" id="gi-post-create" ${isRunning ? "disabled" : ""} /> Apply repository environment and run <code>postCreateCommand</code> and <code>postStartCommand</code></label>
               <label class="checkbox-label"><input type="checkbox" id="gi-hibernate" ${state.limits?.defaultAutoHibernate ? "checked" : ""} ${isRunning ? "disabled" : ""} /> Enable Scale-to-Zero Auto-Hibernate</label>
             </div>
             ${
@@ -5640,7 +5640,7 @@ function renderModal(): void {
             <div class="modal-actions">
               <button type="button" class="btn" id="modal-cancel">Close</button>
               ${
-                job?.status === "succeeded" && job.instanceId
+                job?.status !== "running" && job?.instanceId
                   ? `
                     <button type="button" class="btn" id="gi-open-ssh">💻 Setup SSH / VS Code</button>
                     <button type="button" class="btn btn-primary" id="gi-open-workspace">Open Workspace →</button>
@@ -5689,10 +5689,12 @@ function renderModal(): void {
 
     if (job?.status === "running") {
       const pollId = job.id;
-      window.setTimeout(async () => {
-        if (state.modal !== "git-import" || state.activeWorkspaceImport?.id !== pollId) return;
+      const form = document.getElementById("git-import-form");
+      const poll = async () => {
+        if (!form?.isConnected || state.modal !== "git-import" || state.activeWorkspaceImport?.id !== pollId) return;
         try {
           const { job: latest } = await api.getWorkspaceImport(pollId);
+          if (!form.isConnected || state.activeWorkspaceImport?.id !== pollId) return;
           state.activeWorkspaceImport = latest;
           if (latest.status !== "running") {
             await refreshInstances(false);
@@ -5700,10 +5702,18 @@ function renderModal(): void {
           if (state.modal === "git-import") {
             renderModal();
           }
-        } catch {
-          // ignore transient poll errors
+        } catch (err) {
+          if (!form.isConnected) return;
+          if (err instanceof Error && err.message === "Workspace import job not found") {
+            state.activeWorkspaceImport = null;
+            toast("Import status expired. Check your instances before retrying.", "error");
+            renderModal();
+            return;
+          }
+          window.setTimeout(poll, 2500);
         }
-      }, 900);
+      };
+      window.setTimeout(poll, 900);
     }
 
     document.getElementById("git-import-form")!.addEventListener("submit", async (e) => {
@@ -5738,7 +5748,7 @@ function renderModal(): void {
           autoStart: true
         });
         state.activeWorkspaceImport = started;
-        renderModal();
+        if (state.modal === "git-import") renderModal();
       } catch (err) {
         toast(err instanceof Error ? err.message : String(err), "error");
         if (submitBtn) {

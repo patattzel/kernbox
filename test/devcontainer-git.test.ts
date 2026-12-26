@@ -10,6 +10,7 @@ import { promisify } from "node:util";
 import {
   assertGitHostAllowed,
   buildDevcontainerEnvScript,
+  cloneGitRepoIntoDir,
   discoverDevcontainerInDir,
   formatDevcontainerCommand,
   parseDevcontainerJson,
@@ -28,6 +29,12 @@ test("parseGitRepoUrl, sanitizeGitBranch & assertGitHostAllowed validate HTTPS/s
   assert.equal(ghShort.repoName, "kernbox");
   assert.equal(ghShort.suggestedInstanceName, "kernbox");
 
+  assert.equal(parseGitRepoUrl("owner/app.git").cloneUrl, "https://github.com/owner/app.git");
+  assert.equal(formatDevcontainerCommand(["echo", ""]), "'echo' ''");
+  assert.throws(() => formatDevcontainerCommand("x".repeat(2001)), /2000/);
+  await assert.rejects(cloneGitRepoIntoDir({
+    repoUrl: "http://localhost/demo.git", token: "test", targetDir: "unused", allowInsecureHttp: true
+  }), /require HTTPS/);
   const fullUrl = parseGitRepoUrl("https://gitlab.com/team/My_App.git");
   assert.equal(fullUrl.displayUrl, "https://gitlab.com/team/My_App");
   assert.equal(fullUrl.suggestedInstanceName, "my-app");
@@ -134,6 +141,7 @@ test("E2E: MCP kernbox_open_repo clones real Git repo over HTTP, parses devconta
           "DEVCONTAINER_MODE": "kernbox_e2e_ok",
           "HOST_SECRET_STRIPPED": "\${localEnv:HOME}clean"
         },
+        "postStartCommand": "cat /work/.post-create-ok > /work/.post-start-ok",
         "postCreateCommand": "echo POST_CREATE_RAN:$DEVCONTAINER_MODE > /work/.post-create-ok",
         "customizations": {
           "vscode": {
@@ -263,6 +271,7 @@ test("E2E: MCP kernbox_open_repo clones real Git repo over HTTP, parses devconta
             memoryMiB: 256,
             cpus: 1,
             allowInsecureHttp: true,
+            runPostCreate: true,
             wait: true
           }
         }
@@ -290,6 +299,28 @@ test("E2E: MCP kernbox_open_repo clones real Git repo over HTTP, parses devconta
     assert.deepEqual(payload.job.vscodeExtensions, ["dbaeumer.vscode-eslint"]);
     assert.equal(payload.instance.status, "running");
 
+    // Without explicit trust, even a later boot must ignore both repository hooks and env.
+    const create = await fetch(`${baseUrl}/api/workspaces/import-git`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${fullTok}`, "content-type": "application/json" },
+      body: JSON.stringify({
+        repoUrl: `http://localhost:${gitPort}/demo-app.git`, allowInsecureHttp: true,
+        autoStart: false, distro: "alpine", name: "clone-only"
+      })
+    });
+    assert.equal(create.status, 202);
+    const { job: second } = await create.json();
+    const clone = await handle.vmManager.waitForWorkspaceImport(second.ownerId, second.id);
+    assert.equal(clone.status, "succeeded", clone.log);
+    assert.ok(clone.instanceId);
+    const boot = await handle.vmManager.startInstance(second.ownerId, clone.instanceId);
+    assert.equal(boot.startupCommand, "");
+    const clean = await handle.vmManager.execInInstance(second.ownerId, clone.instanceId, "/bin/sh", [
+      "-c", "test -f /work/README.md && test ! -e /work/.post-create-ok && test ! -e /etc/profile.d/kernbox-devcontainer-env.sh"
+    ]);
+    assert.equal(clean.exitCode, 0);
+    await handle.vmManager.stopInstance(second.ownerId, clone.instanceId);
+
     // 4. Verify REST /api/workspaces/imports lists the completed job
     const jobsRes = await fetch(`${baseUrl}/api/workspaces/imports`, {
       headers: { authorization: `Bearer ${fullTok}` }
@@ -307,6 +338,8 @@ test("E2E: MCP kernbox_open_repo clones real Git repo over HTTP, parses devconta
         command: [
           ". /etc/profile.d/kernbox-devcontainer-env.sh",
           'echo "README=$(cat /work/README.md)"',
+          'for i in 1 2 3 4 5; do [ -s /work/.post-start-ok ] && break; sleep 1; done',
+          'echo "START=$(cat /work/.post-start-ok)"',
           'echo "POST=$(cat /work/.post-create-ok)"',
           'echo "STRIP=$HOST_SECRET_STRIPPED"'
         ].join(" && ")
@@ -317,6 +350,7 @@ test("E2E: MCP kernbox_open_repo clones real Git repo over HTTP, parses devconta
     assert.equal(verifyJson.exitCode, 0, `Workspace verification failed: ${verifyJson.stderr}`);
     assert.ok(verifyJson.stdout.includes("README=# Demo Devcontainer Repo"));
     assert.ok(verifyJson.stdout.includes("POST=POST_CREATE_RAN:kernbox_e2e_ok"));
+    assert.ok(verifyJson.stdout.includes("START=POST_CREATE_RAN:kernbox_e2e_ok"));
     assert.ok(verifyJson.stdout.includes("STRIP=clean"));
 
     await fetch(`${baseUrl}/api/instances/${payload.instance.id}/stop`, {

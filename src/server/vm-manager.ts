@@ -676,7 +676,7 @@ export class VmManager {
     tailscaleAuthKey?: string;
     netbird?: Partial<InstanceNetBirdConfig>;
     netbirdSetupKey?: string;
-  }): Promise<InstanceView> {
+  }, workspace?: Parameters<InstanceStorage["createInstanceRecord"]>[1]): Promise<InstanceView> {
     const existing = await this.storage.listInstances(params.userId);
     if (existing.length >= this.config.maxInstancesPerUser) {
       throw new Error(`Instance limit reached (max ${this.config.maxInstancesPerUser} per user)`);
@@ -793,7 +793,7 @@ export class VmManager {
       startupCommand,
       tailscale,
       netbird
-    });
+    }, workspace);
 
     this.egressPolicies.set(this.key(params.userId, meta.id), meta.egressPolicy);
 
@@ -1795,6 +1795,15 @@ export class VmManager {
           });
         }
 
+        if (!restoreOpt) {
+          try {
+            await this.prepareDevcontainer(meta, paths.dir);
+          } catch (err) {
+            await vm.stop({ code: 1, reason: "Devcontainer setup failed" }).catch(() => {});
+            throw err;
+          }
+        }
+
         // Run optional startup command on fresh boots (restored snapshots already have their running state)
         if (!restoreOpt && !deferFoot && meta.startupCommand.trim()) {
           await this.spawnStartupTerminal(rt, meta).catch((err) => {
@@ -2761,7 +2770,6 @@ export class VmManager {
       useDevcontainerImage?: boolean;
       strictDevcontainerImage?: boolean;
       runPostCreate?: boolean;
-      ociAuth?: OciRegistryAuth;
       allowInsecureHttp?: boolean;
       memoryMiB?: number;
       cpus?: number;
@@ -2778,6 +2786,12 @@ export class VmManager {
     const parsedRepo = parseGitRepoUrl(params.repoUrl, { allowInsecureHttp: params.allowInsecureHttp });
     const branch = sanitizeGitBranch(params.branch);
 
+    const existingInstances = await this.storage.listInstances(userId);
+    if (existingInstances.length >= this.config.maxInstancesPerUser) {
+      throw new Error(`Instance limit reached (max ${this.config.maxInstancesPerUser} per user)`);
+    }
+
+    if (params.autoStart !== false) this.checkServerCapacity(userId);
     const existingActiveId = this.activeWorkspaceImportByUser.get(userId);
     if (existingActiveId) {
       const activeJob = this.workspaceImports.get(existingActiveId);
@@ -2785,11 +2799,6 @@ export class VmManager {
         throw new Error(`Another Git workspace import ("${activeJob.name}") is already running. Wait for it to finish.`);
       }
       this.activeWorkspaceImportByUser.delete(userId);
-    }
-
-    const existingInstances = await this.storage.listInstances(userId);
-    if (existingInstances.length >= this.config.maxInstancesPerUser) {
-      throw new Error(`Instance limit reached (max ${this.config.maxInstancesPerUser} per user)`);
     }
 
     const cleanName = (params.name?.trim() || parsedRepo.suggestedInstanceName).slice(0, 48);
@@ -2800,8 +2809,8 @@ export class VmManager {
     );
     const cpus = Math.max(1, Math.min(this.config.maxCpusPerInstance, Math.floor(params.cpus ?? this.config.defaultCpus)));
     const diskSizeGiB = sanitizeDiskSizeGiB(params.diskSizeGiB, this.config.defaultDiskGiB, this.config.maxDiskGiB);
-    const useDevcontainerImage = params.useDevcontainerImage !== false;
-    const runPostCreate = params.runPostCreate !== false;
+    const useDevcontainerImage = params.useDevcontainerImage === true || params.strictDevcontainerImage === true;
+    const runPostCreate = params.runPostCreate === true;
     const autoStart = params.autoStart !== false;
 
     const jobId = `ws-${crypto.randomBytes(6).toString("hex")}`;
@@ -2864,8 +2873,8 @@ export class VmManager {
           try {
             const parsedOci = parseOciImageRef(devc.image);
             // Reuse an existing cached OCI template matching this canonical image reference if available
-            const visibleTemplates = await this.templates.listVisible(userId);
-            const cached = visibleTemplates.find(
+            const owned = await this.templates.listOwned(userId);
+            const cached = owned.find(
               (t) => t.customDistroFile === "distro.ext4" && t.ociImage === parsedOci.canonical
             );
             if (cached) {
@@ -2875,6 +2884,7 @@ export class VmManager {
               job.ociImage = cached.ociImage;
               appendLog(`>>> Reusing cached OCI template "${cached.name}" (${cached.id}) for ${parsedOci.canonical}.\n`);
             } else {
+              if (owned.length >= this.config.maxTemplatesPerUser) throw new Error("Template quota full");
               appendLog(`>>> Pulling devcontainer linux/arm64 OCI image ${parsedOci.canonical}...\n`);
               const tmpDistroExt4 = path.join(tmpDir, "distro.ext4");
               const tmpDisk = path.join(tmpDir, "kwdata.img");
@@ -2883,7 +2893,6 @@ export class VmManager {
                 outputExt4Path: tmpDistroExt4,
                 tempDir: tmpDir,
                 distroSlug: parsedOci.suggestedName,
-                auth: params.ociAuth,
                 allowPrivateNetwork: this.config.allowPrivateNetwork,
                 allowedPrivateHosts: this.config.allowedPrivateHosts,
                 allowInsecureHttp: params.allowInsecureHttp,
@@ -2927,7 +2936,7 @@ export class VmManager {
                 job.ociImage = ociRes.canonicalRef;
                 appendLog(`>>> Cached OCI template "${savedTpl.name}" (${savedTpl.id}).\n`);
               } else {
-                appendLog(`>>> Template quota full (${this.config.maxTemplatesPerUser}); falling back to ${fallbackDistro}.\n`);
+                throw new Error("Template quota full");
               }
             }
           } catch (ociErr) {
@@ -2940,7 +2949,7 @@ export class VmManager {
         }
 
         job.distro = resolvedDistro;
-        const startupCommand = (params.startupCommand ?? devc?.postStartCommand ?? "").trim().slice(0, 2000);
+        const startupCommand = (params.startupCommand ?? (runPostCreate ? devc?.postStartCommand : undefined) ?? "").trim().slice(0, 2000);
 
         appendLog(`>>> Creating workspace instance "${cleanName}"...\n`);
         const created = await this.createInstance({
@@ -2958,57 +2967,23 @@ export class VmManager {
           diskSizeGiB,
           network: params.network !== false,
           autoHibernate: params.autoHibernate,
-          startupCommand
+          startupCommand,
+          autoStart
+        }, {
+          repoDir,
+          setup: devc && runPostCreate
+            ? { envScript: buildDevcontainerEnvScript(devc), command: devc.postCreateCommand }
+            : undefined
         });
         job.instanceId = created.id;
-
-        // Place the cloned repository directly into the instance's /work directory
-        const instPaths = this.storage.instancePaths(userId, created.id);
-        await fsp.rm(instPaths.workDir, { recursive: true, force: true }).catch(() => {});
-        try {
-          await fsp.rename(repoDir, instPaths.workDir);
-        } catch {
-          await this.storage.copyDirRecursive(repoDir, instPaths.workDir);
-        }
         appendLog(`>>> Repository mounted into /work for instance ${created.id}.\n`);
 
         if (autoStart) {
           appendLog(`>>> Booting workspace VM (${created.id})...\n`);
           await this.startInstance(userId, created.id);
 
-          if (devc && (Object.keys(devc.containerEnv).length > 0 || Object.keys(devc.remoteEnv).length > 0)) {
-            const envScript = buildDevcontainerEnvScript(devc);
-            const envB64 = Buffer.from(envScript, "utf8").toString("base64");
-            await this.execInInstance(
-              userId,
-              created.id,
-              "/bin/sh",
-              [
-                "-c",
-                `mkdir -p /etc/profile.d && printf '%s' '${envB64}' | base64 -d > /etc/profile.d/kernbox-devcontainer-env.sh && chmod 644 /etc/profile.d/kernbox-devcontainer-env.sh`
-              ],
-              { user: "root" }
-            );
-            appendLog(`>>> Configured /etc/profile.d/kernbox-devcontainer-env.sh.\n`);
-          }
-
-          if (devc?.postCreateCommand && runPostCreate) {
-            appendLog(`>>> Running postCreateCommand: ${devc.postCreateCommand}\n`);
-            const postScript = [
-              "[ -r /etc/profile.d/kernbox-oci-env.sh ] && . /etc/profile.d/kernbox-oci-env.sh",
-              "[ -r /etc/profile.d/kernbox-devcontainer-env.sh ] && . /etc/profile.d/kernbox-devcontainer-env.sh",
-              devc.postCreateCommand
-            ].join("; ");
-            const res = await this.execInInstance(userId, created.id, "/bin/sh", ["-c", postScript], {
-              cwd: "/work",
-              timeoutMs: Math.min(this.config.blueprintBuildTimeoutMs, 600_000),
-              onStdout: (chunk) => appendLog(chunk),
-              onStderr: (chunk) => appendLog(chunk)
-            });
-            if (res.exitCode !== 0) {
-              throw new Error(`postCreateCommand exited with code ${res.exitCode}`);
-            }
-          }
+        } else {
+          appendLog(">>> Workspace configured. First-boot setup is pending until you start the VM.\n");
         }
 
         job.finishedAt = new Date().toISOString();
@@ -3592,12 +3567,43 @@ export class VmManager {
     return "[ ! -r /etc/profile.d/kernbox-oci-env.sh ] || . /etc/profile.d/kernbox-oci-env.sh\n";
   }
 
+  private async prepareDevcontainer(meta: InstanceMeta, dir: string): Promise<void> {
+    // Kept outside /work so a repository cannot opt itself in. Deferred boots use the same path.
+    const file = path.join(dir, "devcontainer-setup.json");
+    const raw = await fsp.readFile(file, "utf8").catch((err: NodeJS.ErrnoException) => {
+      if (err.code !== "ENOENT") throw err;
+      return undefined;
+    });
+    if (raw === undefined) return;
+    const setup: { envScript: string; command?: string } = JSON.parse(raw);
+    const encoded = Buffer.from(setup.envScript).toString("base64");
+    const target = "/etc/profile.d/kernbox-devcontainer-env.sh";
+    const result = await this.execInInstance(meta.userId, meta.id, "/bin/sh", ["-c",
+      `mkdir -p /etc/profile.d && printf '%s' '${encoded}' | base64 -d > ${target} && chmod 644 ${target}`
+    ], { user: "root" });
+    if (result.exitCode !== 0 || result.timedOut) throw new Error("Could not install devcontainer environment");
+    // Consume before invoking user code. A failed non-idempotent command must never be retried silently.
+    await fsp.unlink(file);
+    if (!setup.command) return;
+    const job = this.workspaceImports.get(this.activeWorkspaceImportByUser.get(meta.userId) ?? "");
+    const append = (chunk: string) => {
+      if (job?.instanceId === meta.id) job.log = (job.log + chunk).slice(-128 * 1024);
+    };
+    append(">>> Running postCreateCommand\n");
+    const res = await this.execInInstance(meta.userId, meta.id, "/bin/sh", ["-c",
+      `. ${target} || exit 1\n${setup.command}`
+    ], { cwd: "/work", timeoutMs: this.config.blueprintBuildTimeoutMs, onStdout: append, onStderr: append });
+    if (res.timedOut) throw new Error("postCreateCommand timed out");
+    if (res.exitCode !== 0) throw new Error(`postCreateCommand exited with code ${res.exitCode}`);
+  }
+
   private async spawnStartupTerminal(rt: RunningInstance, meta: InstanceMeta): Promise<void> {
     const cmd = meta.startupCommand.trim();
     if (!cmd || !rt.vm || rt.status !== "running") return;
     const secretEnv = this.buildRuntimeEnv(rt, await this.secrets.resolveEffectiveSecrets(meta.userId, meta.id));
     const script = `[ -f /etc/profile ] && . /etc/profile >/dev/null 2>&1 || true\n` +
-      (meta.customDistroFile ? this.ociEnvironment() : "") + `cd /work 2>/dev/null || true\n${cmd}`;
+      (meta.customDistroFile ? this.ociEnvironment() : "") +
+      "[ ! -r /etc/profile.d/kernbox-devcontainer-env.sh ] || . /etc/profile.d/kernbox-devcontainer-env.sh\n" + `cd /work 2>/dev/null || true\n${cmd}`;
     const pty = await rt.vm.spawn("/bin/sh", ["-c", script], {
       cols: 100,
       rows: 30,
