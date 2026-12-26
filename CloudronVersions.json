@@ -2572,6 +2572,60 @@
       "creationDate": "Sat, 26 Dec 2026 17:39:54 GMT",
       "ts": "Sat, 26 Dec 2026 17:39:54 GMT",
       "publishState": "published"
+    },
+    "0.21.1": {
+      "manifest": {
+        "id": "org.kernbox.cloudronapp",
+        "title": "Kernbox",
+        "author": "Kernbox Contributors",
+        "tagline": "Multi-user personal Linux playgrounds powered by unkernel",
+        "description": "Kernbox gives each Cloudron user personal Alpine Linux, Debian 13 and BusyBox environments with Cloudron sign-in, persistent storage and browser terminals.\n\n### Highlights\n\n- Save running server VMs to a RAM checkpoint and resume on demand. Automatic hibernation is opt-in on Cloudron.\n- Connect VS Code, Cursor or a terminal through SSH over WebSocket without opening an inbound SSH port.\n- Import linux/arm64 OCI images into reusable templates and choose between framebuffer and Wayland desktops.\n- Route HTTP and WebSocket traffic through custom domains and wildcard previews.\n- Use scoped API tokens or MCP OAuth to connect tools and run asynchronous tasks.\n\n[Documentation and demos](https://patattzel.github.io/kernbox/)",
+        "version": "0.21.1",
+        "healthCheckPath": "/health",
+        "httpPort": 3000,
+        "multiDomain": true,
+        "manifestVersion": 2,
+        "memoryLimit": 2147483648,
+        "minBoxVersion": "10.0.0",
+        "addons": {
+          "localstorage": {},
+          "oidc": {
+            "loginRedirectUri": "/auth/callback",
+            "logoutRedirectUri": "/"
+          }
+        },
+        "tags": [
+          "linux",
+          "terminal",
+          "desktop",
+          "sandbox",
+          "playground",
+          "developer",
+          "wasm",
+          "pwa",
+          "mcp"
+        ],
+        "website": "https://github.com/patattzel/kernbox",
+        "documentationUrl": "https://patattzel.github.io/kernbox/",
+        "packageUrl": "https://github.com/patattzel/kernbox",
+        "packagerName": "patattzel",
+        "packagerUrl": "https://github.com/patattzel",
+        "contactEmail": "patattzel@users.noreply.github.com",
+        "iconUrl": "https://raw.githubusercontent.com/patattzel/kernbox/main/logo.png",
+        "mediaLinks": [
+          "https://raw.githubusercontent.com/patattzel/kernbox/main/docs/screenshot.png",
+          "https://raw.githubusercontent.com/patattzel/kernbox/main/docs/screenshot-hibernate.png",
+          "https://raw.githubusercontent.com/patattzel/kernbox/main/docs/screenshot-ssh.png",
+          "https://raw.githubusercontent.com/patattzel/kernbox/main/docs/screenshot-templates.png",
+          "https://raw.githubusercontent.com/patattzel/kernbox/main/docs/screenshot-mobile.png"
+        ],
+        "changelog": "Show the actual Git workspace distribution, keep dismissed jobs and deleted workspaces out of the import dialog, and explain how to free a server slot.",
+        "postInstallMessage": "### Welcome to Kernbox\n\n1. Open the app URL and sign in with your **Cloudron account** (OpenID Connect is pre-configured automatically).\n2. Click **+ New** in the sidebar to create your first Alpine, Debian, or BusyBox playground — choose **☁️ Server** (always-on, MCP, `/exec`, NetBird) or **💻 Browser** (runs locally on your own device CPU/RAM with 0% server load & `/work` sync), and optionally enable **🖥️ Graphical Desktop (`/dev/fb0`)**.\n3. On mobile (iOS Safari / Android Chrome), use **Add to Home Screen** / **Install App** for the full-screen Termius-style PWA experience.\n4. Open **Settings** on any instance to toggle **Keep running**, **Auto-start after restart**, configure a **Startup Command** (`sh /work/boot.sh` / Gitea Runner), view its **Private Mesh DNS** (`<name>.kernbox.local` for internal VM-to-VM networking), or enable **Tailscale / Headscale** or **NetBird** Mesh VPN.\n5. Open **🔌 API / MCP** in the sidebar footer to create scoped Personal Access Tokens (`kbx_...`) for `POST /api/instances/:id/exec`, n8n, iOS Shortcuts, or connecting AI agents via `/mcp`.\n6. Files saved inside `/work` inside any VM are mounted directly to `/app/data` on Cloudron and included in your Cloudron backups.\n\n### Tuning Quotas & Limits\n\nYou can customize per-user quotas, guest RAM/CPU limits, idle auto-stop timeouts, upload/import limits, and private network rules by editing `/app/data/env.sh` via the Cloudron File Manager and restarting the app.",
+        "dockerImage": "ghcr.io/patattzel/kernbox:0.21.1"
+      },
+      "creationDate": "Sat, 26 Dec 2026 18:20:18 GMT",
+      "ts": "Sat, 26 Dec 2026 18:20:18 GMT",
+      "publishState": "published"
     }
   }
 }
