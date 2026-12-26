@@ -32,6 +32,7 @@ import {
   type UserLimits,
   type WorkFileEntry
 } from "./api";
+import { STARTER_BLUEPRINT_PRESETS as BLUEPRINT_PRESETS } from "../server/blueprints";
 import { BrowserVmManager } from "./browser-vm";
 import {
   buildDesktopInstallScript,
@@ -46,193 +47,6 @@ const DESKTOP_TAB_ID = "__desktop__";
 
 const K3S_STARTUP_PRESET =
   "sh -c 'if ! command -v k3s >/dev/null 2>&1; then curl -sfL https://get.k3s.io | INSTALL_K3S_SKIP_ENABLE=true sh -; fi; exec k3s server --disable=traefik --write-kubeconfig-mode=644'";
-
-interface BlueprintPreset {
-  id: string;
-  label: string;
-  name: string;
-  distro: DistroId;
-  description: string;
-  recipe: string;
-  startupCommand?: string;
-  desktop?: boolean;
-  desktopBackend?: DesktopBackend;
-  memoryMiB?: number;
-  cpus?: number;
-  diskSizeGiB?: number;
-}
-
-const BLUEPRINT_PRESETS: BlueprintPreset[] = [
-  {
-    id: "rakazo-agent-alpine",
-    label: "🚀 Rakazo Agent Sandbox (Alpine)",
-    name: "rakazo-agent-sandbox",
-    distro: "alpine",
-    description: "Rakazo AI agent sandbox with git, Python 3, Node.js, curl, jq & ripgrep",
-    recipe: [
-      'grep -q "/community" /etc/apk/repositories || sed -n "s#/main#/community#p" /etc/apk/repositories >> /etc/apk/repositories',
-      "apk add --no-cache git python3 py3-pip nodejs npm curl jq ripgrep bash openssh-client ca-certificates",
-      "git --version && python3 --version && node -v && rg --version && jq --version"
-    ].join("\n")
-  },
-  {
-    id: "rakazo-agent-debian",
-    label: "🚀 Rakazo Agent Sandbox (Debian)",
-    name: "rakazo-agent-debian",
-    distro: "debian",
-    description: "Debian 13 Rakazo AI agent sandbox with git, Python 3, Node.js, curl, jq & ripgrep",
-    recipe: [
-      "apt-get update -q",
-      "apt-get install -y --no-install-recommends git python3 python3-venv python3-pip nodejs npm curl jq ripgrep bash openssh-client ca-certificates",
-      "apt-get clean && rm -rf /var/lib/apt/lists/*",
-      "git --version && python3 --version && node -v && rg --version && jq --version"
-    ].join("\n")
-  },
-  {
-    id: "computer-use-desktop",
-    label: "🖥️ Computer-Use Desktop (Debian)",
-    name: "computer-use-desktop",
-    distro: "debian",
-    desktop: true,
-    desktopBackend: "fbdev",
-    memoryMiB: 1024,
-    cpus: 2,
-    diskSizeGiB: 8,
-    description: "AI Computer-Use GUI sandbox (Xorg fbdev + Openbox + xterm + xdotool + Python 3) ready for MCP screenshot & evdev input",
-    startupCommand: "/usr/local/bin/start-computer-use-desktop",
-    recipe: [
-      "export DEBIAN_FRONTEND=noninteractive",
-      "apt-get update -q",
-      "apt-get install -y --no-install-recommends xserver-xorg-core xserver-xorg-video-fbdev xserver-xorg-input-evdev xinit openbox tint2 xterm xdotool xclip x11-xkb-utils fonts-dejavu-core python3 python3-pip curl jq git ca-certificates",
-      "cat > /usr/local/bin/start-computer-use-desktop <<'EOF'",
-      "#!/bin/sh",
-      "set -e",
-      "export DISPLAY=:0",
-      "mkdir -p /root/.config/openbox",
-      "if ! pgrep -x Xorg >/dev/null 2>&1; then",
-      "  Xorg :0 -nolisten tcp -noreset >/tmp/xorg.log 2>&1 &",
-      "  for i in $(seq 1 30); do [ -S /tmp/.X11-unix/X0 ] && break; sleep 0.2; done",
-      "fi",
-      "pgrep -x openbox >/dev/null 2>&1 || openbox >/tmp/openbox.log 2>&1 &",
-      "pgrep -x tint2 >/dev/null 2>&1 || tint2 >/tmp/tint2.log 2>&1 &",
-      "pgrep -x xterm >/dev/null 2>&1 || xterm -fa 'DejaVu Sans Mono' -fs 11 -geometry 96x28+24+24 >/tmp/xterm.log 2>&1 &",
-      "echo 'Computer-Use Desktop ready on DISPLAY=:0'",
-      "sleep infinity",
-      "EOF",
-      "chmod 755 /usr/local/bin/start-computer-use-desktop",
-      "apt-get clean && rm -rf /var/lib/apt/lists/*"
-    ].join("\n")
-  },
-  {
-    id: "wayland-desktop-debian",
-    label: "🪟 Wayland Desktop (Debian + wland)",
-    name: "wayland-desktop-debian",
-    distro: "debian",
-    desktop: true,
-    desktopBackend: "wayland",
-    memoryMiB: 1024,
-    cpus: 2,
-    diskSizeGiB: 8,
-    description: "Native multi-window Wayland compositor (wland) with foot terminal, Mousepad editor, XWayland & Mesa",
-    startupCommand: "wland foot",
-    recipe: [
-      "export DEBIAN_FRONTEND=noninteractive",
-      "apt-get update -q",
-      "apt-get install -y --no-install-recommends foot mousepad xwayland wl-clipboard libwayland-client0 libwayland-egl1 libegl1 libgles2 libvulkan1 mesa-vulkan-drivers dbus-x11 fonts-dejavu-core fonts-liberation git curl jq ca-certificates",
-      "apt-get clean && rm -rf /var/lib/apt/lists/*",
-      "foot --version && which wland || true"
-    ].join("\n")
-  },
-  {
-    id: "agent-alpine",
-    label: "🤖 Agent Toolkit (Alpine)",
-    name: "agent-base-alpine",
-    distro: "alpine",
-    description: "git, uv, Go, Python 3, ripgrep, jq, curl, bash & OpenSSH",
-    recipe: [
-      'grep -q "/community" /etc/apk/repositories || sed -n "s#/main#/community#p" /etc/apk/repositories >> /etc/apk/repositories',
-      "apk add --no-cache git curl bash jq ripgrep python3 py3-pip go openssh-client ca-certificates",
-      "curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh",
-      "kernbox-compat /usr/local/bin/uv >/dev/null 2>&1 || true",
-      "git --version && uv --version && go version"
-    ].join("\n")
-  },
-  {
-    id: "agent-debian",
-    label: "🤖 Agent Toolkit (Debian)",
-    name: "agent-base-debian",
-    distro: "debian",
-    description: "Debian 13 with git, uv, Go, Python 3, ripgrep, jq & build tools",
-    recipe: [
-      "apt-get update -q",
-      "apt-get install -y --no-install-recommends git curl jq ripgrep python3 python3-venv golang-go openssh-client ca-certificates",
-      "curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh",
-      "kernbox-compat /usr/local/bin/uv >/dev/null 2>&1 || true",
-      "apt-get clean",
-      "git --version && uv --version && go version"
-    ].join("\n")
-  },
-  {
-    id: "dev-node-py",
-    label: "🌐 Node + Python (Alpine)",
-    name: "dev-node-python",
-    distro: "alpine",
-    description: "git, Node.js, npm, Python 3, uv, ripgrep & jq",
-    recipe: [
-      'grep -q "/community" /etc/apk/repositories || sed -n "s#/main#/community#p" /etc/apk/repositories >> /etc/apk/repositories',
-      "apk add --no-cache git curl bash jq ripgrep nodejs npm python3 ca-certificates",
-      "curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh",
-      "kernbox-compat /usr/local/bin/uv >/dev/null 2>&1 || true",
-      "node -v && uv --version"
-    ].join("\n")
-  },
-  {
-    id: "zeronetx-tor",
-    label: "🧅 ZeroNetX + Tor (Debian)",
-    name: "zeronetx-tor",
-    distro: "debian",
-    description: "Debian 13 with Tor hidden services + ZeroNetX on :43110 (pair with a Custom Domain or Wildcard Subdomain)",
-    recipe: [
-      "printf '#!/bin/sh\\nexit 101\\n' > /usr/sbin/policy-rc.d && chmod +x /usr/sbin/policy-rc.d",
-      "echo '>>> Installing Debian 13 packages (background service start is intentionally paused during template build)...'",
-      "apt-get update -q",
-      "apt-get install -y --no-install-recommends curl ca-certificates tor python3 python3-venv python3-pip python3-setuptools python3-gevent python3-msgpack python3-base58 python3-socks python3-rsa python3-pyasn1 python3-websocket python3-maxminddb",
-      "rm -f /usr/sbin/policy-rc.d",
-      "update-rc.d tor disable 2>/dev/null || true; chmod -x /etc/init.d/tor 2>/dev/null || true",
-      "rm -rf /home/user/ZeroNetX && mkdir -p /home/user/ZeroNetX/plugins/NameYo /home/user/ZeroNetX/plugins/PeerMessage /home/user/ZeroNetX/data /home/user/tor-data",
-      "curl -fsSL https://github.com/ZeroNetX/ZeroNet/archive/refs/heads/py3-latest.tar.gz | tar -xz --strip-components=1 -C /home/user/ZeroNetX",
-      "curl -fsSL https://github.com/ZeroNetX/ZeroNet-Plugins/archive/refs/heads/master.tar.gz | tar -xz --strip-components=1 -C /home/user/ZeroNetX/plugins",
-      "curl -fsSL https://github.com/ZeroNetX/Plugin-NameYo/archive/refs/heads/master.tar.gz | tar -xz --strip-components=1 -C /home/user/ZeroNetX/plugins/NameYo",
-      "curl -fsSL https://github.com/ZeroNetX/Plugin-PeerMessage/archive/refs/heads/py3.tar.gz | tar -xz --strip-components=1 -C /home/user/ZeroNetX/plugins/PeerMessage",
-      "sed -i 's/yield self\\.formatRedirect(url)/yield from self.formatRedirect(url)/' /home/user/ZeroNetX/src/Ui/UiRequest.py",
-      "python3 -m venv --system-site-packages /opt/zeronetx-venv",
-      "/opt/zeronetx-venv/bin/pip install --no-cache-dir --no-build-isolation --prefer-binary gevent-ws https://github.com/ZeroNetX/pymerkletools/archive/refs/heads/dev.tar.gz",
-      "/opt/zeronetx-venv/bin/pip install --no-cache-dir --only-binary :all: coincurve || true",
-      "cat <<'TORCFG' > /etc/tor/torrc.kernbox",
-      "SocksPort 127.0.0.1:9052",
-      "ControlPort 127.0.0.1:9053",
-      "CookieAuthentication 1",
-      "DataDirectory /home/user/tor-data",
-      "TORCFG",
-      "cat <<'LAUNCHER' > /usr/local/bin/start-zeronetx",
-      "#!/bin/sh",
-      "set -eu",
-      "mkdir -p /home/user/tor-data /home/user/ZeroNetX/data /work/zeronet-log",
-      "chmod 700 /home/user/tor-data",
-      "tor -f /etc/tor/torrc.kernbox --RunAsDaemon 1",
-      "for _ in 1 2 3 4 5 6 7 8 9 10; do [ -f /home/user/tor-data/control_auth_cookie ] && break; sleep 1; done",
-      "cd /home/user/ZeroNetX",
-      "exec /opt/zeronetx-venv/bin/python3 /home/user/ZeroNetX/zeronet.py --config_file /home/user/ZeroNetX/zeronet.conf --data_dir /home/user/ZeroNetX/data --log_dir /work/zeronet-log --ui_ip 127.0.0.1 --ui_port 43110 --open_browser False --tor enable --tor_controller 127.0.0.1:9053 --tor_proxy 127.0.0.1:9052 --connected_limit 32",
-      "LAUNCHER",
-      "chmod +x /usr/local/bin/start-zeronetx",
-      "ln -sf /usr/local/bin/start-zeronetx /home/user/ZeroNetX/start.sh",
-      "chown -R user:user /home/user/ZeroNetX /home/user/tor-data",
-      "apt-get clean && rm -rf /var/lib/apt/lists/*",
-      "tor --version && su -s /bin/sh user -c '/opt/zeronetx-venv/bin/python3 /home/user/ZeroNetX/zeronet.py --version'"
-    ].join("\n"),
-    startupCommand: "exec /usr/local/bin/start-zeronetx"
-  }
-];
 
 const BRAND_SVG = `<svg class="brand-icon" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
   <rect width="64" height="64" rx="14" fill="#0f172a"/>
@@ -1169,7 +983,7 @@ async function handleStart(id: string, opts?: { cold?: boolean }): Promise<void>
     } else {
       await api.startInstance(id, opts);
       state.selectedId = id;
-      state.activeTabId = "default";
+      state.activeTabId = raw?.desktop ? DESKTOP_TAB_ID : "default";
       await refreshInstances(true);
       toast(wasHibernated ? "Instance woke from hibernation" : "Instance booted", "success");
     }
@@ -1232,11 +1046,11 @@ async function handleRestart(id: string): Promise<void> {
       await browserVms.stop(id);
       await browserVms.start(raw);
       const tabs = browserVms.getTerminalSummaries(id);
-      state.activeTabId = tabs[0]?.id ?? null;
+      state.activeTabId = raw.desktop ? DESKTOP_TAB_ID : tabs[0]?.id ?? null;
       toast("Browser-VM restarted", "success");
     } else {
       await api.restartInstance(id);
-      state.activeTabId = "default";
+      state.activeTabId = raw?.desktop ? DESKTOP_TAB_ID : "default";
       await refreshInstances(true);
       toast("Instance restarted", "success");
     }
@@ -2233,6 +2047,11 @@ function renderModal(): void {
                       <input type="checkbox" id="new-autostart-boot" />
                       <span>Auto-start after app / container restart</span>
                     </label>
+
+                  </div>
+                </details>
+              </div>
+
                     <div class="field" style="margin-top:8px;margin-bottom:0;">
                       <div style="display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:5px;flex-wrap:wrap;">
                         <label for="new-startup-cmd" style="margin:0;">Startup Command (optional)</label>
@@ -2244,10 +2063,6 @@ function renderModal(): void {
                       </div>
                       <textarea id="new-startup-cmd" class="input" rows="2" placeholder="e.g. sh /work/boot.sh" autocapitalize="off" autocorrect="off" autocomplete="off" spellcheck="false">${escapeHtml(initialTpl?.startupCommand || "")}</textarea>
                     </div>
-                  </div>
-                </details>
-              </div>
-
               <label class="checkbox-row" style="margin-top:12px;">
                 <input type="checkbox" id="new-autostart" checked />
                 <span>Start instance immediately</span>
@@ -2350,6 +2165,11 @@ function renderModal(): void {
       if (panelBase) panelBase.style.display = mode === "base" ? "block" : "none";
       if (panelTpl) panelTpl.style.display = mode === "template" ? "block" : "none";
       if (mode === "base") {
+        if (chosenTemplateId) {
+          const startup = document.getElementById("new-startup-cmd") as HTMLTextAreaElement;
+          const previous = state.templates.find(t => t.id === chosenTemplateId);
+          if (startup.value === previous?.startupCommand) startup.value = "";
+        }
         chosenTemplateId = null;
         const diskSel = document.getElementById("new-disk") as HTMLSelectElement | null;
         if (diskSel) {
@@ -2491,7 +2311,7 @@ function renderModal(): void {
           ? Math.min(1440, parsedIdleTimeout)
           : undefined;
       const autoStartOnBoot = chosenCompute === "server" && (document.getElementById("new-autostart-boot") as HTMLInputElement).checked;
-      const startupCommand = chosenCompute === "server" ? (document.getElementById("new-startup-cmd") as HTMLTextAreaElement).value.trim() : "";
+      const startupCommand = (document.getElementById("new-startup-cmd") as HTMLTextAreaElement).value.trim();
       const autoStart = (document.getElementById("new-autostart") as HTMLInputElement).checked;
       const includeTemplateWork =
         (document.getElementById("new-tpl-include-work") as HTMLInputElement | null)?.checked ?? true;
@@ -4740,11 +4560,9 @@ function renderModal(): void {
         if (!preset) return;
         btn.disabled = true;
         try {
-          await api.updateTemplate(id, {
-            description: preset.description,
-            startupCommand: preset.startupCommand || ""
-          });
           const { job } = await api.rebuildTemplate(id, {
+            description: preset.description,
+            startupCommand: preset.startupCommand || "",
             recipe: preset.recipe,
             desktop: preset.desktop,
             desktopBackend: preset.desktopBackend
@@ -4806,8 +4624,8 @@ function renderModal(): void {
       bpSubmitEl.textContent = editingTemplateId ? "Rebuilding VM..." : "Starting build VM...";
       try {
         if (editingTemplateId) {
-          await api.updateTemplate(editingTemplateId, { description, startupCommand, keepAlive, shared });
           const { job } = await api.rebuildTemplate(editingTemplateId, {
+            description, startupCommand, keepAlive, shared,
             recipe,
             diskSizeGiB,
             desktop,
@@ -6793,6 +6611,8 @@ function renderApp(connectIfRunning: boolean): void {
   const desktopHostEl = document.getElementById("desktop-host")!;
 
   // Terminal & Desktop tabs bar
+  // Do not recreate a disposed terminal while an asynchronous shutdown is in flight.
+  if (isRunning && ["stop", "restart", "hibernate"].some(action => state.busyAction === action + ":" + inst.id)) return;
   if (isRunning) {
     tabbarEl.style.display = "flex";
     const isDesktopActive = inst.desktop && state.activeTabId === DESKTOP_TAB_ID;

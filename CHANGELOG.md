@@ -2,6 +2,20 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.20.1] - 2026-12-26
+
+### Fixed
+
+- Start the Wayland preset's foot terminal once the Desktop connection is listening. Validate required applications during the build.
+- Use a single set of blueprints for the UI and server. Configure Xorg for the VM framebuffer and input devices, keep user settings under HOME and wait for the display.
+- Check Tor control authentication and SOCKS availability before starting ZeroNetX.
+- Run startup commands on fresh browser VM boots and preserve the working template settings if a rebuild fails.
+- Recover sparse space on small disk images after expansion when the host reserves unwritten blocks.
+
+### Updating
+
+Open Templates & Blueprints and use **Update Preset** for saved Computer-Use, Wayland and ZeroNetX recipes. Review any custom edits first. Rebuilding a template affects new instances only. Existing server VMs using the exact startup command `wland foot` get the new startup timing on a fresh boot. Open Desktop to connect.
+
 ## [0.20.0] - 2026-12-26
 
 ### Added

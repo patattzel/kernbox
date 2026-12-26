@@ -59,6 +59,7 @@ interface ClosableMedia {
 }
 
 export interface BrowserVmRecord {
+  pendingWaylandFoot?: boolean;
   instanceId: string;
   status: "starting" | "running" | "stopping" | "error";
   errorMessage?: string;
@@ -818,7 +819,12 @@ export class BrowserVmManager {
         }
 
         rec.vm = vm;
+        const startup = !decodedRestore ? inst.startupCommand?.trim() : "";
+        rec.pendingWaylandFoot = enableWayland && startup === "wland foot";
         rec.status = "running";
+        if (startup && !rec.pendingWaylandFoot) {
+          await this.runCommandInNewTab(inst, "⚡ Startup", `cd /work || exit 1\n${startup}`);
+        }
 
         // Re-attach surviving detachable PTYs from a restored browser snapshot
         if (restoreTtys.length > 0) {
@@ -953,6 +959,18 @@ export class BrowserVmManager {
     this.pumpTabOutput(rec, tab);
     this.onChangeCallback();
     return tab;
+  }
+
+  async startPendingWaylandFoot(inst: InstanceView): Promise<void> {
+    const rec = this.records.get(inst.id);
+    if (!rec?.pendingWaylandFoot) return;
+    rec.pendingWaylandFoot = false;
+    try {
+      await this.runCommandInNewTab(inst, "⚡ Startup", "cd /work && exec wland foot");
+    } catch (err) {
+      rec.pendingWaylandFoot = true;
+      throw err;
+    }
   }
 
   async runCommandInNewTab(inst: InstanceView, title: string, script: string): Promise<LocalTerminalTab> {

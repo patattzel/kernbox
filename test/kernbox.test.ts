@@ -1651,6 +1651,24 @@ describe("Kernbox multi-user API, real unkernel VM lifecycle, storage & WebSocke
     const builtTplId = finalJob.templateId;
     assert.match(finalJob.log, /BP_TOOL_V1/);
 
+    // A failed rebuild must not apply pending edits to the working image.
+    const failed = await alice.json<{ job: { id: string } }>(`/api/templates/${builtTplId}/rebuild`, {
+      method: "POST",
+      body: JSON.stringify({ recipe: "exit 23", startupCommand: "echo WRONG", shared: true })
+    });
+    assert.equal(failed.status, 202);
+    let status = "running";
+    for (let i = 0; i < 60 && status === "running"; i++) {
+      await new Promise(r => setTimeout(r, 250));
+      const poll = await alice.json<{ job: { status: string } }>(`/api/templates/builds/${failed.data.job.id}`);
+      status = poll.data.job.status;
+    }
+    assert.equal(status, "failed");
+    const saved = await alice.json<{ templates: Array<{ id: string; startupCommand: string; shared: boolean }> }>("/api/templates");
+    const unchanged = saved.data.templates.find(t => t.id === builtTplId);
+    assert.equal(unchanged?.startupCommand, "echo BP_BOOT");
+    assert.equal(unchanged?.shared, false);
+
     // Rebuild the same template with V2 recipe
     const rebuildStart = await alice.json<{ job: { id: string } }>(`/api/templates/${builtTplId}/rebuild`, {
       method: "POST",

@@ -518,6 +518,7 @@ export class WaylandViewController {
       this.wland = wl;
       this.setStatus("Wayland ready · waiting for apps (run `wland <app>`)");
       this.renderTaskbar();
+      if (inst.computeMode === "browser") await this.browserVms.startPendingWaylandFoot(inst);
     } catch (err) {
       if (seq !== this.mountSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
