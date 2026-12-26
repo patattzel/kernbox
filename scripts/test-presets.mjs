@@ -15,8 +15,8 @@ const checks = {
   "wayland-desktop-debian": "pgrep -x foot && command -v mousepad",
   "zeronetx-tor": [
     // The first request must be a deep link, before the homepage has ever loaded.
-    "curl -fsS --max-time 15 http://127.0.0.1:43110/Config | grep -q 'uimedia/plugins/uiconfig/config.html'",
-    "curl -fsS --max-time 15 http://127.0.0.1:43110/Plugins | grep -q 'uimedia/plugins/plugin_manager/plugin_manager.html'",
+    "curl -fsS --max-time 15 http://127.0.0.1:43110/Config | grep -Fq 'file_inner_path = \"uimedia/plugins/uiconfig/config'",
+    "curl -fsS --max-time 15 http://127.0.0.1:43110/Plugins | grep -Fq 'file_inner_path = \"uimedia/plugins/plugin_manager/plugin_manager'",
     "curl -fsS --max-time 3 -o /dev/null http://127.0.0.1:43110/",
     "pgrep -x tor",
     "zeronetx-tor-status | grep -E '^Tor bootstrap: [0-9]+% [|] circuit established: (yes|no)$'"
