@@ -24,7 +24,7 @@ RUN npm run build \
 FROM node:24.22.3-bookworm-slim AS runtime
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends e2fsprogs ca-certificates curl \
+    && apt-get install -y --no-install-recommends e2fsprogs ca-certificates curl git \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app

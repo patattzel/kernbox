@@ -1,4 +1,4 @@
-# REST API, OpenAPI 3.1 & MCP 2026 Server (30 Tools)
+# REST API, OpenAPI 3.1 & MCP 2026 Server (31 Tools)
 
 Kernbox isn't just a browser UI — it ships with a complete **OpenAPI 3.1 REST API** and a built-in **Model Context Protocol (MCP 2026)** Streamable HTTP server at `/mcp` with **30 tools**, **OAuth 2.1**, async **Tasks**, **Elicitation** safety confirmations, **Resources**, and **Prompts** — so you can wire your self-hosted Linux, Remote-SSH, OCI, and Computer-Use sandboxes directly into **Claude Desktop**, **Cursor**, **Antigravity**, **Rakazo**, **n8n**, or **iOS Shortcuts**.
 
@@ -175,7 +175,7 @@ curl -s -X POST "https://kernbox.yourdomain.com/api/instances/devbox/snapshots" 
 
 ---
 
-## 4. Complete MCP Tool Reference (30 Tools)
+## 4. Complete MCP Tool Reference (31 Tools)
 
 ### Instance Lifecycle, Auto-Hibernate & Disks (8)
 | Tool | Scope | What it does |
@@ -229,4 +229,5 @@ curl -s -X POST "https://kernbox.yourdomain.com/api/instances/devbox/snapshots" 
 | `kernbox_build_template` | `full` | Build a brand-new golden image from a declarative shell `recipe` inside an ephemeral build VM (supports MCP Tasks) |
 | `kernbox_rebuild_template` | `full` | Rebuild an owned recipe-based template from scratch (with optional updated recipe/defaults; supports MCP Tasks) |
 | `kernbox_import_oci_image` | `full` | Pull and import any `linux/arm64` OCI/Docker image (Docker Hub, GHCR, Quay, MCR, GCR, or private registry) into a reusable template with zero Docker daemon (supports MCP Tasks) |
+| `kernbox_open_repo` | `full` | Clone any HTTPS Git repository (or `github:owner/repo`), auto-discover `.devcontainer/devcontainer.json` (pulling/caching its `linux/arm64` OCI image if present), boot a Server-VM with the repo in `/work`, inject env vars, and run `postCreateCommand` (supports MCP Tasks) |
 | `kernbox_delete_template` | `full` | Delete an owned custom template (guarded by MCP Elicitation) |

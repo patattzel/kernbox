@@ -57,6 +57,13 @@ import { sanitizeEgressPolicy } from "./egress-policy.js";
 import { parseProcNetTcpListeningPorts, registerKernboxGuestCli } from "./guest-cli.js";
 import { NetBirdBinaryManager } from "./netbird-binary.js";
 import { NetBirdCredentialStore, sanitizeNetBirdConfig } from "./netbird-store.js";
+import {
+  buildDevcontainerEnvScript,
+  cloneGitRepoIntoDir,
+  discoverDevcontainerInDir,
+  parseGitRepoUrl,
+  sanitizeGitBranch
+} from "./devcontainer.js";
 import { importOciImageToExt4, parseOciImageRef, type OciRegistryAuth } from "./oci-importer.js";
 import type { SafeWispServer } from "./safe-wisp.js";
 import type { SecretVault } from "./secrets.js";
@@ -105,7 +112,8 @@ import type {
   TemplateBuildJob,
   TemplateView,
   TerminalTabSummary,
-  UserNotification
+  UserNotification,
+  WorkspaceImportJob
 } from "./types.js";
 import { attachServerWaylandBridge } from "./wayland-bridge.js";
 import { WlandBinaryManager } from "./wland-binary.js";
@@ -368,6 +376,8 @@ export class VmManager {
   private readonly egressPolicies = new Map<string, InstanceEgressPolicy>();
   private readonly templateBuilds = new Map<string, TemplateBuildJob>();
   private readonly activeBuildByUser = new Map<string, string>();
+  private readonly workspaceImports = new Map<string, WorkspaceImportJob>();
+  private readonly activeWorkspaceImportByUser = new Map<string, string>();
   private readonly notificationsByUser = new Map<string, UserNotification[]>();
   private nextNotificationId = 1;
   private idleTimer: NodeJS.Timeout | null = null;
@@ -2657,6 +2667,330 @@ export class VmManager {
           this.activeBuildByUser.delete(userId);
         }
         this.pruneOldBuilds(userId);
+      }
+    })();
+
+    return { ...job };
+  }
+
+  listWorkspaceImports(userId: string): WorkspaceImportJob[] {
+    const jobs: WorkspaceImportJob[] = [];
+    for (const job of this.workspaceImports.values()) {
+      if (job.ownerId === userId) jobs.push({ ...job });
+    }
+    jobs.sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+    return jobs;
+  }
+
+  getWorkspaceImport(userId: string, jobId: string): WorkspaceImportJob | null {
+    const job = this.workspaceImports.get(jobId);
+    if (!job || job.ownerId !== userId) return null;
+    return { ...job };
+  }
+
+  private pruneOldWorkspaceImports(userId: string): void {
+    const finished = [...this.workspaceImports.values()]
+      .filter((j) => j.ownerId === userId && j.status !== "running")
+      .sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+    for (const old of finished.slice(8)) {
+      this.workspaceImports.delete(old.id);
+    }
+  }
+
+  async waitForWorkspaceImport(userId: string, jobId: string, timeoutMs = 240_000): Promise<WorkspaceImportJob> {
+    const deadline = Date.now() + Math.max(5_000, timeoutMs);
+    while (Date.now() < deadline) {
+      const job = this.getWorkspaceImport(userId, jobId);
+      if (!job) throw new Error("Workspace import job not found");
+      if (job.status !== "running") return job;
+      await new Promise((r) => setTimeout(r, 350));
+    }
+    throw new Error("Timed out waiting for Git workspace import to finish");
+  }
+
+  /**
+   * Clones an SSRF-validated Git HTTPS repository, auto-discovers `.devcontainer/devcontainer.json`,
+   * resolves or caches its `linux/arm64` OCI base image (or falls back cleanly to Debian/Alpine),
+   * creates a Server-VM with the repo in `/work`, injects devcontainer env vars, and runs `postCreateCommand`.
+   */
+  async startGitWorkspaceImport(
+    userId: string,
+    userName: string,
+    params: {
+      repoUrl: string;
+      branch?: string;
+      token?: string;
+      name?: string;
+      distro?: DistroId;
+      useDevcontainerImage?: boolean;
+      strictDevcontainerImage?: boolean;
+      runPostCreate?: boolean;
+      ociAuth?: OciRegistryAuth;
+      allowInsecureHttp?: boolean;
+      memoryMiB?: number;
+      cpus?: number;
+      diskSizeGiB?: number;
+      desktop?: boolean;
+      desktopSize?: DesktopSizePreset;
+      desktopBackend?: DesktopBackend;
+      network?: boolean;
+      autoHibernate?: boolean;
+      startupCommand?: string;
+      autoStart?: boolean;
+    }
+  ): Promise<WorkspaceImportJob> {
+    const parsedRepo = parseGitRepoUrl(params.repoUrl, { allowInsecureHttp: params.allowInsecureHttp });
+    const branch = sanitizeGitBranch(params.branch);
+
+    const existingActiveId = this.activeWorkspaceImportByUser.get(userId);
+    if (existingActiveId) {
+      const activeJob = this.workspaceImports.get(existingActiveId);
+      if (activeJob && activeJob.status === "running") {
+        throw new Error(`Another Git workspace import ("${activeJob.name}") is already running. Wait for it to finish.`);
+      }
+      this.activeWorkspaceImportByUser.delete(userId);
+    }
+
+    const existingInstances = await this.storage.listInstances(userId);
+    if (existingInstances.length >= this.config.maxInstancesPerUser) {
+      throw new Error(`Instance limit reached (max ${this.config.maxInstancesPerUser} per user)`);
+    }
+
+    const cleanName = (params.name?.trim() || parsedRepo.suggestedInstanceName).slice(0, 48);
+    const fallbackDistro: DistroId = params.distro === "alpine" || params.distro === "base" ? params.distro : "debian";
+    const memoryMiB = Math.max(
+      this.config.minMemoryMiB,
+      Math.min(this.config.maxMemoryMiB, Math.floor(params.memoryMiB ?? Math.max(this.config.defaultMemoryMiB, 512)))
+    );
+    const cpus = Math.max(1, Math.min(this.config.maxCpusPerInstance, Math.floor(params.cpus ?? this.config.defaultCpus)));
+    const diskSizeGiB = sanitizeDiskSizeGiB(params.diskSizeGiB, this.config.defaultDiskGiB, this.config.maxDiskGiB);
+    const useDevcontainerImage = params.useDevcontainerImage !== false;
+    const runPostCreate = params.runPostCreate !== false;
+    const autoStart = params.autoStart !== false;
+
+    const jobId = `ws-${crypto.randomBytes(6).toString("hex")}`;
+    const job: WorkspaceImportJob = {
+      id: jobId,
+      ownerId: userId,
+      repoUrl: parsedRepo.displayUrl,
+      ...(branch ? { branch } : {}),
+      name: cleanName,
+      status: "running",
+      startedAt: new Date().toISOString(),
+      forwardPorts: [],
+      vscodeExtensions: [],
+      log: `>>> Opening Git workspace "${cleanName}" from ${parsedRepo.displayUrl}${branch ? ` (${branch})` : ""}...\n`
+    };
+    this.workspaceImports.set(jobId, job);
+    this.activeWorkspaceImportByUser.set(userId, jobId);
+
+    const MAX_LOG = 128 * 1024;
+    const appendLog = (chunk: string) => {
+      job.log += chunk;
+      if (job.log.length > MAX_LOG) {
+        job.log = "... [truncated] ...\n" + job.log.slice(job.log.length - (MAX_LOG - 64));
+      }
+    };
+
+    void (async () => {
+      const tmpDir = path.join(this.config.dataDir, "tmp", `ws-import-${jobId}`);
+      const repoDir = path.join(tmpDir, "repo");
+      try {
+        await fsp.mkdir(tmpDir, { recursive: true, mode: 0o700 });
+
+        await cloneGitRepoIntoDir({
+          repoUrl: parsedRepo.raw,
+          branch,
+          targetDir: repoDir,
+          token: params.token,
+          allowPrivateNetwork: this.config.allowPrivateNetwork,
+          allowedPrivateHosts: this.config.allowedPrivateHosts,
+          allowInsecureHttp: params.allowInsecureHttp,
+          onLog: (line) => appendLog(`${line}\n`)
+        });
+
+        const devc = await discoverDevcontainerInDir(repoDir, "/work");
+        if (devc) {
+          job.devcontainerPath = devc.sourcePath;
+          job.forwardPorts = devc.forwardPorts;
+          job.vscodeExtensions = devc.vscodeExtensions;
+          appendLog(
+            `>>> Found ${devc.sourcePath || "devcontainer.json"}${devc.name ? ` ("${devc.name}")` : ""}${devc.image ? ` · image: ${devc.image}` : ""}${devc.forwardPorts.length > 0 ? ` · ports: ${devc.forwardPorts.join(", ")}` : ""}\n`
+          );
+        } else {
+          appendLog(`>>> No devcontainer.json found — using ${fallbackDistro} workspace.\n`);
+        }
+
+        let resolvedTemplateId: string | undefined;
+        let resolvedDistro: DistroId = fallbackDistro;
+
+        if (devc?.image && useDevcontainerImage) {
+          try {
+            const parsedOci = parseOciImageRef(devc.image);
+            // Reuse an existing cached OCI template matching this canonical image reference if available
+            const visibleTemplates = await this.templates.listVisible(userId);
+            const cached = visibleTemplates.find(
+              (t) => t.customDistroFile === "distro.ext4" && t.ociImage === parsedOci.canonical
+            );
+            if (cached) {
+              resolvedTemplateId = cached.id;
+              resolvedDistro = cached.distro;
+              job.templateId = cached.id;
+              job.ociImage = cached.ociImage;
+              appendLog(`>>> Reusing cached OCI template "${cached.name}" (${cached.id}) for ${parsedOci.canonical}.\n`);
+            } else {
+              appendLog(`>>> Pulling devcontainer linux/arm64 OCI image ${parsedOci.canonical}...\n`);
+              const tmpDistroExt4 = path.join(tmpDir, "distro.ext4");
+              const tmpDisk = path.join(tmpDir, "kwdata.img");
+              const ociRes = await importOciImageToExt4({
+                image: devc.image,
+                outputExt4Path: tmpDistroExt4,
+                tempDir: tmpDir,
+                distroSlug: parsedOci.suggestedName,
+                auth: params.ociAuth,
+                allowPrivateNetwork: this.config.allowPrivateNetwork,
+                allowedPrivateHosts: this.config.allowedPrivateHosts,
+                allowInsecureHttp: params.allowInsecureHttp,
+                maxUnpackedBytes: this.config.maxOciImportBytes,
+                onLog: (line) => appendLog(`${line}\n`)
+              });
+              await this.distros.ensureDataDisk(tmpDisk, diskSizeGiB);
+
+              const ownedCount = (await this.templates.listOwned(userId)).length;
+              if (ownedCount < this.config.maxTemplatesPerUser) {
+                const savedTpl = await this.templates.createOciTemplate(
+                  {
+                    ownerId: userId,
+                    ownerName: userName,
+                    name: `dc-${parsedOci.suggestedName}`.slice(0, 48),
+                    description: `Devcontainer OCI image ${ociRes.canonicalRef} (imported for ${cleanName})`,
+                    shared: false,
+                    distro: "base",
+                    computeMode: "server",
+                    desktop: Boolean(params.desktop),
+                    desktopSize: sanitizeDesktopSize(params.desktopSize),
+                    desktopBackend: sanitizeDesktopBackend(params.desktopBackend),
+                    memoryMiB,
+                    cpus,
+                    diskSizeGiB,
+                    network: params.network !== false,
+                    egressPolicy: sanitizeEgressPolicy(undefined),
+                    keepAlive: false,
+                    startupCommand: ociRes.defaultStartupCommand,
+                    includeWork: false,
+                    ociImage: ociRes.canonicalRef,
+                    ociDigest: ociRes.digest,
+                    ociPorts: ociRes.exposedPorts
+                  },
+                  tmpDistroExt4,
+                  tmpDisk
+                );
+                resolvedTemplateId = savedTpl.id;
+                resolvedDistro = savedTpl.distro;
+                job.templateId = savedTpl.id;
+                job.ociImage = ociRes.canonicalRef;
+                appendLog(`>>> Cached OCI template "${savedTpl.name}" (${savedTpl.id}).\n`);
+              } else {
+                appendLog(`>>> Template quota full (${this.config.maxTemplatesPerUser}); falling back to ${fallbackDistro}.\n`);
+              }
+            }
+          } catch (ociErr) {
+            const ociMsg = ociErr instanceof Error ? ociErr.message : String(ociErr);
+            if (params.strictDevcontainerImage) {
+              throw new Error(`Devcontainer image "${devc.image}" failed: ${ociMsg}`);
+            }
+            appendLog(`>>> Warning: devcontainer image "${devc.image}" unavailable (${ociMsg}); falling back to ${fallbackDistro}.\n`);
+          }
+        }
+
+        job.distro = resolvedDistro;
+        const startupCommand = (params.startupCommand ?? devc?.postStartCommand ?? "").trim().slice(0, 2000);
+
+        appendLog(`>>> Creating workspace instance "${cleanName}"...\n`);
+        const created = await this.createInstance({
+          userId,
+          name: cleanName,
+          distro: resolvedDistro,
+          templateId: resolvedTemplateId,
+          includeTemplateWork: false,
+          computeMode: "server",
+          desktop: params.desktop,
+          desktopSize: params.desktopSize,
+          desktopBackend: params.desktopBackend,
+          memoryMiB,
+          cpus,
+          diskSizeGiB,
+          network: params.network !== false,
+          autoHibernate: params.autoHibernate,
+          startupCommand
+        });
+        job.instanceId = created.id;
+
+        // Place the cloned repository directly into the instance's /work directory
+        const instPaths = this.storage.instancePaths(userId, created.id);
+        await fsp.rm(instPaths.workDir, { recursive: true, force: true }).catch(() => {});
+        try {
+          await fsp.rename(repoDir, instPaths.workDir);
+        } catch {
+          await this.storage.copyDirRecursive(repoDir, instPaths.workDir);
+        }
+        appendLog(`>>> Repository mounted into /work for instance ${created.id}.\n`);
+
+        if (autoStart) {
+          appendLog(`>>> Booting workspace VM (${created.id})...\n`);
+          await this.startInstance(userId, created.id);
+
+          if (devc && (Object.keys(devc.containerEnv).length > 0 || Object.keys(devc.remoteEnv).length > 0)) {
+            const envScript = buildDevcontainerEnvScript(devc);
+            const envB64 = Buffer.from(envScript, "utf8").toString("base64");
+            await this.execInInstance(
+              userId,
+              created.id,
+              "/bin/sh",
+              [
+                "-c",
+                `mkdir -p /etc/profile.d && printf '%s' '${envB64}' | base64 -d > /etc/profile.d/kernbox-devcontainer-env.sh && chmod 644 /etc/profile.d/kernbox-devcontainer-env.sh`
+              ],
+              { user: "root" }
+            );
+            appendLog(`>>> Configured /etc/profile.d/kernbox-devcontainer-env.sh.\n`);
+          }
+
+          if (devc?.postCreateCommand && runPostCreate) {
+            appendLog(`>>> Running postCreateCommand: ${devc.postCreateCommand}\n`);
+            const postScript = [
+              "[ -r /etc/profile.d/kernbox-oci-env.sh ] && . /etc/profile.d/kernbox-oci-env.sh",
+              "[ -r /etc/profile.d/kernbox-devcontainer-env.sh ] && . /etc/profile.d/kernbox-devcontainer-env.sh",
+              devc.postCreateCommand
+            ].join("; ");
+            const res = await this.execInInstance(userId, created.id, "/bin/sh", ["-c", postScript], {
+              cwd: "/work",
+              timeoutMs: Math.min(this.config.blueprintBuildTimeoutMs, 600_000),
+              onStdout: (chunk) => appendLog(chunk),
+              onStderr: (chunk) => appendLog(chunk)
+            });
+            if (res.exitCode !== 0) {
+              throw new Error(`postCreateCommand exited with code ${res.exitCode}`);
+            }
+          }
+        }
+
+        job.finishedAt = new Date().toISOString();
+        appendLog(`>>> Workspace "${created.name}" (${created.id}) is ready! Connect via Web Terminal or VS Code Remote-SSH (kernbox-ssh).\n`);
+        job.status = "succeeded";
+        this.pushNotification(userId, created.id, created.name, `Git workspace "${created.name}" is ready`, "success");
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        job.error = msg;
+        job.finishedAt = new Date().toISOString();
+        appendLog(`\n>>> WORKSPACE IMPORT FAILED: ${msg}\n`);
+        job.status = "failed";
+      } finally {
+        await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+        if (this.activeWorkspaceImportByUser.get(userId) === jobId) {
+          this.activeWorkspaceImportByUser.delete(userId);
+        }
+        this.pruneOldWorkspaceImports(userId);
       }
     })();
 

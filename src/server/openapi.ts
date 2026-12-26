@@ -152,6 +152,43 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
           responses: { "200": { description: "TemplateBuildJob status and log" } }
         }
       },
+      "/api/workspaces/import-git": {
+        post: {
+          summary: "Clone a Git repository (with automatic .devcontainer/devcontainer.json & linux/arm64 OCI image support) into a ready-to-code Server-VM workspace (scope: full)",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["repoUrl"],
+                  properties: {
+                    repoUrl: { type: "string", description: "HTTPS Git URL or github:owner/repo shorthand" },
+                    branch: { type: "string", description: "Optional Git branch or tag" },
+                    token: { type: "string", description: "Optional Git HTTPS access token for private repositories (never persisted)" },
+                    name: { type: "string", description: "Optional workspace instance name override" },
+                    distro: { type: "string", enum: ["alpine", "debian", "base"], default: "debian", description: "Fallback base distro when no devcontainer OCI image is used" },
+                    useDevcontainerImage: { type: "boolean", default: true },
+                    runPostCreate: { type: "boolean", default: true },
+                    autoHibernate: { type: "boolean" },
+                    memoryMiB: { type: "integer" },
+                    cpus: { type: "integer" },
+                    diskSizeGiB: { type: "integer" }
+                  }
+                }
+              }
+            }
+          },
+          responses: { "202": { description: "Started Git/devcontainer workspace import job" } }
+        }
+      },
+      "/api/workspaces/imports/{jobId}": {
+        get: {
+          summary: "Poll live status, discovered devcontainer metadata, and logs of a Git workspace import job (scope: read)",
+          parameters: [{ name: "jobId", in: "path", required: true, schema: { type: "string" } }],
+          responses: { "200": { description: "WorkspaceImportJob status and log" } }
+        }
+      },
       "/api/templates/{id}": {
         patch: {
           summary: "Update owned template metadata, sharing, startupCommand, or recipe (scope: full)",
