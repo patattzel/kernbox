@@ -54,7 +54,9 @@ const K3S_STARTUP_PRESET = [
   "  curl -fsSL https://get.k3s.io -o /tmp/kernbox-k3s-install.sh",
   "  INSTALL_K3S_SKIP_ENABLE=true sh /tmp/kernbox-k3s-install.sh",
   "fi",
-  "exec sudo -n k3s server --disable=traefik --bind-address=127.0.0.1 --snapshotter=native"
+  "guest_ip=$(ip -4 addr show dev eth0 scope global | awk '/inet / { sub(/\\/.*/, \"\", $2); print $2; exit }')",
+  "case $guest_ip in 10.*) ;; *) echo 'Expected the private guest IPv4 address on eth0'; exit 1 ;; esac",
+  "exec sudo -n k3s server --disable=traefik --bind-address=$guest_ip --snapshotter=native"
 ].join("\n");
 const RUNNER_PRESET = "cd /work/runner && test -x ./act_runner && test -s .runner || { echo 'Install and register act_runner in /work/runner first'; exit 1; }\nexec ./act_runner daemon";
 
@@ -93,7 +95,7 @@ function startupPresets(prefix: "new" | "edit", memory: number[], cpus: number[]
         return;
       }
       command.value = K3S_STARTUP_PRESET;
-      hint.textContent = "Alpine with internet, sudo, 1024 MiB and 2 CPUs required. Check readiness with sudo k3s kubectl get nodes.";
+      hint.textContent = "Alpine with internet, sudo, 1024 MiB and 2 CPUs required. The API listens on the VM’s private eth0 address. Check nodes and system pods with sudo k3s kubectl get nodes,pods -A.";
       if (+field("mem").value < 1024) set("mem", String(memory.find(m => m >= 1024) ?? memory.at(-1)));
       if (+field("cpus").value < 2) set("cpus", String(cpus.find(c => c >= 2) ?? cpus.at(-1)));
     });
@@ -119,6 +121,9 @@ function classifyGuestPort(port: number): GuestPortMeta {
   switch (port) {
     case 43110:
       return { label: "ZeroNetX UI", internal: false };
+    case 6443:
+    case 10250:
+      return { label: "Kubernetes", internal: true, note: "Keep Kubernetes control ports inside the VM." };
     case 9050:
     case 9052:
       return { label: "Tor SOCKS", internal: true, note: "Internal Tor SOCKS proxy — keep private inside the VM." };
@@ -2637,10 +2642,9 @@ function renderModal(): void {
       }
     });
   } else if (state.modal === "preview" && inst) {
-    const detectedPorts = state.instancePorts;
-    const webPorts = detectedPorts.filter((p) => !classifyGuestPort(p).internal);
-    const internalPorts = detectedPorts.filter((p) => classifyGuestPort(p).internal);
-    const defaultPort = webPorts.length > 0 ? webPorts[0] : detectedPorts.length > 0 ? detectedPorts[0] : 8000;
+    const zeroNet = /zeronet/i.test(inst.name + " " + inst.startupCommand);
+    const suggestedPort = (ports: number[]) => zeroNet ? 43110 : ports.find(p => !classifyGuestPort(p).internal) ?? 8000;
+    const defaultPort = suggestedPort(state.instancePorts);
     const wildcardDomain = state.limits?.previewWildcardDomain || "";
     const maxDomains = state.limits?.maxDomainsPerUser ?? 5;
     const allowPublicDomains = state.limits?.allowPublicDomainRoutes !== false;
@@ -2665,44 +2669,10 @@ function renderModal(): void {
     const buildDomainUrl = (host: string) =>
       `${window.location.protocol}//${host}${window.location.port ? `:${window.location.port}` : ""}/`;
     const privateRoot = (p: number) => state.instanceDomains.find(d => d.port === p && d.access === "private")?.hostname;
-    const requiresRoot = (p: number) => p === 43110 && /zeronet/i.test(inst.name + " " + inst.startupCommand);
+    const requiresRoot = (p: number) => p === 43110 && zeroNet;
     const previewUrlForPort = (p: number) =>
       requiresRoot(p) && privateRoot(p) ? buildDomainUrl(privateRoot(p)!) :
       wildcardDomain ? buildDomainUrl(`${p}-${inst.id}.${wildcardDomain}`) : `/preview/${encodeURIComponent(inst.id)}/${p}/`;
-
-    const portsStripHtml =
-      inst.status !== "running"
-        ? `<span style="color:var(--text-muted);font-size:12px;">Start the instance to auto-detect listening TCP ports.</span>`
-        : state.portsLoading
-          ? `<span style="color:var(--text-muted);font-size:12px;">Scanning <code>/proc/net/tcp</code>…</span>`
-          : detectedPorts.length === 0
-            ? `<span style="color:var(--text-muted);font-size:12px;">No listening TCP ports detected yet — start a dev server, ZeroNetX, or OpenTerminal inside the VM and click <strong>↻ Scan</strong>.</span>`
-            : webPorts.length === 0
-              ? `<span style="color:var(--text-muted);font-size:12px;">No HTTP/Web UI ports detected yet (only internal daemon ports below). Click <strong>↻ Scan</strong> once your web server starts.</span>`
-              : webPorts
-                  .map((p) => {
-                    const meta = classifyGuestPort(p);
-                    const tag = meta.label ? `<span class="port-chip-tag">· ${escapeHtml(meta.label)}</span>` : "";
-                    return `
-                  <div class="port-chip-group">
-                    <button type="button" class="port-chip-open" data-port-open="${p}" title="${wildcardDomain ? `Open Root-Path Subdomain Preview for port ${p}` : `Open Private Preview for port ${p} (HTTP + WebSocket)`}">🌐 :${p}${tag} ↗</button>
-                    <button type="button" class="port-chip-select" data-port-pick="${p}" title="Select port ${p} below">Use</button>
-                  </div>`;
-                  })
-                  .join("");
-
-    const internalPortsHtml =
-      inst.status === "running" && !state.portsLoading && internalPorts.length > 0
-        ? `<div class="internal-ports-row">
-             <span>Internal daemon/P2P ports (no domain binding needed):</span>
-             ${internalPorts
-               .map((p) => {
-                 const meta = classifyGuestPort(p);
-                 return `<button type="button" class="internal-port-pill" data-port-pick="${p}" title="${escapeHtml(meta.note || "Internal non-HTTP daemon port")} (click only if you specifically want to select :${p})">:${p}${meta.label ? ` ${escapeHtml(meta.label)}` : ""}</button>`;
-               })
-               .join("")}
-           </div>`
-        : "";
 
     const domainsHtml =
       state.instanceDomains.length === 0
@@ -2807,8 +2777,7 @@ function renderModal(): void {
                 <span style="font-size:12px;font-weight:600;color:var(--text-secondary);">🔎 Active Web / HTTP Ports</span>
                 <button type="button" class="btn btn-sm" id="btn-scan-ports" ${inst.status !== "running" || state.portsLoading ? "disabled" : ""}>↻ Scan</button>
               </div>
-              <div class="port-chip-list">${portsStripHtml}</div>
-              ${internalPortsHtml}
+              <div id="port-scan-results"></div>
             </div>
             <form id="preview-form" style="display:flex;gap:8px;align-items:flex-end;flex-wrap:wrap;margin-bottom:14px;">
               <div class="field" style="flex:1;min-width:120px;margin:0;">
@@ -2912,7 +2881,7 @@ function renderModal(): void {
         if (requiresRoot(p)) {
           portWarnEl.style.display = "block";
           portWarnEl.textContent = "ZeroNetX uses root paths for its frames and WebSocket. " + (privateRoot(p)
-            ? "Open the private alias " + privateRoot(p) + "." : wildcardDomain ? "Use Subdomain Preview." :
+            ? "Open the private alias " + privateRoot(p) + " at / before using Config." : wildcardDomain ? "Use Subdomain Preview." :
               "Add a dedicated alias in Cloudron → Location and bind it below to port 43110 with Private access.");
         } else if (meta.internal) {
           portWarnEl.style.display = "block";
@@ -2925,42 +2894,96 @@ function renderModal(): void {
     };
     previewPortInput?.addEventListener("input", syncSelectedPortUi);
     syncSelectedPortUi();
-    layer.querySelector("#btn-scan-ports")?.addEventListener("click", async () => {
-      state.portsLoading = true;
-      renderModal();
-      try {
-        state.instancePorts = (await api.listPorts(inst.id, true)).ports;
-      } catch {
-        state.instancePorts = [];
-      } finally {
-        state.portsLoading = false;
-        if (state.modal === "preview") renderModal();
-      }
-    });
-    layer.querySelectorAll<HTMLButtonElement>("[data-port-open]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const p = Number(btn.dataset.portOpen);
-        if (p >= 1 && p <= 65535) {
-          if (requiresRoot(p) && !wildcardDomain && !privateRoot(p)) {
-            if (previewPortInput) previewPortInput.value = String(p);
-            syncSelectedPortUi();
-            portWarnEl?.scrollIntoView({block:"center"});
-            return;
+    // Port discovery must not replace a form the user has already started editing.
+    const results = layer.querySelector<HTMLElement>("#port-scan-results")!;
+    const scan = layer.querySelector<HTMLButtonElement>("#btn-scan-ports")!;
+    let portPicked = false;
+    previewPortInput?.addEventListener("input", () => { portPicked = true; });
+    const renderPorts = () => {
+      const detectedPorts = state.instancePorts;
+      const webPorts = detectedPorts.filter(p => !classifyGuestPort(p).internal);
+      const internalPorts = detectedPorts.filter(p => classifyGuestPort(p).internal);
+      const portsStripHtml =
+        inst.status !== "running"
+          ? `<span style="color:var(--text-muted);font-size:12px;">Start the instance to auto-detect listening TCP ports.</span>`
+          : state.portsLoading
+            ? `<span style="color:var(--text-muted);font-size:12px;">Scanning <code>/proc/net/tcp</code>…</span>`
+            : detectedPorts.length === 0
+              ? `<span style="color:var(--text-muted);font-size:12px;">No listening TCP ports detected yet — start a dev server, ZeroNetX, or OpenTerminal inside the VM and click <strong>↻ Scan</strong>.</span>`
+              : webPorts.length === 0
+                ? `<span style="color:var(--text-muted);font-size:12px;">No HTTP/Web UI ports detected yet (only internal daemon ports below). Click <strong>↻ Scan</strong> once your web server starts.</span>`
+                : webPorts
+                    .map((p) => {
+                      const meta = classifyGuestPort(p);
+                      const tag = meta.label ? `<span class="port-chip-tag">· ${escapeHtml(meta.label)}</span>` : "";
+                      return `
+                    <div class="port-chip-group">
+                      <button type="button" class="port-chip-open" data-port-open="${p}" title="${wildcardDomain ? `Open Root-Path Subdomain Preview for port ${p}` : `Open Private Preview for port ${p} (HTTP + WebSocket)`}">🌐 :${p}${tag} ↗</button>
+                      <button type="button" class="port-chip-select" data-port-pick="${p}" title="Select port ${p} below">Use</button>
+                    </div>`;
+                    })
+                    .join("");
+
+      const internalPortsHtml =
+        inst.status === "running" && !state.portsLoading && internalPorts.length > 0
+          ? `<div class="internal-ports-row">
+               <span>Internal daemon/P2P ports (no domain binding needed):</span>
+               ${internalPorts
+                 .map((p) => {
+                   const meta = classifyGuestPort(p);
+                   return `<button type="button" class="internal-port-pill" data-port-pick="${p}" title="${escapeHtml(meta.note || "Internal non-HTTP daemon port")} (click only if you specifically want to select :${p})">:${p}${meta.label ? ` ${escapeHtml(meta.label)}` : ""}</button>`;
+                 })
+                 .join("")}
+             </div>`
+          : "";
+
+      results.innerHTML = `<div class="port-chip-list">${portsStripHtml}</div>${internalPortsHtml}`;
+      results.querySelectorAll<HTMLButtonElement>("[data-port-open]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const p = Number(btn.dataset.portOpen);
+          if (p >= 1 && p <= 65535) {
+            if (requiresRoot(p) && !wildcardDomain && !privateRoot(p)) {
+              if (!previewPortInput) return;
+              portPicked = true;
+              previewPortInput.value = String(p);
+              syncSelectedPortUi();
+              portWarnEl?.scrollIntoView({block:"center"});
+              return;
+            }
+            window.open(previewUrlForPort(p), "_blank", "noopener");
           }
-          window.open(previewUrlForPort(p), "_blank", "noopener");
-        }
+        });
       });
-    });
-    layer.querySelectorAll<HTMLButtonElement>("[data-port-pick]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const p = Number(btn.dataset.portPick);
-        if (previewPortInput && p >= 1 && p <= 65535) {
-          previewPortInput.value = String(p);
-          syncSelectedPortUi();
-          previewPortInput.focus();
-        }
+      results.querySelectorAll<HTMLButtonElement>("[data-port-pick]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const p = Number(btn.dataset.portPick);
+          if (previewPortInput && p >= 1 && p <= 65535) {
+            portPicked = true;
+            previewPortInput.value = String(p);
+            syncSelectedPortUi();
+            previewPortInput.focus();
+          }
+        });
       });
-    });
+    };
+    const scanPorts = async () => {
+      scan.disabled = true;
+      state.portsLoading = true;
+      renderPorts();
+      const ports = await api.listPorts(inst.id, true).then(r => r.ports, () => [] as number[]);
+      if (!results.isConnected || selectedInstance()?.id !== inst.id) return;
+      state.portsLoading = false;
+      state.instancePorts = ports;
+      scan.disabled = false;
+      renderPorts();
+      if (previewPortInput && !portPicked && document.activeElement !== previewPortInput) {
+        previewPortInput.value = String(suggestedPort(ports));
+        syncSelectedPortUi();
+      }
+    };
+    scan.addEventListener("click", () => void scanPorts());
+    if (state.portsLoading && inst.status === "running") void scanPorts();
+    else renderPorts();
     layer.querySelector("#btn-wildcard-preview")?.addEventListener("click", () => {
       const port = Number((document.getElementById("preview-port") as HTMLInputElement).value);
       if (wildcardDomain && port >= 1 && port <= 65535) {
@@ -5622,16 +5645,6 @@ function renderModal(): void {
       }
       state.modal = "preview";
       renderModal();
-      if (inst.status === "running") {
-        try {
-          state.instancePorts = (await api.listPorts(inst.id, true)).ports;
-        } catch {
-          state.instancePorts = [];
-        } finally {
-          state.portsLoading = false;
-          if (state.modal === "preview") renderModal();
-        }
-      }
     });
     layer.querySelector("#ma-export")?.addEventListener("click", () => {
       closeSheet();
@@ -6531,12 +6544,13 @@ function renderApp(connectIfRunning: boolean): void {
           inst.computeMode !== "browser" && isRunning && inst.listeningPorts && inst.listeningPorts.length > 0
             ? (() => {
                 const webOnly = inst.listeningPorts.filter((p) => !classifyGuestPort(p).internal);
-                const visible = (webOnly.length > 0 ? webOnly : inst.listeningPorts).slice(0, 2);
+                const zeroNet = /zeronet/i.test(inst.name + " " + inst.startupCommand);
+                const visible = zeroNet && webOnly.includes(43110) ? [43110] : webOnly.slice(0, 2);
                 return visible
                   .map((p) => {
                     const wc = state.limits?.previewWildcardDomain || "";
                     const meta = classifyGuestPort(p);
-                    if (!wc && p === 43110 && /zeronet/i.test(inst.name + " " + inst.startupCommand))
+                    if (!wc && p === 43110 && zeroNet)
                       return '<button class="flag-chip accent" id="chip-root-preview" title="Open private root domain settings">:43110 · Domain</button>';
                     const href = wc
                       ? `${window.location.protocol}//${p}-${inst.id}.${wc}${window.location.port ? `:${window.location.port}` : ""}/`
@@ -6739,16 +6753,6 @@ function renderApp(connectIfRunning: boolean): void {
     }
     state.modal = "preview";
     renderModal();
-    if (inst.status === "running") {
-      try {
-        state.instancePorts = (await api.listPorts(inst.id, true)).ports;
-      } catch {
-        state.instancePorts = [];
-      } finally {
-        state.portsLoading = false;
-        if (state.modal === "preview") renderModal();
-      }
-    }
   };
   document.getElementById("act-preview")?.addEventListener("click", () => void openPreviewModal());
   document.getElementById("chip-root-preview")?.addEventListener("click", () => void openPreviewModal());

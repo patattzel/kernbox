@@ -107,3 +107,10 @@ Configure how any Server-VM manages uptime and idle resources via **⋯ → ⚙ 
 | **Reverse Proxy Hardening** | Express restricts `trust proxy` exclusively to `CLOUDRON_PROXY_IP` (Cloudron) or `TRUST_PROXY_IPS` (Standalone Docker) plus `loopback`, ignoring forged `X-Forwarded-*` headers. |
 | **Multi-Domain Isolation** | Primary HTTPS cookies use `__Host-kernbox_session`, non-primary domains are isolated from `/api/*`, `/auth/*`, `/oauth/*`, `/.well-known/*`, `/mcp`, and `/ws/*`, single-use 60s auth handoff tickets issue scoped `__Host-kernbox_dom_auth` cookies, guest `Set-Cookie` and `HSTS` headers are sanitized, and active WebSocket tunnels close immediately on route deletion. |
 | **Scoped API Tokens & MCP OAuth 2.1** | Personal Access Tokens (`kbx_...`) are SHA-256 hashed at rest, limited to `read` / `exec` / `full`, and can **never** read/modify Secret Vault entries or mint new tokens. MCP OAuth 2.1 access tokens (`kbo_...`, PKCE `S256` with refresh rotation) are **strictly isolated to `/mcp`** and cannot access `/api/*` REST routes. |
+
+
+### Single-node k3s on Alpine
+
+The k3s startup preset needs a server VM with working internet access, sudo, 1 GiB RAM and two CPUs. Its API listens on the private IPv4 address of the guest's eth0 interface so system pods can reach it. Do not publish the API or kubelet ports. No Cloudron domain binding is needed.
+
+Wait for `sudo k3s kubectl get --raw=/readyz` to print `ok`, then check `sudo k3s kubectl get nodes` and `sudo k3s kubectl get pods -A`. The control plane can report ready while CoreDNS and other pods are still downloading. Existing saved commands stay unchanged. Review any custom flags before selecting the updated preset.

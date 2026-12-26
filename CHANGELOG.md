@@ -2,6 +2,13 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.20.7] - 2026-12-26
+
+### Fixed
+
+- Bind the Alpine k3s preset to the VM's private eth0 address so system pods can reach the Kubernetes service. Select the preset again to update an existing startup command.
+- Preserve domain and port inputs across scans. Prefer the ZeroNetX web port and keep internal services out of the quick preview links.
+
 ## [0.20.6] - 2026-12-26
 
 ### Fixed

@@ -59,6 +59,8 @@ When a Server-Compute VM is **hibernated** (`💤 Hibernate` or `autoHibernate: 
 
 ## Real-World Walkthrough: Running ZeroNetX + Tor
 
+Open the alias at `/` before using the Config link on a fresh instance. ZeroNetX initializes its site metadata on the first visit. A direct visit to `/Config` before initialization can return HTTP 500. The dashboard also depends on peer availability.
+
 ZeroNetX is a decentralized P2P web platform whose UI expects root `/`, sandboxed site iframes, and WebSockets on port `43110`. Here is how to get it running cleanly:
 
 1. **Add an alias in Cloudron**: Go to **Cloudron → Kernbox → Location → Aliases** and add `zeronet.yourdomain.com` (or `*.apps.yourdomain.com`).
