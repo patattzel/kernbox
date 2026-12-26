@@ -2881,7 +2881,7 @@ function renderModal(): void {
         if (requiresRoot(p)) {
           portWarnEl.style.display = "block";
           portWarnEl.textContent = "ZeroNetX uses root paths for its frames and WebSocket. " + (privateRoot(p)
-            ? "Open the private alias " + privateRoot(p) + " at / before using Config." : wildcardDomain ? "Use Subdomain Preview." :
+            ? "Open the private alias " + privateRoot(p) + " or go directly to /Config on a current template. For older templates, open / first." : wildcardDomain ? "Use Subdomain Preview." :
               "Add a dedicated alias in Cloudron → Location and bind it below to port 43110 with Private access.");
         } else if (meta.internal) {
           portWarnEl.style.display = "block";

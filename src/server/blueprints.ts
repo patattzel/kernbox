@@ -232,9 +232,62 @@ source = source.replace(fetch, """            from http.client import HTTPExcept
             except (OSError, HTTPException) as exc:
                 logging.warning("External trackers unavailable, using local trackers: %s", exc)
                 return""")
+# The download is stored in data_dir, while upstream only looks in start_dir.
+source = source.replace('"trackers.txt", "trackers_ext.txt",', '"trackers.txt", "trackers_ext.txt", "{data_dir}/trackers_ext.txt",')
 compile(source, str(config), "exec")
 config.write_text(source)
 PATCH_TRACKERS`,
+      // Local admin pages need the site's wrapper key before the first visit to /.
+      // Do not block their rendering on a peer download of the homepage.
+      `python3 - <<'PATCH_WRAPPERS'
+from pathlib import Path
+plugins = Path("/home/user/ZeroNetX/plugins")
+for plugin in ("UiConfig", "UiPluginManager", "ContentFilter"):
+    path = plugins / plugin / (plugin + "Plugin.py")
+    source = path.read_text()
+    lookup = "site = self.server.site_manager.get(config.homepage)"
+    if source.count(lookup) != 1:
+        raise SystemExit("Review ZeroNetX homepage lookup in " + str(path))
+    source = source.replace(lookup, "site = self.server.site_manager.need(config.homepage, all_file=False)")
+    compile(source, str(path), "exec")
+    path.write_text(source)
+# Keep local controls available when the default P2P home page is not cached.
+ui = plugins.parent / "src/Ui/UiRequest.py"
+source = ui.read_text()
+redirect = '        return self.actionRedirect("/" + config.homepage + "/")'
+if source.count(redirect) != 1:
+    raise SystemExit("Review ZeroNetX default homepage redirect")
+source = source.replace(redirect, """        if config.homepage == "1HELLoE3sFD9569CLCbHEAVqvqV7U2Ri9d":
+            site = self.server.site_manager.need(config.homepage, all_file=False)
+            if site and not (site.content_manager.contents.get("content.json") and site.storage.isFile("index.html")):
+                if site.isServing() and time.time() - site.announcer.time_last_announce > 5:
+                    site.download(check_size=True, blind_includes=True)
+                self.sendHeader(noscript=True)
+                return iter([self.render("src/Ui/template/kernbox-home.html", homepage=config.homepage)])
+""" + redirect)
+compile(source, str(ui), "exec")
+ui.write_text(source)
+PATCH_WRAPPERS`,
+      `cat > /home/user/ZeroNetX/src/Ui/template/kernbox-home.html <<'LOCAL_HOME'
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ZeroNetX · Local controls</title>
+<style>
+body{background:#f4f6f8;color:#18273a;font:17px/1.55 system-ui,sans-serif;margin:0}
+main{max-width:36rem;margin:12vh auto;padding:0 24px}strong{color:#126559}
+h1{font-size:clamp(1.8rem,5vw,2.5rem);line-height:1.12;margin:.4em 0}
+nav{display:flex;flex-wrap:wrap;gap:12px;margin:1.6rem 0}
+a{color:#08584f;font-weight:600;text-underline-offset:4px}
+nav a{background:white;border:1px solid #9cadbc;padding:10px 18px;border-radius:6px;text-decoration:none}
+nav a:first-child{background:#08584f;color:white;border-color:#08584f}
+a:hover{text-decoration:underline}small{display:block;margin-top:2rem;color:#45566c}
+</style>
+<main><strong>ZeroNetX</strong>
+<h1>Local controls are ready</h1>
+<p>ZeroHello is not available locally yet. You can use these controls while the dashboard waits for peers.</p>
+<nav><a href="/Config">Config</a><a href="/Plugins">Plugins</a><a href="/">Check again</a></nav>
+<a href="/{homepage}/">Open ZeroHello and view download progress</a>
+<small>To check the Tor circuit, run <code>zeronetx-tor-status</code> in the VM shell.</small></main></html>
+LOCAL_HOME`,
       "python3 -m venv --system-site-packages /opt/zeronetx-venv",
       "/opt/zeronetx-venv/bin/pip install --no-cache-dir --no-build-isolation --prefer-binary gevent-ws https://github.com/ZeroNetX/pymerkletools/archive/refs/heads/dev.tar.gz",
       "/opt/zeronetx-venv/bin/pip install --no-cache-dir --only-binary :all: coincurve || true",
@@ -244,6 +297,36 @@ PATCH_TRACKERS`,
       "CookieAuthentication 1",
       "DataDirectory /home/user/tor-data",
       "TORCFG",
+      // Never print the control cookie, relay details, or onion addresses.
+      `cat > /usr/local/bin/zeronetx-tor-status <<'TOR_STATUS'
+#!/usr/bin/python3
+import pathlib, socket, sys
+try:
+    with socket.create_connection(("127.0.0.1", 9053), 4) as ctrl:
+        cookie = pathlib.Path("/home/user/tor-data/control_auth_cookie").read_bytes()
+        with ctrl.makefile("rb") as reader:
+            ctrl.sendall(b"AUTHENTICATE " + cookie.hex().encode() + bytes([13, 10]))
+            if reader.readline().strip() != b"250 OK":
+                sys.exit("Tor control authentication failed")
+            ctrl.sendall(b"GETINFO status/bootstrap-phase status/circuit-established" + bytes([13, 10]))
+            progress, circuit = "unknown", "unknown"
+            for line in reader:
+                if line.startswith(b"250-status/bootstrap-phase="):
+                    for field in line.split():
+                        if field.startswith(b"PROGRESS=") and field[9:].isdigit():
+                            progress = field[9:].decode()
+                elif line.startswith(b"250-status/circuit-established="):
+                    circuit = "yes" if line.strip().endswith(b"=1") else "no"
+                elif line.strip() == b"250 OK":
+                    print("Tor bootstrap: " + progress + "% | circuit established: " + circuit)
+                    sys.exit(0 if progress == "100" and circuit == "yes" else 1)
+                else:
+                    break
+except OSError:
+    sys.exit("Tor control unavailable")
+sys.exit("Unexpected Tor control response")
+TOR_STATUS`,
+      "chmod +x /usr/local/bin/zeronetx-tor-status",
       "cat <<'LAUNCHER' > /usr/local/bin/start-zeronetx",
       "#!/bin/sh",
       "set -eu",

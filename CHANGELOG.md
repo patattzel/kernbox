@@ -2,6 +2,13 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.20.8] - 2026-12-26
+
+### Fixed
+
+- Initialize ZeroNetX local controls on direct visits to Config and Plugins. Keep them accessible while waiting for ZeroHello peers and load downloaded trackers from the data directory.
+- Add `zeronetx-tor-status` for bootstrap and circuit checks. Rebuild the ZeroNetX template and create a new instance to apply these changes.
+
 ## [0.20.7] - 2026-12-26
 
 ### Fixed

@@ -13,7 +13,14 @@ const preset = STARTER_BLUEPRINT_PRESETS.find(p => p.id === id);
 const checks = {
   "computer-use-desktop": "DISPLAY=:0 xdpyinfo >/dev/null && pgrep -x openbox && pgrep -x xterm",
   "wayland-desktop-debian": "pgrep -x foot && command -v mousepad",
-  "zeronetx-tor": "curl --max-time 3 -sS -o /dev/null http://127.0.0.1:43110/ && pgrep -x tor",
+  "zeronetx-tor": [
+    // The first request must be a deep link, before the homepage has ever loaded.
+    "curl -fsS --max-time 15 http://127.0.0.1:43110/Config | grep -q 'uimedia/plugins/uiconfig/config.html'",
+    "curl -fsS --max-time 15 http://127.0.0.1:43110/Plugins | grep -q 'uimedia/plugins/plugin_manager/plugin_manager.html'",
+    "curl -fsS --max-time 3 -o /dev/null http://127.0.0.1:43110/",
+    "pgrep -x tor",
+    "zeronetx-tor-status | grep -E '^Tor bootstrap: [0-9]+% [|] circuit established: (yes|no)$'"
+  ].join(" && "),
   "python:3.12-alpine": "python3 --version",
   "node:22-slim": "node --version",
   "ubuntu:24.04": "bash --version",
