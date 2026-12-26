@@ -9,7 +9,7 @@ if ! command -v pct >/dev/null 2>&1 || ! command -v pveam >/dev/null 2>&1; then
 fi
 
 CTID="${CTID:-$(pvesh get /cluster/nextid)}"
-HOSTNAME="${HOSTNAME:-kernbox}"
+CT_HOSTNAME="${CT_HOSTNAME:-kernbox}"
 BRIDGE="${BRIDGE:-vmbr0}"
 STORAGE="${STORAGE:-local-lvm}"
 TEMPLATE_STORAGE="${TEMPLATE_STORAGE:-local}"
@@ -33,10 +33,10 @@ if ! pveam list "${TEMPLATE_STORAGE}" | grep -q "${TEMPLATE_NAME}"; then
   pveam download "${TEMPLATE_STORAGE}" "${TEMPLATE_NAME}"
 fi
 
-echo "==> Creating unprivileged LXC CT ${CTID} (${HOSTNAME}, ${CORES} vCPU, ${MEMORY_MB} MiB RAM, ${DISK_GB} GiB disk)..."
+echo "==> Creating unprivileged LXC CT ${CTID} (${CT_HOSTNAME}, ${CORES} vCPU, ${MEMORY_MB} MiB RAM, ${DISK_GB} GiB disk)..."
 # Notice: --unprivileged 1 and NO nesting/keyctl/FUSE features required!
 pct create "${CTID}" "${TEMPLATE_STORAGE}:vztmpl/${TEMPLATE_NAME}" \
-  --hostname "${HOSTNAME}" \
+  --hostname "${CT_HOSTNAME}" \
   --unprivileged 1 \
   --cores "${CORES}" \
   --memory "${MEMORY_MB}" \
@@ -47,19 +47,25 @@ pct create "${CTID}" "${TEMPLATE_STORAGE}:vztmpl/${TEMPLATE_NAME}" \
   --start 1
 
 echo "==> Waiting for LXC networking..."
-for _ in $(seq 1 20); do
-  if pct exec "${CTID}" -- bash -lc "getent hosts github.com >/dev/null 2>&1"; then
+ready=false
+for _ in {1..20}; do
+  if pct exec "$CTID" -- getent hosts github.com >/dev/null 2>&1; then
+    ready=true
     break
   fi
   sleep 1
 done
+if [[ "$ready" != true ]]; then
+  echo "Networking in CT $CTID is unavailable. Check DNS and routing." >&2
+  exit 1
+fi
 
-echo "==> Installing Kernbox inside unprivileged LXC CT ${CTID}..."
-pct exec "${CTID}" -- bash -lc "apt-get update -q && apt-get install -y --no-install-recommends curl ca-certificates && curl -fsSL '${INSTALLER_URL}' | KERNBOX_REF='${KERNBOX_REF}' bash"
-pct exec "${CTID}" -- bash -lc "sed -i 's/^HOST=127.0.0.1/HOST=0.0.0.0/' /etc/kernbox/kernbox.env && systemctl restart kernbox"
-
-CT_IP="$(pct exec "${CTID}" -- hostname -I | awk '{print $1}')"
-echo ""
-echo "✓ Kernbox unprivileged LXC CT ${CTID} is ready (Zero Docker, Zero Nesting)!"
-echo "  URL:       http://${CT_IP:-<ct-ip>}:3000"
-echo "  Configure: pct exec ${CTID} -- nano /etc/kernbox/kernbox.env"
+echo "==> Installing Kernbox inside unprivileged LXC CT $CTID..."
+pct exec "$CTID" -- apt-get update -q
+pct exec "$CTID" -- apt-get install -y --no-install-recommends curl ca-certificates
+pct exec "$CTID" -- curl -fsSL --proto '=https' "$INSTALLER_URL" -o /root/kernbox-install.sh
+pct exec "$CTID" -- env "KERNBOX_REF=$KERNBOX_REF" bash /root/kernbox-install.sh
+pct exec "$CTID" -- curl -fsS http://127.0.0.1:3000/health >/dev/null
+echo "Kernbox is listening on loopback inside CT $CTID."
+echo "Run pct enter $CTID to configure /etc/kernbox/kernbox.env."
+echo "Set admin credentials and APP_ORIGIN before enabling external access."

@@ -1,12 +1,12 @@
 #!/usr/bin/env node
 /**
- * Kernbox — Zero-Docker Standalone CLI (`npx kernbox` / `kernbox start` / `kernbox doctor`)
+ * Kernbox — Zero-Docker Standalone CLI (`kernbox start` / `kernbox doctor`)
  *
- * Runs Kernbox directly on macOS or Linux with Node.js >= 24 (no Docker daemon, no root,
+ * Runs Kernbox directly on macOS or Linux with Node.js >= 24.20.0 (no Docker daemon, no root,
  * no KVM required). All persistent data is stored under DATA_DIR (default: ~/.local/share/kernbox).
  */
 
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -31,33 +31,32 @@ function defaultDataDir() {
   return path.join(xdg, "kernbox");
 }
 
+function nodeSupported() {
+  const [major, minor] = process.versions.node.split(".").map(Number);
+  return major > 24 || (major === 24 && minor >= 20);
+}
+
+function fail(message) {
+  process.stderr.write(`Error: ${message}\n`);
+  process.exit(1);
+}
+
 function checkBinary(name, fallbackPaths = []) {
-  const candidates = [name, ...fallbackPaths];
-  for (const bin of candidates) {
+  // e2fsprogs utilities do not consistently accept --version.
+  const paths = (process.env.PATH || "").split(path.delimiter).map((dir) => path.join(dir, name));
+  for (const bin of [...paths, ...fallbackPaths]) {
     try {
-      const out = execFileSync(bin, ["--version"], {
-        stdio: ["ignore", "pipe", "pipe"],
-        timeout: 3000
-      })
-        .toString("utf8")
-        .trim()
-        .split(/\r?\n/)[0];
-      return { ok: true, bin, version: out || "ok" };
+      fs.accessSync(bin, fs.constants.X_OK);
+      if (fs.statSync(bin).isFile()) return { ok: true, bin };
     } catch {
-      try {
-        if (bin.startsWith("/") && fs.existsSync(bin)) {
-          return { ok: true, bin, version: "present" };
-        }
-      } catch {
-        // continue
-      }
+      // Try the next executable.
     }
   }
-  return { ok: false, bin: name, version: null };
+  return { ok: false, bin: name };
 }
 
 function parseFlags(argv) {
-  const flags = {};
+  const flags = Object.create(null);
   const positional = [];
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -97,8 +96,8 @@ function printHelp() {
   process.stdout.write(`Kernbox v${ver} — Zero-Docker Personal Linux & AI Sandbox Server
 
 Usage:
-  kernbox start [options]       Start the Kernbox server directly on Node.js >= 24 (no Docker!)
-  kernbox doctor [--json]       Check Node.js >= 24 (JSPI), e2fsprogs, git & build readiness
+  kernbox start [options]       Start the Kernbox server directly on Node.js >= 24.20.0 (no Docker!)
+  kernbox doctor [--json]       Check Node.js >= 24.20.0 (JSPI), e2fsprogs, git & build readiness
   kernbox prefetch [distros]    Download Alpine/Debian distro images into DATA_DIR/cache/distros
   kernbox version               Print Kernbox version
 
@@ -119,8 +118,7 @@ Examples:
 }
 
 function runDoctor(asJson) {
-  const nodeMajor = Number.parseInt(process.versions.node.split(".")[0] || "0", 10);
-  const nodeOk = nodeMajor >= 24;
+  const nodeOk = nodeSupported();
   const distServer = path.join(PKG_ROOT, "dist", "server", "index.js");
   const distWeb = path.join(PKG_ROOT, "dist", "web", "index.html");
   const buildOk = fs.existsSync(distServer) && fs.existsSync(distWeb);
@@ -160,6 +158,7 @@ function runDoctor(asJson) {
 }
 
 async function runPrefetch(distros, dataDir) {
+  if (distros.some((name) => !["alpine", "debian"].includes(name))) fail("Expected alpine or debian");
   const scriptPath = path.join(PKG_ROOT, "scripts", "prefetch-distros.mjs");
   if (!fs.existsSync(scriptPath)) {
     process.stderr.write(`Error: prefetch script not found at ${scriptPath}\n`);
@@ -175,12 +174,12 @@ async function runPrefetch(distros, dataDir) {
       PREFETCH_DISTROS: distros.length > 0 ? distros.join(" ") : "alpine"
     }
   });
-  child.on("exit", (code) => process.exit(code ?? 0));
+  child.on("error", (err) => fail(err.message));
+  child.on("exit", (code) => process.exit(code ?? 1));
 }
 
 async function runStart(flags) {
-  const nodeMajor = Number.parseInt(process.versions.node.split(".")[0] || "0", 10);
-  if (nodeMajor < 24) {
+  if (!nodeSupported()) {
     process.stderr.write(
       `Error: Kernbox requires Node.js >= 24.20.0 (for V8 WebAssembly JSPI), but found v${process.versions.node}.\n`
     );
@@ -193,20 +192,29 @@ async function runStart(flags) {
     process.exit(1);
   }
 
+  if (positional.length > 1 || (positional.length && positional[0] !== "start")) fail("Unexpected argument");
+  if (flags["local-auth"] && flags["dev-auth"]) fail("Choose either --local-auth or --dev-auth");
   const host = typeof flags.host === "string" ? flags.host : process.env.HOST || "127.0.0.1";
   const port = typeof flags.port === "string" ? flags.port : process.env.PORT || "3000";
   const dataDir = typeof flags["data-dir"] === "string" ? path.resolve(flags["data-dir"]) : defaultDataDir();
+  if (!/^\d+$/.test(port) || Number(port) < 1 || Number(port) > 65535) fail("Invalid port (expected 1-65535)");
+  const originHost = ["0.0.0.0", "::"].includes(host) ? "localhost" : host.includes(":") ? `[${host}]` : host;
   const origin =
     typeof flags.origin === "string"
       ? flags.origin
-      : process.env.APP_ORIGIN || `http://${host === "0.0.0.0" ? "localhost" : host}:${port}`;
+      : process.env.APP_ORIGIN || `http://${originHost}:${port}`;
 
-  fs.mkdirSync(dataDir, { recursive: true });
+  const parsedOrigin = URL.canParse(origin) ? new URL(origin) : null;
+  if (!parsedOrigin || !/^https?:$/.test(parsedOrigin.protocol) || parsedOrigin.pathname !== "/" ||
+      parsedOrigin.search || parsedOrigin.hash || parsedOrigin.username || parsedOrigin.password) {
+    fail("Expected an HTTP(S) origin without a path or credentials");
+  }
+  fs.mkdirSync(dataDir, { recursive: true, mode: 0o700 });
 
   process.env.HOST = host;
   process.env.PORT = String(port);
   process.env.DATA_DIR = dataDir;
-  process.env.APP_ORIGIN = origin;
+  process.env.APP_ORIGIN = parsedOrigin.origin;
   process.env.WEB_DIST_DIR = process.env.WEB_DIST_DIR || path.join(PKG_ROOT, "dist", "web");
   process.env.BUNDLED_DISTRO_DIR =
     process.env.BUNDLED_DISTRO_DIR ||
@@ -214,16 +222,18 @@ async function runStart(flags) {
       ? path.join(PKG_ROOT, "distros-cache")
       : path.join(dataDir, "cache", "distros"));
 
-  const hasOidc = Boolean(
-    (process.env.CLOUDRON_OIDC_ISSUER || process.env.OIDC_ISSUER) &&
-      (process.env.CLOUDRON_OIDC_CLIENT_ID || process.env.OIDC_CLIENT_ID)
+  const hasOidc = ["ISSUER", "CLIENT_ID", "CLIENT_SECRET"].some((key) =>
+    process.env[`CLOUDRON_OIDC_${key}`] || process.env[`OIDC_${key}`]
   );
+  process.env.ALLOW_DEV_AUTH ??= "false";
   if (flags["dev-auth"]) {
     process.env.ALLOW_DEV_AUTH = "true";
     process.env.LOCAL_AUTH_ENABLED = "false";
-  } else if (flags["local-auth"] || (!hasOidc && process.env.LOCAL_AUTH_ENABLED === undefined && process.env.ALLOW_DEV_AUTH !== "true")) {
+  } else if (flags["local-auth"]) {
     process.env.LOCAL_AUTH_ENABLED = "true";
     process.env.ALLOW_DEV_AUTH = "false";
+  } else if (!hasOidc && process.env.ALLOW_DEV_AUTH !== "true") {
+    process.env.LOCAL_AUTH_ENABLED ??= "true";
   }
   if (flags["auto-hibernate"]) {
     process.env.DEFAULT_AUTO_HIBERNATE = "true";
@@ -234,6 +244,16 @@ async function runStart(flags) {
     import(pathToFileURL(serverEntry).href)
   ]);
   const config = loadConfig();
+  const loopback = ["127.0.0.1", "::1", "localhost"].includes(config.host);
+  if (hasOidc && !config.oidc) fail("Incomplete OIDC configuration");
+  if (config.allowDevAuth && !loopback) fail("Development authentication requires loopback");
+  if (!config.allowDevAuth && !config.oidc && !config.localAuth.enabled) fail("No authentication method enabled");
+  if (!loopback && config.localAuth.enabled && !(config.localAuth.adminUser && config.localAuth.adminPassword)) {
+    const { LocalUserStore } = await import(pathToFileURL(path.join(PKG_ROOT, "dist", "server", "local-auth.js")).href);
+    if (await new LocalUserStore(config.dataDir).needsSetup()) {
+      fail("Complete first admin setup on loopback or set LOCAL_AUTH_ADMIN_USER and LOCAL_AUTH_ADMIN_PASSWORD");
+    }
+  }
   const handle = await createKernboxServer(config);
   let shuttingDown = false;
   const shutdown = async (signal) => {
@@ -260,6 +280,18 @@ if (flags.help || cmd === "help") {
 if (flags.version || cmd === "version") {
   process.stdout.write(`kernbox ${readPkgVersion()}\n`);
   process.exit(0);
+}
+const valued = ["data-dir", "host", "port", "origin"];
+const allowed = {
+  start: [...valued, "local-auth", "dev-auth", "auto-hibernate"],
+  doctor: ["json"],
+  prefetch: ["data-dir"]
+};
+for (const [key, value] of Object.entries(flags)) {
+  if (!Object.hasOwn(allowed, cmd) || !allowed[cmd].includes(key)) fail(`Unknown option --${key}`);
+  if (valued.includes(key) ? typeof value !== "string" || !value.trim() : value !== true) {
+    fail(`Invalid value for --${key}`);
+  }
 }
 if (cmd === "doctor") {
   runDoctor(Boolean(flags.json));

@@ -76,14 +76,42 @@ Set `OIDC_ISSUER` and `OIDC_CLIENT_ID` (plus `OIDC_CLIENT_SECRET` for confidenti
 | `OIDC_GROUPS_CLAIM` | *(auto)* | Optional claim name holding user groups (e.g. `groups` or `roles`) |
 | `OIDC_ALLOWED_GROUPS` | *(empty)* | Optional comma/space-separated group allowlist required to sign in (e.g. `developers,admins`) |
 
-### Zero-Docker Deployments (CLI, Bare-Metal `systemd`, Proxmox VE LXC & Kubernetes Helm)
+### Run directly on macOS or Linux
 
-Kernbox requires **no Docker daemon, no KVM, and no privileged container** — only Node.js ≥ 24 (plus `e2fsprogs` for OCI imports and disk expansion):
+Use Node.js ≥ 24.20.0. Install e2fsprogs for image imports and disk expansion.
 
-- **Direct CLI (`bin/kernbox.mjs`):** Run `kernbox doctor` to verify Node.js ≥ 24 & tools, and `kernbox start --port 3000 --data-dir ~/.local/share/kernbox --local-auth` to run directly on macOS or Linux.
-- **Bare-Metal Linux (`systemd`):** Run `sudo bash deploy/systemd/install-linux.sh` to install Kernbox under a hardened unprivileged `kernbox.service` (`User=kernbox`, `NoNewPrivileges=true`, `ProtectSystem=strict`, `CapabilityBoundingSet=`).
-- **Proxmox VE Unprivileged LXC:** Run `bash deploy/proxmox/create-lxc.sh` directly on a Proxmox host to create a clean `--unprivileged 1` Debian 12 LXC container without nesting or Docker.
-- **Kubernetes `PodSecurity: restricted` Helm Chart:** Install [`deploy/helm/kernbox`](https://github.com/patattzel/kernbox/tree/main/deploy/helm/kernbox) (`runAsNonRoot: true`, `allowPrivilegeEscalation: false`, `readOnlyRootFilesystem: true`, `capabilities.drop: ["ALL"]`, `seccompProfile: RuntimeDefault`) with no KVM or Kata runtime required.
+```bash
+npm ci
+npm run build
+./bin/kernbox.mjs doctor
+./bin/kernbox.mjs start --port 3000 --local-auth
+```
+
+Open `http://127.0.0.1:3000` to create your first administrator. The default data directory is `~/.local/share/kernbox`. Development authentication is limited to loopback. Never expose it through a reverse proxy.
+
+### Debian or Ubuntu with systemd
+
+Run `sudo bash deploy/systemd/install-linux.sh` from a trusted checkout. The installer runs as root and builds the configured Git branch or tag (`KERNBOX_REF`, default `main`). The service runs as `kernbox`. Upgrades preserve `/etc/kernbox/kernbox.env`, data in `/var/lib/kernbox` and a copy of the previous checkout under `/opt/kernbox-previous.*`. Check available disk space before upgrading.
+
+For Proxmox VE, run `bash deploy/proxmox/create-lxc.sh` on the host to install the service in a new unprivileged Debian 12 container. Use `pct enter <CTID>` to configure it.
+
+The service listens on loopback. For remote setup, tunnel port 3000 to localhost or set both `LOCAL_AUTH_ADMIN_USER` and `LOCAL_AUTH_ADMIN_PASSWORD` in `/etc/kernbox/kernbox.env`. Set `APP_ORIGIN` to the public HTTPS origin and put a reverse proxy in front of the service. Apply changes with `systemctl restart kernbox`.
+
+### Kubernetes with Helm
+
+Build the standalone image and push it to a registry accessible to the cluster. Replace the example registry below. Create a Kubernetes Secret called `kernbox-admin` in the `kernbox` namespace with keys `LOCAL_AUTH_ADMIN_USER` and `LOCAL_AUTH_ADMIN_PASSWORD` before installation.
+
+```bash
+repo=registry.example.com/kernbox-standalone
+tag=$(git rev-parse --short HEAD)
+docker build -f Dockerfile.standalone -t "$repo:$tag" .
+docker push "$repo:$tag"
+helm upgrade --install kernbox ./deploy/helm/kernbox --namespace kernbox \
+  --set-string image.repository="$repo",image.tag="$tag",existingSecret=kernbox-admin
+kubectl -n kernbox port-forward svc/kernbox 3000:3000
+```
+
+Open `http://localhost:3000`. For ingress, configure `config.appOrigin`, matching ingress hosts and TLS. The chart uses one replica with a read-only root filesystem and retains the data PVC on uninstall. Restart the deployment after changing the Secret.
 
 ---
 

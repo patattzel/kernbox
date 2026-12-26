@@ -9,8 +9,9 @@ Type=simple
 User=kernbox
 Group=kernbox
 WorkingDirectory=/opt/kernbox
-EnvironmentFile=-/etc/kernbox/kernbox.env
+EnvironmentFile=/etc/kernbox/kernbox.env
 Environment=NODE_ENV=production
+Environment=PATH=/usr/local/node-24/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
 Environment=HOST=127.0.0.1
 Environment=PORT=3000
 Environment=DATA_DIR=/var/lib/kernbox

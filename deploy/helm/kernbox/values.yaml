@@ -1,8 +1,9 @@
 replicaCount: 1
 
 image:
-  repository: ghcr.io/patattzel/kernbox
-  tag: "standalone-latest"
+  # Build Dockerfile.standalone and push to a registry accessible to your cluster.
+  repository: ""
+  tag: ""
   pullPolicy: IfNotPresent
 
 nameOverride: ""
@@ -41,7 +42,7 @@ persistence:
 
 # Core runtime configuration mapped to environment variables
 config:
-  appOrigin: "https://kernbox.example.com"
+  appOrigin: "http://localhost:3000"
   localAuthEnabled: "true"
   localAuthAllowSignup: "false"
   defaultAutoHibernate: "true"
@@ -66,8 +67,8 @@ config:
   previewWildcardDomain: ""
   aliasDomains: ""
 
-# Optional existing Kubernetes Secret containing sensitive env vars such as
-# OIDC_CLIENT_SECRET, SECRETS_MASTER_KEY, or LOCAL_AUTH_ADMIN_PASSWORD
+# Existing Secret with LOCAL_AUTH_ADMIN_USER and LOCAL_AUTH_ADMIN_PASSWORD
+# for local auth, or OIDC_CLIENT_SECRET for confidential OIDC clients.
 existingSecret: ""
 
 extraEnv: []

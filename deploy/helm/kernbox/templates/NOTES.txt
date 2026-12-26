@@ -1,7 +1,7 @@
-Kernbox has been deployed under Kubernetes PodSecurity `restricted` (zero KVM, zero root, read-only rootfs)!
+Kernbox uses one replica. Persistent volumes are retained on uninstall.
 
 1. Check pod readiness:
-   kubectl get pods -l app.kubernetes.io/instance={{ .Release.Name }}
+   kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/instance={{ .Release.Name }}
 
 2. Access Kernbox:
 {{- if .Values.ingress.enabled }}
@@ -9,8 +9,8 @@ Kernbox has been deployed under Kubernetes PodSecurity `restricted` (zero KVM, z
    https://{{ $host.host }}
 {{- end }}
 {{- else }}
-   kubectl port-forward svc/{{ include "kernbox.fullname" . }} 3000:{{ .Values.service.port }}
-   Open http://localhost:3000
+   kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "kernbox.fullname" . }} 3000:{{ .Values.service.port }}
+   Open {{ .Values.config.appOrigin }}
 {{- end }}
 
 Tip: For OIDC secrets or a custom SECRETS_MASTER_KEY, store them in a Kubernetes Secret and set `existingSecret`.

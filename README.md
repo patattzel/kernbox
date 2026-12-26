@@ -231,29 +231,42 @@ docker compose up -d --build
 - **Generic OIDC SSO:** Set `OIDC_ISSUER`, `OIDC_CLIENT_ID`, and `OIDC_CLIENT_SECRET` (plus optional `OIDC_PROVIDER_NAME`, `OIDC_SCOPES`, `OIDC_CLIENT_AUTH_METHOD=client_secret_basic|client_secret_post|none`, `OIDC_USERNAME_CLAIM`, `OIDC_GROUPS_CLAIM`, `OIDC_ALLOWED_GROUPS`) to authenticate via **Authentik, Authelia, Keycloak, Pocket ID, Zitadel, or Google**.
 - **Hardened unprivileged container:** Runs as non-root `node` with `no-new-privileges:true`, persistent `/data` volume, and `/health` healthcheck. Place behind Caddy, Traefik, or Nginx Proxy Manager for TLS.
 
-### Zero-Docker Deployments (CLI, Bare-Metal `systemd`, Proxmox VE LXC & Kubernetes Helm)
+### Run directly on macOS or Linux
 
-Because Kernbox runs Linux 7.x sandboxes completely in user-space WebAssembly (`unkernel`), it needs **no Docker daemon, no root runtime, no LXC nesting, and no KVM**:
+Use Node.js ≥ 24.20.0. Install e2fsprogs for image imports and disk expansion.
 
-- **Direct Node.js ≥ 24 CLI (`bin/kernbox.mjs`):**
-  ```bash
-  npm install && npm run build
-  ./bin/kernbox.mjs doctor
-  ./bin/kernbox.mjs start --port 3000 --data-dir ~/.local/share/kernbox --local-auth
-  ```
-- **Bare-Metal Debian/Ubuntu (`systemd`):** Hardened unprivileged unit [`deploy/systemd/kernbox.service`](deploy/systemd/kernbox.service) (`User=kernbox`, `NoNewPrivileges=true`, `ProtectSystem=strict`, `CapabilityBoundingSet=`) installed via:
-  ```bash
-  sudo bash deploy/systemd/install-linux.sh
-  ```
-- **Proxmox VE Unprivileged LXC (no nesting, no Docker):** Creates a clean `--unprivileged 1` Debian 12 LXC container directly on your Proxmox host:
-  ```bash
-  bash deploy/proxmox/create-lxc.sh
-  ```
-- **Kubernetes `PodSecurity: restricted` Helm Chart:** Deploy as a multi-tenant AI-agent/dev sandbox farm without KVM/Kata/gVisor using [`deploy/helm/kernbox`](deploy/helm/kernbox):
-  ```bash
-  helm install kernbox ./deploy/helm/kernbox --namespace kernbox --create-namespace \
-    --set config.appOrigin=https://kernbox.yourdomain.com
-  ```
+```bash
+npm ci
+npm run build
+./bin/kernbox.mjs doctor
+./bin/kernbox.mjs start --port 3000 --local-auth
+```
+
+Open `http://127.0.0.1:3000` to create your first administrator. The default data directory is `~/.local/share/kernbox`. Development authentication is limited to loopback. Never expose it through a reverse proxy.
+
+### Debian or Ubuntu with systemd
+
+Run `sudo bash deploy/systemd/install-linux.sh` from a trusted checkout. The installer runs as root and builds the configured Git branch or tag (`KERNBOX_REF`, default `main`). The service runs as `kernbox`. Upgrades preserve `/etc/kernbox/kernbox.env`, data in `/var/lib/kernbox` and a copy of the previous checkout under `/opt/kernbox-previous.*`. Check available disk space before upgrading.
+
+For Proxmox VE, run `bash deploy/proxmox/create-lxc.sh` on the host to install the service in a new unprivileged Debian 12 container. Use `pct enter <CTID>` to configure it.
+
+The service listens on loopback. For remote setup, tunnel port 3000 to localhost or set both `LOCAL_AUTH_ADMIN_USER` and `LOCAL_AUTH_ADMIN_PASSWORD` in `/etc/kernbox/kernbox.env`. Set `APP_ORIGIN` to the public HTTPS origin and put a reverse proxy in front of the service. Apply changes with `systemctl restart kernbox`.
+
+### Kubernetes with Helm
+
+Build the standalone image and push it to a registry accessible to the cluster. Replace the example registry below. Create a Kubernetes Secret called `kernbox-admin` in the `kernbox` namespace with keys `LOCAL_AUTH_ADMIN_USER` and `LOCAL_AUTH_ADMIN_PASSWORD` before installation.
+
+```bash
+repo=registry.example.com/kernbox-standalone
+tag=$(git rev-parse --short HEAD)
+docker build -f Dockerfile.standalone -t "$repo:$tag" .
+docker push "$repo:$tag"
+helm upgrade --install kernbox ./deploy/helm/kernbox --namespace kernbox \
+  --set-string image.repository="$repo",image.tag="$tag",existingSecret=kernbox-admin
+kubectl -n kernbox port-forward svc/kernbox 3000:3000
+```
+
+Open `http://localhost:3000`. For ingress, configure `config.appOrigin`, matching ingress hosts and TLS. The chart uses one replica with a read-only root filesystem and retains the data PVC on uninstall. Restart the deployment after changing the Secret.
 
 ---
 

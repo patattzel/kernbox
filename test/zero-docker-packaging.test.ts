@@ -181,3 +181,85 @@ test("Zero-Docker systemd, Proxmox VE unprivileged LXC & Kubernetes PodSecurity 
   assert.match(deployYaml, /mountPath: \/data/);
   assert.match(deployYaml, /mountPath: \/tmp/);
 });
+
+test("CLI rejects insecure authentication, incomplete OIDC and invalid input before listening", async () => {
+  const dataDir = await fsp.mkdtemp(path.join(os.tmpdir(), "kernbox-cli-invalid-"));
+  const cli = (args: string[], extra = {}) => execFileAsync(process.execPath, [path.join(ROOT, "bin/kernbox.mjs"), ...args], {
+    env: { PATH: process.env.PATH, DATA_DIR: dataDir, ...extra },
+    timeout: 5000
+  });
+  try {
+    await assert.rejects(cli(["start", "--dev-auth", "--host", "0.0.0.0"]), /requires loopback/);
+    await assert.rejects(cli(["start"], { HOST: "::", ALLOW_DEV_AUTH: "true" }), /requires loopback/);
+    await assert.rejects(cli(["start", "--host", "0.0.0.0"]), /first admin setup/);
+    await assert.rejects(cli(["start"], { LOCAL_AUTH_ENABLED: "false" }), /No authentication/);
+    await assert.rejects(cli(["start"], { OIDC_ISSUER: "https://issuer.test" }), /Incomplete OIDC/);
+    await assert.rejects(cli(["start", "--local-auth", "--dev-auth"]), /Choose either/);
+    await assert.rejects(cli(["start", "--port", "3000x"]), /Invalid port/);
+    await assert.rejects(cli(["start", "--host"]), /Invalid value/);
+    await assert.rejects(cli(["prefetch", "invalid"]), /alpine or debian/);
+  } finally {
+    await fsp.rm(dataDir, { recursive: true, force: true });
+  }
+});
+
+test("Proxmox preserves argument boundaries, stays private and aborts on download failure", async () => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "kernbox-lxc-"));
+  const log = path.join(dir, "calls");
+  try {
+    await fsp.writeFile(path.join(dir, "pveam"), '#!/bin/sh\necho "system debian-12-standard_12.tar.zst"\n', { mode: 0o755 });
+    await fsp.writeFile(path.join(dir, "pct"), `#!/bin/sh
+printf '%s\\n' "$*" >> "$CALLS"
+if [ "$4" = curl ] && [ "$FAIL" = yes ]; then exit 22; fi
+`, { mode: 0o755 });
+    const run = (fail: string) => execFileAsync("bash", ["deploy/proxmox/create-lxc.sh"], {
+      env: { CTID: "105", HOSTNAME: "hypervisor", PATH: dir + path.delimiter + process.env.PATH, CALLS: log, FAIL: fail }
+    });
+    await assert.rejects(run("yes"));
+    assert.doesNotMatch(await fsp.readFile(log, "utf8"), /bash .*kernbox-install/);
+    await run("no");
+    const calls = await fsp.readFile(log, "utf8");
+    assert.match(calls, /--hostname kernbox --unprivileged 1/);
+    assert.match(calls, /env KERNBOX_REF=main bash \/root\/kernbox-install.sh/);
+    assert.doesNotMatch(calls, /0\.0\.0\.0|bash -lc/);
+  } finally {
+    await fsp.rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("Helm renders a single protected replica and rolls out config changes", async (t) => {
+  const chart = "deploy/helm/kernbox";
+  try {
+    await execFileAsync("helm", ["version", "--short"]);
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT") return t.skip("Helm is unavailable");
+    throw err;
+  }
+  const values = "image.repository=registry.example.com/kernbox,image.tag=qa,existingSecret=admin";
+  const render = (options: string) => execFileAsync("helm", ["template", "qa", chart, "--set", options]);
+  await execFileAsync("helm", ["lint", chart, "--set", values]);
+  await assert.rejects(render("existingSecret=admin"), /image.repository/);
+  await assert.rejects(render(values + ",replicaCount=2"), /replicaCount=1/);
+  await assert.rejects(render(values + ",ingress.enabled=true"), /HTTPS origin/);
+  const { stdout } = await render(values);
+  assert.match(stdout, /image: "registry.example.com\/kernbox:qa"/);
+  assert.match(stdout, /command: \["node", "\/app\/bin\/kernbox.mjs", "start"\]/);
+  const after = await render(values + ",config.maxRunningPerUser=4");
+  const checksum = /checksum\/config: "([a-f0-9]{64})"/;
+  assert.match(stdout, checksum);
+  assert.notEqual(after.stdout.match(checksum)?.[1], stdout.match(checksum)?.[1]);
+});
+
+test("installer refuses nonstandard paths before running package management", async () => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), "kernbox-installer-"));
+  try {
+    // Use only stub commands. No root privileges or host changes.
+    await fsp.writeFile(path.join(dir, "id"), "#!/bin/sh\necho 0\n", { mode: 0o755 });
+    const bash = (await execFileAsync("which", ["bash"])).stdout.trim();
+    await assert.rejects(execFileAsync(bash, ["deploy/systemd/install-linux.sh"], {
+      env: { PATH: dir, INSTALL_DIR: path.join(dir, "app") }
+    }), /Custom paths require a matching systemd unit/);
+  } finally {
+    await fsp.rm(dir, { recursive: true, force: true });
+  }
+});

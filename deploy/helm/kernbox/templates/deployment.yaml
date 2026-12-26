@@ -1,3 +1,15 @@
+{{- if ne (toString .Values.replicaCount) "1" }}
+{{- fail "Kernbox requires replicaCount=1 for its local data directory" }}
+{{- end }}
+{{- if and .Values.ingress.enabled (not (hasPrefix "https://" .Values.config.appOrigin)) }}
+{{- fail "Set config.appOrigin to the public HTTPS origin for ingress" }}
+{{- end }}
+{{- if and (eq (toString .Values.config.localAuthEnabled) "true") (not .Values.existingSecret) }}
+{{- fail "Set existingSecret with LOCAL_AUTH_ADMIN_USER and LOCAL_AUTH_ADMIN_PASSWORD for local auth" }}
+{{- end }}
+{{- if and (ne (toString .Values.config.localAuthEnabled) "true") (not .Values.config.oidcIssuer) }}
+{{- fail "Enable local auth or configure an OIDC issuer" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -13,6 +25,8 @@ spec:
       {{- include "kernbox.selectorLabels" . | nindent 6 }}
   template:
     metadata:
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum | quote }}
       labels:
         {{- include "kernbox.selectorLabels" . | nindent 8 }}
     spec:
@@ -21,7 +35,8 @@ spec:
         {{- toYaml .Values.podSecurityContext | nindent 8 }}
       containers:
         - name: kernbox
-          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          image: {{ printf "%s:%s" (required "Set image.repository for Dockerfile.standalone" .Values.image.repository) (required "Set image.tag" .Values.image.tag | toString) | quote }}
+          command: ["node", "/app/bin/kernbox.mjs", "start"]
           imagePullPolicy: {{ .Values.image.pullPolicy }}
           securityContext:
             {{- toYaml .Values.securityContext | nindent 12 }}
