@@ -2,6 +2,13 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.21.1] - 2026-12-26
+
+### Fixed
+
+- Show the actual workspace distribution after a Git import. Start a fresh import with **New import** and keep dismissed jobs and deleted workspaces out of the dialog.
+- Explain how to free a server slot when the Git workspace limit is reached.
+
 ## [0.21.0] - 2026-12-26
 
 ### Added

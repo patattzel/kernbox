@@ -5573,6 +5573,7 @@ function renderModal(): void {
   } else if (state.modal === "git-import") {
     const job = state.activeWorkspaceImport;
     const isRunning = job?.status === "running";
+    const showProgress = isRunning || Boolean(job?.instanceId);
     const statusBadge = job
       ? job.status === "succeeded"
         ? `<span class="badge-chip" style="color:var(--green);border-color:var(--green);">✓ Ready</span>`
@@ -5587,50 +5588,58 @@ function renderModal(): void {
             <h3 style="margin:0;">📂 Open Git Repository / Devcontainer</h3>
             ${statusBadge}
           </div>
-          <p class="modal-desc">
-            Clone any HTTPS Git repository (or <code>github:owner/repo</code>) straight into an isolated Server-VM.
-            Only enable images or setup for repositories you trust. Code running in this VM can read your VM secrets.
-          </p>
           <form id="git-import-form">
+            ${showProgress && job ? `
+              <p class="modal-desc" style="overflow-wrap:anywhere;">
+                <strong>${escapeHtml(job.name)}</strong> · ${escapeHtml(job.repoUrl)}
+                ${job.branch ? ` · ${escapeHtml(job.branch)}` : ""}
+                ${job.distro ? ` · ${escapeHtml(job.distro)}` : ""}
+              </p>
+            ` : `
+            <p class="modal-desc">
+              Clone any HTTPS Git repository (or <code>github:owner/repo</code>) straight into an isolated Server-VM.
+              Only enable images or setup for repositories you trust. Code running in this VM can read your VM secrets.
+            </p>
             <div class="form-group">
               <label for="gi-repo">Git Repository URL or <code>github:owner/repo</code></label>
-              <input id="gi-repo" type="text" required placeholder="https://github.com/owner/repo" value="${escapeHtml(job?.repoUrl || "")}" ${isRunning ? "disabled" : ""} />
+              <input id="gi-repo" type="text" required placeholder="https://github.com/owner/repo" value="${escapeHtml(job?.repoUrl || "")}" />
             </div>
             <div class="form-row">
               <div class="form-group">
                 <label for="gi-name">Workspace Name (optional)</label>
-                <input id="gi-name" type="text" placeholder="Auto from repo name" value="${escapeHtml(job?.name || "")}" ${isRunning ? "disabled" : ""} />
+                <input id="gi-name" type="text" placeholder="Auto from repo name" value="${escapeHtml(job?.name || "")}" />
               </div>
               <div class="form-group">
                 <label for="gi-branch">Branch / Tag (optional)</label>
-                <input id="gi-branch" type="text" placeholder="Default branch" value="${escapeHtml(job?.branch || "")}" ${isRunning ? "disabled" : ""} />
+                <input id="gi-branch" type="text" placeholder="Default branch" value="${escapeHtml(job?.branch || "")}" />
               </div>
             </div>
             <div class="form-row">
               <div class="form-group">
                 <label for="gi-distro">Fallback Base Distro</label>
-                <select id="gi-distro" ${isRunning ? "disabled" : ""}>
+                <select id="gi-distro">
                   <option value="debian" selected>Debian 13 (recommended)</option>
                   <option value="alpine">Alpine Linux (lightweight)</option>
                 </select>
               </div>
               <div class="form-group">
                 <label for="gi-token">Private Repo Token (optional, never saved)</label>
-                <input id="gi-token" type="password" autocomplete="off" placeholder="ghp_... / glpat-..." ${isRunning ? "disabled" : ""} />
+                <input id="gi-token" type="password" autocomplete="off" placeholder="ghp_... / glpat-..." />
               </div>
             </div>
             <div style="display:flex;flex-wrap:wrap;gap:14px;margin:8px 0 12px;">
-              <label class="checkbox-label"><input type="checkbox" id="gi-use-oci" ${isRunning ? "disabled" : ""} /> Auto-import <code>devcontainer.json</code> OCI image (<code>linux/arm64</code>)</label>
-              <label class="checkbox-label"><input type="checkbox" id="gi-post-create" ${isRunning ? "disabled" : ""} /> Apply repository environment and run <code>postCreateCommand</code> and <code>postStartCommand</code></label>
-              <label class="checkbox-label"><input type="checkbox" id="gi-hibernate" ${state.limits?.defaultAutoHibernate ? "checked" : ""} ${isRunning ? "disabled" : ""} /> Enable Scale-to-Zero Auto-Hibernate</label>
+              <label class="checkbox-label"><input type="checkbox" id="gi-use-oci" /> Auto-import <code>devcontainer.json</code> OCI image (<code>linux/arm64</code>)</label>
+              <label class="checkbox-label"><input type="checkbox" id="gi-post-create" /> Apply repository environment and run <code>postCreateCommand</code> and <code>postStartCommand</code></label>
+              <label class="checkbox-label"><input type="checkbox" id="gi-hibernate" ${state.limits?.defaultAutoHibernate ? "checked" : ""} /> Enable Scale-to-Zero Auto-Hibernate</label>
             </div>
+            `}
             ${
               job
                 ? `
                   <div class="build-log-box" style="margin-bottom:12px;">
                     <div class="build-log-head">
                       <span>${escapeHtml(job.devcontainerPath ? `Devcontainer: ${job.devcontainerPath}` : "Workspace Import Log")}${job.ociImage ? ` · 🐳 ${escapeHtml(job.ociImage)}` : ""}${job.forwardPorts.length > 0 ? ` · Ports: ${job.forwardPorts.join(", ")}` : ""}</span>
-                      ${job.status !== "running" ? `<button type="button" class="btn btn-sm" id="gi-clear-job">Clear</button>` : ""}
+                      ${job.status !== "running" ? `<button type="button" class="btn btn-sm" id="gi-clear-job">New import</button>` : ""}
                     </div>
                     <pre class="build-log-pre" id="gi-log-pre">${escapeHtml(job.log)}</pre>
                   </div>
@@ -5718,6 +5727,7 @@ function renderModal(): void {
 
     document.getElementById("git-import-form")!.addEventListener("submit", async (e) => {
       e.preventDefault();
+      if (showProgress) return;
       const repoUrl = (document.getElementById("gi-repo") as HTMLInputElement).value.trim();
       if (!repoUrl) {
         toast("Enter an HTTPS Git repository URL or github:owner/repo", "error");
@@ -5750,7 +5760,10 @@ function renderModal(): void {
         state.activeWorkspaceImport = started;
         if (state.modal === "git-import") renderModal();
       } catch (err) {
-        toast(err instanceof Error ? err.message : String(err), "error");
+        const message = err instanceof Error ? err.message : String(err);
+        toast(message.startsWith("Running instance limit reached")
+          ? "All server slots are in use. Stop or hibernate an instance, then try the import again."
+          : message, "error");
         if (submitBtn) {
           submitBtn.disabled = false;
           submitBtn.textContent = "🚀 Clone & Boot Workspace";
@@ -6603,9 +6616,12 @@ function renderApp(connectIfRunning: boolean): void {
     setSidebarOpen(false);
     try {
       const { jobs } = await api.listWorkspaceImports();
-      if (jobs[0] && (!state.activeWorkspaceImport || jobs[0].status === "running")) {
-        state.activeWorkspaceImport = jobs[0];
-      }
+      // Resume running jobs, but don't resurrect dismissed results or deleted VMs.
+      const latest = jobs[0];
+      const resume = latest && (latest.status === "running" || state.activeWorkspaceImport?.id === latest.id);
+      const deleted = latest?.instanceId && latest.status !== "running" &&
+        !state.instances.some((inst) => inst.id === latest.instanceId);
+      state.activeWorkspaceImport = resume && !deleted ? latest : null;
     } catch {
       // ignore
     }
