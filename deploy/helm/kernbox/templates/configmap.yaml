@@ -1,0 +1,39 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "kernbox.fullname" . }}-config
+  labels:
+    {{- include "kernbox.labels" . | nindent 4 }}
+data:
+  APP_ORIGIN: {{ .Values.config.appOrigin | quote }}
+  LOCAL_AUTH_ENABLED: {{ .Values.config.localAuthEnabled | quote }}
+  LOCAL_AUTH_ALLOW_SIGNUP: {{ .Values.config.localAuthAllowSignup | quote }}
+  ALLOW_DEV_AUTH: "false"
+  DEFAULT_AUTO_HIBERNATE: {{ .Values.config.defaultAutoHibernate | quote }}
+  IDLE_TIMEOUT_MINUTES: {{ .Values.config.idleTimeoutMinutes | quote }}
+  MAX_INSTANCES_PER_USER: {{ .Values.config.maxInstancesPerUser | quote }}
+  MAX_RUNNING_PER_USER: {{ .Values.config.maxRunningPerUser | quote }}
+  DEFAULT_MEMORY_MIB: {{ .Values.config.defaultMemoryMiB | quote }}
+  MAX_MEMORY_MIB: {{ .Values.config.maxMemoryMiB | quote }}
+  DEFAULT_CPUS: {{ .Values.config.defaultCpus | quote }}
+  MAX_CPUS_PER_INSTANCE: {{ .Values.config.maxCpusPerInstance | quote }}
+  MAX_OCI_IMPORT_MB: {{ .Values.config.maxOciImportMiB | quote }}
+  ALLOW_PRIVATE_NETWORK: {{ .Values.config.allowPrivateNetwork | quote }}
+  {{- if .Values.config.allowedPrivateHosts }}
+  ALLOWED_PRIVATE_HOSTS: {{ .Values.config.allowedPrivateHosts | quote }}
+  {{- end }}
+  {{- if .Values.config.oidcIssuer }}
+  OIDC_ISSUER: {{ .Values.config.oidcIssuer | quote }}
+  OIDC_CLIENT_ID: {{ .Values.config.oidcClientId | quote }}
+  OIDC_SCOPES: {{ .Values.config.oidcScopes | quote }}
+  OIDC_CLIENT_AUTH_METHOD: {{ .Values.config.oidcClientAuthMethod | quote }}
+  {{- if .Values.config.oidcProviderName }}
+  OIDC_PROVIDER_NAME: {{ .Values.config.oidcProviderName | quote }}
+  {{- end }}
+  {{- end }}
+  {{- if .Values.config.previewWildcardDomain }}
+  PREVIEW_WILDCARD_DOMAIN: {{ .Values.config.previewWildcardDomain | quote }}
+  {{- end }}
+  {{- if .Values.config.aliasDomains }}
+  ALIAS_DOMAINS: {{ .Values.config.aliasDomains | quote }}
+  {{- end }}

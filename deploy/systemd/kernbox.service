@@ -1,0 +1,43 @@
+[Unit]
+Description=Kernbox — Zero-Docker Personal Linux & AI Sandbox Server
+Documentation=https://patattzel.github.io/kernbox/
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=kernbox
+Group=kernbox
+WorkingDirectory=/opt/kernbox
+EnvironmentFile=/etc/kernbox/kernbox.env
+Environment=NODE_ENV=production
+Environment=PATH=/usr/local/node-24/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin
+Environment=HOST=127.0.0.1
+Environment=PORT=3000
+Environment=DATA_DIR=/var/lib/kernbox
+Environment=BUNDLED_DISTRO_DIR=/opt/kernbox/distros-cache
+Environment=WEB_DIST_DIR=/opt/kernbox/dist/web
+Environment=HOME=/var/lib/kernbox
+Environment=XDG_CACHE_HOME=/var/lib/kernbox/cache
+Environment=LOCAL_AUTH_ENABLED=true
+Environment=ALLOW_DEV_AUTH=false
+ExecStart=/usr/local/node-24/bin/node /opt/kernbox/bin/kernbox.mjs start
+Restart=on-failure
+RestartSec=3
+
+# Hardened unprivileged systemd sandboxing (no root, no Docker, no KVM needed)
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+CapabilityBoundingSet=
+AmbientCapabilities=
+ReadWritePaths=/var/lib/kernbox
+
+[Install]
+WantedBy=multi-user.target

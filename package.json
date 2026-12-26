@@ -5,6 +5,7 @@
   "license": "MIT",
   "type": "module",
   "bin": {
+    "kernbox": "./bin/kernbox.mjs",
     "kernbox-ssh": "./bin/kernbox-ssh.mjs"
   },
   "engines": {
