@@ -514,6 +514,9 @@ export class VmManager {
     if (hibMeta.cpus !== targetCpus) return false;
     if (hibMeta.memoryMiB !== meta.memoryMiB) return false;
     if (hibMeta.desktop !== meta.desktop || hibMeta.desktopSize !== meta.desktopSize) return false;
+    if (hibMeta.desktop && sanitizeDesktopBackend(hibMeta.desktopBackend) !== sanitizeDesktopBackend(meta.desktopBackend)) {
+      return false;
+    }
     if (hibMeta.network !== meta.network) return false;
     if (hibMeta.hasTailscale !== Boolean(meta.network && meta.tailscale?.enabled)) return false;
     return true;
@@ -1113,6 +1116,7 @@ export class VmManager {
                 diskSizeGiB: await readDiskLogicalGiB(paths.dataImgPath, meta.diskSizeGiB),
                 desktop: meta.desktop,
                 desktopSize: meta.desktopSize,
+                desktopBackend: meta.desktopBackend,
                 network: meta.network,
                 mac: deterministicMacForInstance(meta.id),
                 hasTailscale: Boolean(meta.network && meta.tailscale?.enabled),
@@ -1299,6 +1303,7 @@ export class VmManager {
             diskSizeGiB: await readDiskLogicalGiB(paths.dataImgPath, meta.diskSizeGiB),
             desktop: meta.desktop,
             desktopSize: meta.desktopSize,
+            desktopBackend: meta.desktopBackend,
             network: meta.network,
             mac: deterministicMacForInstance(meta.id),
             hasTailscale: Boolean(meta.network && meta.tailscale?.enabled),
@@ -1350,12 +1355,14 @@ export class VmManager {
     const restoredDiskGiB = await readDiskLogicalGiB(paths.dataImgPath, snapMeta.diskSizeGiB ?? meta.diskSizeGiB);
 
     // Keep instance metadata aligned with restored snapshot geometry
+    const restoredBackend = sanitizeDesktopBackend(snapMeta.desktopBackend);
     if (
       meta.cpus !== snapMeta.cpus ||
       meta.memoryMiB !== snapMeta.memoryMiB ||
       meta.diskSizeGiB !== restoredDiskGiB ||
       meta.desktop !== snapMeta.desktop ||
       meta.desktopSize !== snapMeta.desktopSize ||
+      meta.desktopBackend !== restoredBackend ||
       meta.network !== snapMeta.network
     ) {
       meta.cpus = snapMeta.cpus;
@@ -1363,6 +1370,7 @@ export class VmManager {
       meta.diskSizeGiB = restoredDiskGiB;
       meta.desktop = snapMeta.desktop;
       meta.desktopSize = snapMeta.desktopSize;
+      meta.desktopBackend = restoredBackend;
       meta.network = snapMeta.network;
       meta.updatedAt = new Date().toISOString();
       await this.storage.writeMeta(meta);
@@ -1450,7 +1458,8 @@ export class VmManager {
           : Math.max(1, Math.min(this.config.maxCpusPerInstance, meta.cpus || 1));
         const desktop = restoreOpt ? restoreOpt.snapMeta.desktop : meta.desktop;
         const desktopSize = restoreOpt ? restoreOpt.snapMeta.desktopSize : meta.desktopSize;
-        const enableWayland = Boolean(desktop && meta.desktopBackend === "wayland");
+        const desktopBackend = restoreOpt ? sanitizeDesktopBackend(restoreOpt.snapMeta.desktopBackend) : meta.desktopBackend;
+        const enableWayland = Boolean(desktop && desktopBackend === "wayland");
 
         let tailscaleSpec: TailscaleSpec | undefined;
         if (enableTailscale) {
@@ -2568,6 +2577,7 @@ export class VmManager {
         const result = await importOciImageToExt4({
           image: parsedRef.raw,
           outputExt4Path: tmpDistroExt4,
+          tempDir: tmpDir,
           distroSlug: cleanName,
           auth: params.auth,
           allowPrivateNetwork: this.config.allowPrivateNetwork,

@@ -5,7 +5,7 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 import { promisify } from "node:util";
 import zlib from "node:zlib";
-import type { DesktopSizePreset, DistroId, InstanceSnapshotSummary } from "./types.js";
+import type { DesktopBackend, DesktopSizePreset, DistroId, InstanceSnapshotSummary } from "./types.js";
 
 const execFileAsync = promisify(execFile);
 const gzipAsync = promisify(zlib.gzip);
@@ -28,6 +28,7 @@ export interface StoredSnapshotMeta {
   diskSizeGiB?: number;
   desktop: boolean;
   desktopSize: DesktopSizePreset;
+  desktopBackend?: DesktopBackend;
   network: boolean;
   mac: string;
   hasTailscale: boolean;

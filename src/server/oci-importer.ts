@@ -42,6 +42,7 @@ export interface OciRegistryAuth {
 export interface OciImportOptions {
   image: string;
   outputExt4Path: string;
+  tempDir?: string;
   distroSlug?: string;
   auth?: OciRegistryAuth;
   allowPrivateNetwork?: boolean;
@@ -852,7 +853,9 @@ export async function importOciImageToExt4(opts: OciImportOptions): Promise<OciI
     .filter((p) => Number.isInteger(p) && p >= 1 && p <= 65535);
 
   // 3. Download, SHA-256 verify, and extract all layers into an isolated staging directory
-  const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "kernbox-oci-"));
+  const tmpBase = opts.tempDir ? path.resolve(opts.tempDir) : os.tmpdir();
+  await fsp.mkdir(tmpBase, { recursive: true });
+  const tmpRoot = await fsp.mkdtemp(path.join(tmpBase, "kernbox-oci-"));
   const stagingDir = path.join(tmpRoot, "rootfs");
   await fsp.mkdir(stagingDir, { recursive: true });
 
