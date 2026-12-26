@@ -22,15 +22,20 @@ export MAX_CPUS_PER_INSTANCE=4
 export DEFAULT_DISK_GIB=4
 export MAX_DISK_GIB=32
 
-# Automatically stop idle VMs (minutes with no active terminal connections; 0 disables)
+# Automatically stop or hibernate idle VMs (minutes with no active terminal/WS connections; 0 disables)
 export IDLE_TIMEOUT_MINUTES=30
+# Set to true to auto-hibernate (Scale-to-Zero RAM checkpoint + Wake-on-HTTP/WS/MCP) instead of stopping on idle
+export DEFAULT_AUTO_HIBERNATE=false
+# Maximum time (ms) HTTP/WS/MCP requests wait for a hibernated VM to wake up
+export WAKE_TIMEOUT_MS=30000
 
 # Blueprint Builder recipe timeout in minutes (default 20, max 60)
 export BLUEPRINT_BUILD_TIMEOUT_MINUTES=20
 
-# Maximum file upload size into /work (MiB), archive import size (MiB), and snapshots per instance
+# Maximum file upload size into /work (MiB), archive import size (MiB), OCI image import size (MiB), and snapshots per instance
 export MAX_UPLOAD_MB=50
 export MAX_IMPORT_MB=500
+export MAX_OCI_IMPORT_MB=1536
 export MAX_SNAPSHOTS_PER_INSTANCE=8
 
 # Block private/loopback/Cloudron-internal IPs from guest outbound networking (recommended: false)
@@ -75,6 +80,7 @@ export WEB_DIST_DIR=/app/code/dist/web
 export PORT=3000
 export NODE_ENV=production
 export ALLOW_DEV_AUTH=false
+export LOCAL_AUTH_ENABLED="${LOCAL_AUTH_ENABLED:-false}"
 
 echo "==> Starting Kernbox on port ${PORT} (Node $(node -v))"
 exec /usr/local/bin/gosu cloudron:cloudron "$(command -v node)" /app/code/dist/server/index.js

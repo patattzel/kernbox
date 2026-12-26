@@ -4,16 +4,29 @@ export type ComputeMode = "server" | "browser";
 
 export type DesktopSizePreset = "800x600" | "1024x640" | "1280x720";
 
-export type InstanceStatus = "stopped" | "starting" | "running" | "stopping" | "error";
+export type DesktopBackend = "fbdev" | "wayland";
+
+export type InstanceStatus =
+  | "stopped"
+  | "starting"
+  | "running"
+  | "stopping"
+  | "hibernating"
+  | "hibernated"
+  | "waking"
+  | "error";
 
 export type TokenScope = "read" | "exec" | "full";
+
+export type UserRole = "admin" | "user";
 
 export interface AuthUser {
   id: string;
   username: string;
   name: string;
   email?: string;
-  authMode: "oidc" | "dev" | "token";
+  authMode: "oidc" | "local" | "dev" | "token";
+  role?: UserRole;
 }
 
 export interface ApiTokenSummary {
@@ -123,6 +136,11 @@ export interface InstanceMeta {
   computeMode: ComputeMode;
   desktop: boolean;
   desktopSize: DesktopSizePreset;
+  desktopBackend?: DesktopBackend;
+  ociImage?: string;
+  ociDigest?: string;
+  ociPorts?: number[];
+  customDistroFile?: string;
   browserGpu: boolean;
   browserAudio: boolean;
   browserCamera: boolean;
@@ -140,6 +158,9 @@ export interface InstanceMeta {
   allowGuestShare: boolean;
   keepAlive: boolean;
   autoStartOnBoot: boolean;
+  autoHibernate: boolean;
+  idleTimeoutMinutes: number | null;
+  wakeOnRequest: boolean;
   startupCommand: string;
   tailscale: InstanceTailscaleConfig;
   netbird: InstanceNetBirdConfig;
@@ -181,6 +202,10 @@ export interface InstanceView extends InstanceMeta {
   snapshotCount: number;
   incompatibleSnapshotCount: number;
   needsMigration: boolean;
+  hasCustomRootfs?: boolean;
+  hibernatedAt?: string | null;
+  hibernateSizeBytes?: number | null;
+  hibernateCompatible?: boolean;
   hasTailscaleAuthKey: boolean;
   hasTailscaleState: boolean;
   tailscaleStatus?: InstanceTailscaleStatusView;
@@ -260,6 +285,11 @@ export interface TemplateMeta {
   computeMode: ComputeMode;
   desktop: boolean;
   desktopSize: DesktopSizePreset;
+  desktopBackend?: DesktopBackend;
+  ociImage?: string;
+  ociDigest?: string;
+  ociPorts?: number[];
+  customDistroFile?: string;
   browserGpu: boolean;
   browserAudio: boolean;
   browserCamera: boolean;

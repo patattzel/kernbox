@@ -1,0 +1,62 @@
+services:
+  kernbox:
+    build:
+      context: .
+      dockerfile: Dockerfile.standalone
+      args:
+        # Set to "alpine debian" to bake Debian 13 into the image as well (~78 MB)
+        PREFETCH_DISTROS: "alpine"
+    container_name: kernbox
+    restart: unless-stopped
+    ports:
+      - "${KERNBOX_PORT:-3000}:3000"
+    environment:
+      PORT: "3000"
+      DATA_DIR: "/data"
+      APP_ORIGIN: "${APP_ORIGIN:-http://localhost:3000}"
+
+      # Authentication: Built-in Local Accounts (default for standalone)
+      # On first launch, visit the login screen to create the initial admin account,
+      # OR pre-seed via LOCAL_AUTH_ADMIN_USER + LOCAL_AUTH_ADMIN_PASSWORD.
+      LOCAL_AUTH_ENABLED: "${LOCAL_AUTH_ENABLED:-true}"
+      LOCAL_AUTH_ALLOW_SIGNUP: "${LOCAL_AUTH_ALLOW_SIGNUP:-false}"
+      LOCAL_AUTH_ADMIN_USER: "${LOCAL_AUTH_ADMIN_USER:-}"
+      LOCAL_AUTH_ADMIN_PASSWORD: "${LOCAL_AUTH_ADMIN_PASSWORD:-}"
+      ALLOW_DEV_AUTH: "${ALLOW_DEV_AUTH:-false}"
+
+      # Optional Generic OIDC SSO (Authentik, Authelia, Keycloak, Pocket ID, etc.)
+      # When OIDC_ISSUER + OIDC_CLIENT_ID are set, SSO is enabled automatically.
+      OIDC_ISSUER: "${OIDC_ISSUER:-}"
+      OIDC_CLIENT_ID: "${OIDC_CLIENT_ID:-}"
+      OIDC_CLIENT_SECRET: "${OIDC_CLIENT_SECRET:-}"
+      OIDC_PROVIDER_NAME: "${OIDC_PROVIDER_NAME:-SSO}"
+      OIDC_SCOPES: "${OIDC_SCOPES:-openid profile email}"
+      OIDC_CLIENT_AUTH_METHOD: "${OIDC_CLIENT_AUTH_METHOD:-client_secret_post}"
+      OIDC_ALLOWED_GROUPS: "${OIDC_ALLOWED_GROUPS:-}"
+
+      # Compute quotas & Auto-Hibernate (Scale-to-Zero + Wake-on-HTTP/WS/MCP)
+      MAX_INSTANCES_PER_USER: "${MAX_INSTANCES_PER_USER:-12}"
+      MAX_RUNNING_PER_USER: "${MAX_RUNNING_PER_USER:-3}"
+      DEFAULT_MEMORY_MIB: "${DEFAULT_MEMORY_MIB:-512}"
+      MAX_MEMORY_MIB: "${MAX_MEMORY_MIB:-2048}"
+      DEFAULT_CPUS: "${DEFAULT_CPUS:-2}"
+      MAX_CPUS_PER_INSTANCE: "${MAX_CPUS_PER_INSTANCE:-4}"
+      IDLE_TIMEOUT_MINUTES: "${IDLE_TIMEOUT_MINUTES:-30}"
+      DEFAULT_AUTO_HIBERNATE: "${DEFAULT_AUTO_HIBERNATE:-true}"
+      WAKE_TIMEOUT_MS: "${WAKE_TIMEOUT_MS:-30000}"
+
+      # Reverse proxy & Custom / Wildcard Domains (optional)
+      TRUST_PROXY_IPS: "${TRUST_PROXY_IPS:-}"
+      ALIAS_DOMAINS: "${ALIAS_DOMAINS:-}"
+      PREVIEW_WILDCARD_DOMAIN: "${PREVIEW_WILDCARD_DOMAIN:-}"
+      ALLOWED_CUSTOM_DOMAINS: "${ALLOWED_CUSTOM_DOMAINS:-}"
+      ALLOW_PRIVATE_NETWORK: "${ALLOW_PRIVATE_NETWORK:-false}"
+      ALLOWED_PRIVATE_HOSTS: "${ALLOWED_PRIVATE_HOSTS:-}"
+    volumes:
+      - kernbox_data:/data
+    # No privileged mode, no /dev/kvm, no Docker socket needed!
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  kernbox_data:

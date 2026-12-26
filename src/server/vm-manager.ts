@@ -57,6 +57,7 @@ import { sanitizeEgressPolicy } from "./egress-policy.js";
 import { parseProcNetTcpListeningPorts, registerKernboxGuestCli } from "./guest-cli.js";
 import { NetBirdBinaryManager } from "./netbird-binary.js";
 import { NetBirdCredentialStore, sanitizeNetBirdConfig } from "./netbird-store.js";
+import { importOciImageToExt4, parseOciImageRef, type OciRegistryAuth } from "./oci-importer.js";
 import type { SafeWispServer } from "./safe-wisp.js";
 import type { SecretVault } from "./secrets.js";
 import type { PublicShareStore } from "./shares.js";
@@ -71,6 +72,7 @@ import {
   meshSlugForName,
   parseDesktopSize,
   sanitizeComputeMode,
+  sanitizeDesktopBackend,
   sanitizeDesktopSize,
   sanitizeSharedMount,
   sanitizeSwapMode,
@@ -86,6 +88,7 @@ import {
 import type {
   ComputeMode,
   DesktopAction,
+  DesktopBackend,
   DesktopSizePreset,
   DistroId,
   InstanceEgressPolicy,
@@ -104,12 +107,15 @@ import type {
   TerminalTabSummary,
   UserNotification
 } from "./types.js";
+import { attachServerWaylandBridge } from "./wayland-bridge.js";
+import { WlandBinaryManager } from "./wland-binary.js";
 
 const SCROLLBACK_LIMIT_BYTES = 128 * 1024;
 const GRACEFUL_SHUTDOWN_TIMEOUT_MS = 6_000;
 const NETBIRD_DAEMON_SOCK = "unix:///tmp/netbird.sock";
 const NETBIRD_BIN_MOUNT = "/run/kernbox/netbird-bin";
 const NETBIRD_STATE_MOUNT = "/var/lib/netbird";
+const WLAND_BIN_MOUNT = "/run/kernbox/wlandr";
 
 function hydrateMemoryFs(mfs: MemoryFs, files: Record<string, string> | undefined): void {
   if (!files) return;
@@ -326,6 +332,8 @@ interface RunningInstance {
   terminals: Map<string, TerminalSession>;
   nextTabNum: number;
   lastActivityMs: number;
+  activeExecCount: number;
+  hibernating?: boolean;
   tailscaleStatus?: InstanceTailscaleStatusView;
   netbirdEnabled?: boolean;
   netbirdStateFs?: MemoryFs;
@@ -339,6 +347,7 @@ interface RunningInstance {
   cachedPortsAt?: number;
   startPromise?: Promise<void>;
   stopPromise?: Promise<void>;
+  hibernatePromise?: Promise<void>;
 }
 
 export class VmManager {
@@ -354,6 +363,7 @@ export class VmManager {
   private readonly tailscaleCreds: TailscaleCredentialStore;
   private readonly netbirdCreds: NetBirdCredentialStore;
   private readonly netbirdBin: NetBirdBinaryManager;
+  private readonly wlandBin: WlandBinaryManager;
   private readonly runtime = new Map<string, RunningInstance>();
   private readonly egressPolicies = new Map<string, InstanceEgressPolicy>();
   private readonly templateBuilds = new Map<string, TemplateBuildJob>();
@@ -361,6 +371,7 @@ export class VmManager {
   private readonly notificationsByUser = new Map<string, UserNotification[]>();
   private nextNotificationId = 1;
   private idleTimer: NodeJS.Timeout | null = null;
+  private onInstanceHibernated: ((userId: string, instanceId: string) => void) | null = null;
   private shuttingDown = false;
 
   constructor(
@@ -389,6 +400,7 @@ export class VmManager {
     this.tailscaleCreds = tailscaleCreds ?? new TailscaleCredentialStore(config.dataDir);
     this.netbirdCreds = netbirdCreds ?? new NetBirdCredentialStore(config.dataDir);
     this.netbirdBin = netbirdBin ?? new NetBirdBinaryManager(config.dataDir);
+    this.wlandBin = new WlandBinaryManager(config.dataDir);
 
     // Wire per-user inter-VM private mesh (<name>.kernbox.local / <name>.internal)
     this.wisp.setMeshConnector((userId, fromInstanceId, targetRef, port) =>
@@ -401,12 +413,19 @@ export class VmManager {
     );
     void this.primeEgressPolicies();
 
-    if (this.config.idleTimeoutMs > 0) {
-      this.idleTimer = setInterval(() => {
-        void this.reapIdleInstances();
-      }, 60_000);
-      this.idleTimer.unref();
-    }
+    // Always run periodic idle check so per-instance idleTimeoutMinutes works even when global IDLE_TIMEOUT_MINUTES=0
+    this.idleTimer = setInterval(() => {
+      void this.reapIdleInstances();
+    }, 60_000);
+    this.idleTimer.unref();
+  }
+
+  getWlandVersion(): string | null {
+    return this.wlandBin.isAvailable() ? this.wlandBin.wlandVersion : null;
+  }
+
+  setOnInstanceHibernated(cb: (userId: string, instanceId: string) => void): void {
+    this.onInstanceHibernated = cb;
   }
 
   private async primeEgressPolicies(): Promise<void> {
@@ -458,7 +477,7 @@ export class VmManager {
   private countUserRunning(userId: string): number {
     let count = 0;
     for (const r of this.runtime.values()) {
-      if (r.userId === userId && (r.status === "running" || r.status === "starting")) {
+      if (r.userId === userId && (r.status === "running" || r.status === "starting" || r.status === "waking")) {
         count++;
       }
     }
@@ -468,7 +487,7 @@ export class VmManager {
   getRunningSummary(): { totalRunning: number } {
     let totalRunning = 0;
     for (const r of this.runtime.values()) {
-      if (r.status === "running" || r.status === "starting") totalRunning++;
+      if (r.status === "running" || r.status === "starting" || r.status === "waking") totalRunning++;
     }
     return { totalRunning };
   }
@@ -488,21 +507,46 @@ export class VmManager {
     return this.toView(meta);
   }
 
+  private isHibernateCompatible(hibMeta: StoredSnapshotMeta, meta: InstanceMeta, currentVersion: string): boolean {
+    if (hibMeta.unkernelVersion && hibMeta.unkernelVersion !== currentVersion) return false;
+    if (hibMeta.distro !== meta.distro) return false;
+    const targetCpus = Math.max(1, Math.min(this.config.maxCpusPerInstance, meta.cpus || 1));
+    if (hibMeta.cpus !== targetCpus) return false;
+    if (hibMeta.memoryMiB !== meta.memoryMiB) return false;
+    if (hibMeta.desktop !== meta.desktop || hibMeta.desktopSize !== meta.desktopSize) return false;
+    if (hibMeta.desktop && sanitizeDesktopBackend(hibMeta.desktopBackend) !== sanitizeDesktopBackend(meta.desktopBackend)) {
+      return false;
+    }
+    if (hibMeta.network !== meta.network) return false;
+    if (hibMeta.hasTailscale !== Boolean(meta.network && meta.tailscale?.enabled)) return false;
+    return true;
+  }
+
   private async toView(meta: InstanceMeta): Promise<InstanceView> {
     const rt = this.runtime.get(this.key(meta.userId, meta.id));
     const paths = this.storage.instancePaths(meta.userId, meta.id);
     const currentVersion = getInstalledUnkernelVersion();
-    const [diskUsageBytes, diskSizeBytes, workUsageBytes, secretCount, snapshotCount, incompatibleSnapshotCount, tsCreds, nbCreds] =
-      await Promise.all([
-        this.storage.allocatedFileBytes(paths.dataImgPath),
-        readDiskLogicalBytes(paths.dataImgPath, meta.diskSizeGiB),
-        this.storage.dirUsageBytes(paths.workDir),
-        this.secrets.countEffectiveSecrets(meta.userId, meta.id),
-        this.snapshots.count(paths.dir),
-        this.snapshots.countIncompatible(paths.dir, currentVersion),
-        this.tailscaleCreds.read(meta.userId, meta.id),
-        this.netbirdCreds.read(meta.userId, meta.id)
-      ]);
+    const [
+      diskUsageBytes,
+      diskSizeBytes,
+      workUsageBytes,
+      secretCount,
+      snapshotCount,
+      incompatibleSnapshotCount,
+      hibMeta,
+      tsCreds,
+      nbCreds
+    ] = await Promise.all([
+      this.storage.allocatedFileBytes(paths.dataImgPath),
+      readDiskLogicalBytes(paths.dataImgPath, meta.diskSizeGiB),
+      this.storage.dirUsageBytes(paths.workDir),
+      this.secrets.countEffectiveSecrets(meta.userId, meta.id),
+      this.snapshots.count(paths.dir),
+      this.snapshots.countIncompatible(paths.dir, currentVersion),
+      !rt && meta.computeMode === "server" ? this.snapshots.readHibernateMeta(paths.dir) : Promise.resolve(null),
+      this.tailscaleCreds.read(meta.userId, meta.id),
+      this.netbirdCreds.read(meta.userId, meta.id)
+    ]);
     const effectiveDiskSizeGiB = Math.max(
       this.config.minDiskGiB,
       Math.round(diskSizeBytes / GIB_BYTES) || meta.diskSizeGiB || DEFAULT_DISK_GIB
@@ -528,10 +572,13 @@ export class VmManager {
       }
     }
 
+    const derivedStatus: InstanceStatus = rt?.status ?? (hibMeta ? "hibernated" : "stopped");
+    const hibernateCompatible = hibMeta ? this.isHibernateCompatible(hibMeta, meta, currentVersion) : undefined;
+
     return {
       ...meta,
       diskSizeGiB: effectiveDiskSizeGiB,
-      status: rt?.status ?? "stopped",
+      status: derivedStatus,
       errorMessage: rt?.errorMessage,
       diskError: rt?.diskError,
       meshHostname: meshHostnameForMeta(meta),
@@ -544,6 +591,10 @@ export class VmManager {
       snapshotCount,
       incompatibleSnapshotCount,
       needsMigration: Boolean(meta.legacySwapDefault) || incompatibleSnapshotCount > 0,
+      hasCustomRootfs: Boolean(meta.customDistroFile && fs.existsSync(paths.customDistroPath)),
+      hibernatedAt: hibMeta ? hibMeta.createdAt : null,
+      hibernateSizeBytes: hibMeta ? hibMeta.sizeBytes : null,
+      ...(hibernateCompatible !== undefined ? { hibernateCompatible } : {}),
       hasTailscaleAuthKey: Boolean(tsCreds.authKey),
       hasTailscaleState: Boolean(tsCreds.state),
       tailscaleStatus: rt?.tailscaleStatus,
@@ -566,6 +617,7 @@ export class VmManager {
     computeMode?: ComputeMode;
     desktop?: boolean;
     desktopSize?: DesktopSizePreset;
+    desktopBackend?: DesktopBackend;
     browserGpu?: boolean;
     browserAudio?: boolean;
     browserCamera?: boolean;
@@ -582,6 +634,9 @@ export class VmManager {
     allowGuestShare?: boolean;
     keepAlive?: boolean;
     autoStartOnBoot?: boolean;
+    autoHibernate?: boolean;
+    idleTimeoutMinutes?: number | null;
+    wakeOnRequest?: boolean;
     startupCommand?: string;
     tailscale?: Partial<InstanceTailscaleConfig>;
     tailscaleAuthKey?: string;
@@ -607,9 +662,11 @@ export class VmManager {
     }
 
     const distro: DistroId = tpl ? tpl.distro : params.distro;
-    const computeMode = sanitizeComputeMode(params.computeMode ?? tpl?.computeMode);
+    const hasCustomDistro = Boolean(tpl?.customDistroFile === "distro.ext4");
+    const computeMode = hasCustomDistro ? "server" : sanitizeComputeMode(params.computeMode ?? tpl?.computeMode);
     const desktop = params.desktop !== undefined ? Boolean(params.desktop) : Boolean(tpl?.desktop);
     const desktopSize = sanitizeDesktopSize(params.desktopSize ?? tpl?.desktopSize);
+    const desktopBackend = sanitizeDesktopBackend(params.desktopBackend ?? tpl?.desktopBackend);
     const browserGpu = params.browserGpu !== undefined ? Boolean(params.browserGpu) : Boolean(tpl?.browserGpu);
     const browserAudio =
       params.browserAudio !== undefined ? Boolean(params.browserAudio) : tpl ? tpl.browserAudio : desktop;
@@ -642,6 +699,20 @@ export class VmManager {
       params.allowGuestShare !== undefined ? Boolean(params.allowGuestShare) : Boolean(tpl?.allowGuestShare);
     const keepAlive = computeMode === "server" ? Boolean(params.keepAlive ?? tpl?.keepAlive) : false;
     const autoStartOnBoot = computeMode === "server" ? Boolean(params.autoStartOnBoot) : false;
+    const autoHibernate =
+      computeMode === "server"
+        ? params.autoHibernate !== undefined
+          ? Boolean(params.autoHibernate)
+          : this.config.defaultAutoHibernate
+        : false;
+    const idleTimeoutMinutes =
+      computeMode === "server" &&
+      typeof params.idleTimeoutMinutes === "number" &&
+      Number.isFinite(params.idleTimeoutMinutes) &&
+      params.idleTimeoutMinutes >= 0
+        ? Math.min(1440, Math.floor(params.idleTimeoutMinutes))
+        : null;
+    const wakeOnRequest = params.wakeOnRequest !== undefined ? Boolean(params.wakeOnRequest) : true;
     const startupCommand = (params.startupCommand ?? tpl?.startupCommand ?? "").trim().slice(0, 2000);
     const tailscale = sanitizeTailscaleConfig(params.tailscale);
     if (tailscale.controlURL) {
@@ -660,6 +731,11 @@ export class VmManager {
       computeMode,
       desktop,
       desktopSize,
+      desktopBackend,
+      ...(tpl?.ociImage ? { ociImage: tpl.ociImage } : {}),
+      ...(tpl?.ociDigest ? { ociDigest: tpl.ociDigest } : {}),
+      ...(tpl?.ociPorts && tpl.ociPorts.length > 0 ? { ociPorts: tpl.ociPorts } : {}),
+      ...(hasCustomDistro ? { customDistroFile: "distro.ext4" } : {}),
       browserGpu,
       browserAudio,
       browserCamera,
@@ -676,6 +752,9 @@ export class VmManager {
       allowGuestShare,
       keepAlive,
       autoStartOnBoot,
+      autoHibernate,
+      idleTimeoutMinutes,
+      wakeOnRequest,
       startupCommand,
       tailscale,
       netbird
@@ -693,6 +772,13 @@ export class VmManager {
     const paths = this.storage.instancePaths(params.userId, meta.id);
     if (tpl) {
       const tplPaths = this.templates.templatePaths(tpl.id);
+      if (hasCustomDistro && fs.existsSync(tplPaths.customDistroPath)) {
+        try {
+          await fsp.link(tplPaths.customDistroPath, paths.customDistroPath);
+        } catch {
+          await this.storage.copySparseFile(tplPaths.customDistroPath, paths.customDistroPath);
+        }
+      }
       if (fs.existsSync(tplPaths.dataImgPath)) {
         await this.storage.copySparseFile(tplPaths.dataImgPath, paths.dataImgPath);
         const copiedGiB = await readDiskLogicalGiB(paths.dataImgPath, DEFAULT_DISK_GIB);
@@ -720,6 +806,7 @@ export class VmManager {
       computeMode?: ComputeMode;
       desktop?: boolean;
       desktopSize?: DesktopSizePreset;
+      desktopBackend?: DesktopBackend;
       browserGpu?: boolean;
       browserAudio?: boolean;
       browserCamera?: boolean;
@@ -735,6 +822,9 @@ export class VmManager {
       allowGuestShare?: boolean;
       keepAlive?: boolean;
       autoStartOnBoot?: boolean;
+      autoHibernate?: boolean;
+      idleTimeoutMinutes?: number | null;
+      wakeOnRequest?: boolean;
       startupCommand?: string;
       tailscale?: Partial<InstanceTailscaleConfig>;
       tailscaleAuthKey?: string;
@@ -747,16 +837,34 @@ export class VmManager {
     const meta = await this.storage.readMeta(userId, instanceId);
     if (!meta) throw new Error("Instance not found");
 
+    const prevGeometry = {
+      computeMode: meta.computeMode,
+      desktop: meta.desktop,
+      desktopSize: meta.desktopSize,
+      desktopBackend: meta.desktopBackend ?? "fbdev",
+      memoryMiB: meta.memoryMiB,
+      cpus: meta.cpus,
+      swapMode: meta.swapMode,
+      network: meta.network,
+      sharedMount: meta.sharedMount,
+      tsEnabled: meta.tailscale.enabled,
+      nbEnabled: meta.netbird.enabled
+    };
+
     if (typeof patch.name === "string") {
       const cleanName = patch.name.trim().slice(0, 48);
       if (!cleanName) throw new Error("Instance name cannot be empty");
       meta.name = cleanName;
     }
     if (patch.computeMode === "server" || patch.computeMode === "browser") {
+      if (patch.computeMode === "browser" && meta.customDistroFile) {
+        throw new Error("Instances imported from an OCI image currently require Server-Compute mode");
+      }
       meta.computeMode = patch.computeMode;
       if (meta.computeMode === "browser") {
         meta.keepAlive = false;
         meta.autoStartOnBoot = false;
+        meta.autoHibernate = false;
       }
     }
     if (typeof patch.desktop === "boolean") {
@@ -764,6 +872,9 @@ export class VmManager {
     }
     if (typeof patch.desktopSize === "string") {
       meta.desktopSize = sanitizeDesktopSize(patch.desktopSize);
+    }
+    if (typeof patch.desktopBackend === "string") {
+      meta.desktopBackend = sanitizeDesktopBackend(patch.desktopBackend);
     }
     if (typeof patch.browserGpu === "boolean") {
       meta.browserGpu = patch.browserGpu;
@@ -813,6 +924,17 @@ export class VmManager {
     if (typeof patch.autoStartOnBoot === "boolean") {
       meta.autoStartOnBoot = patch.autoStartOnBoot;
     }
+    if (typeof patch.autoHibernate === "boolean") {
+      meta.autoHibernate = meta.computeMode === "server" ? patch.autoHibernate : false;
+    }
+    if (patch.idleTimeoutMinutes === null) {
+      meta.idleTimeoutMinutes = null;
+    } else if (typeof patch.idleTimeoutMinutes === "number" && Number.isFinite(patch.idleTimeoutMinutes) && patch.idleTimeoutMinutes >= 0) {
+      meta.idleTimeoutMinutes = Math.min(1440, Math.floor(patch.idleTimeoutMinutes));
+    }
+    if (typeof patch.wakeOnRequest === "boolean") {
+      meta.wakeOnRequest = patch.wakeOnRequest;
+    }
     if (typeof patch.startupCommand === "string") {
       meta.startupCommand = patch.startupCommand.trim().slice(0, 2000);
     }
@@ -832,11 +954,6 @@ export class VmManager {
         }
       }
     }
-    if (patch.clearTailscaleAuthKey) {
-      await this.tailscaleCreds.updateAuthKey(userId, instanceId, null);
-    } else if (typeof patch.tailscaleAuthKey === "string" && patch.tailscaleAuthKey.trim()) {
-      await this.tailscaleCreds.updateAuthKey(userId, instanceId, patch.tailscaleAuthKey);
-    }
     if (patch.netbird && typeof patch.netbird === "object") {
       const merged = sanitizeNetBirdConfig({ ...meta.netbird, ...patch.netbird });
       if (merged.managementURL) {
@@ -844,11 +961,35 @@ export class VmManager {
       }
       meta.netbird = merged;
     }
+    const geometryChanged =
+      prevGeometry.computeMode !== meta.computeMode ||
+      prevGeometry.desktop !== meta.desktop ||
+      prevGeometry.desktopSize !== meta.desktopSize ||
+      prevGeometry.desktopBackend !== (meta.desktopBackend ?? "fbdev") ||
+      prevGeometry.memoryMiB !== meta.memoryMiB ||
+      prevGeometry.cpus !== meta.cpus ||
+      prevGeometry.swapMode !== meta.swapMode ||
+      prevGeometry.network !== meta.network ||
+      prevGeometry.sharedMount !== meta.sharedMount ||
+      prevGeometry.tsEnabled !== meta.tailscale.enabled ||
+      prevGeometry.nbEnabled !== meta.netbird.enabled;
+    if (geometryChanged) {
+      const paths = this.storage.instancePaths(userId, instanceId);
+      if (await this.snapshots.readHibernateMeta(paths.dir)) {
+        throw new Error("Stop the instance before changing hardware. Stopping discards saved RAM.");
+      }
+    }
+    if (patch.clearTailscaleAuthKey) {
+      await this.tailscaleCreds.updateAuthKey(userId, instanceId, null);
+    } else if (typeof patch.tailscaleAuthKey === "string" && patch.tailscaleAuthKey.trim()) {
+      await this.tailscaleCreds.updateAuthKey(userId, instanceId, patch.tailscaleAuthKey);
+    }
     if (patch.clearNetBirdSetupKey) {
       await this.netbirdCreds.updateSetupKey(userId, instanceId, null);
     } else if (typeof patch.netbirdSetupKey === "string" && patch.netbirdSetupKey.trim()) {
       await this.netbirdCreds.updateSetupKey(userId, instanceId, patch.netbirdSetupKey);
     }
+
     meta.updatedAt = new Date().toISOString();
     await this.storage.writeMeta(meta);
     this.egressPolicies.set(this.key(userId, instanceId), meta.egressPolicy);
@@ -869,13 +1010,241 @@ export class VmManager {
     return this.toView(meta);
   }
 
-  async startInstance(userId: string, instanceId: string): Promise<InstanceView> {
+  async startInstance(userId: string, instanceId: string, opts?: { cold?: boolean }): Promise<InstanceView> {
     const meta = await this.storage.readMeta(userId, instanceId);
     if (!meta) throw new Error("Instance not found");
     if (meta.computeMode === "browser") {
       throw new Error("Browser-compute instances run locally in your browser. Switch compute mode to Server in Settings to start on the server.");
     }
-    return this.bootOrRestoreInstance(meta);
+
+    const k = this.key(userId, instanceId);
+    const existing = this.runtime.get(k);
+    if (existing) {
+      if (existing.status === "running") {
+        existing.lastActivityMs = Date.now();
+        return this.toView(meta);
+      }
+      if (existing.startPromise) {
+        await existing.startPromise;
+        return this.toView(meta);
+      }
+      if (existing.hibernatePromise) {
+        await existing.hibernatePromise;
+      }
+      if (existing.stopPromise) {
+        await existing.stopPromise;
+      }
+    }
+
+    const paths = this.storage.instancePaths(userId, instanceId);
+    if (opts?.cold) return this.bootOrRestoreInstance(meta, undefined, true);
+
+    // A failed wake must never silently turn into a destructive cold boot.
+    const hibMeta = await this.snapshots.readHibernateMeta(paths.dir);
+    if (!hibMeta) return this.bootOrRestoreInstance(meta);
+    if (!this.isHibernateCompatible(hibMeta, meta, getInstalledUnkernelVersion())) {
+      throw Object.assign(new Error("Incompatible RAM checkpoint. Restore the original configuration or choose Cold Boot to discard RAM."), { status: 409 });
+    }
+    const snapBytes = await this.snapshots.readHibernateSnapBytes(paths.dir);
+    return this.bootOrRestoreInstance(meta, { snapMeta: hibMeta, snapBytes, isWake: true });
+  }
+
+  async wakeInstance(userId: string, instanceId: string, opts?: { waitForPort?: number }): Promise<InstanceView> {
+    if (opts?.waitForPort) {
+      await this.ensureRunning(userId, instanceId, { waitForPort: opts.waitForPort, allowColdBoot: true });
+      const meta = await this.storage.readMeta(userId, instanceId);
+      if (!meta) throw new Error("Instance not found");
+      return this.toView(meta);
+    }
+    return this.startInstance(userId, instanceId);
+  }
+
+  /**
+   * Captures a live RAM checkpoint (dropping clean page caches) and stops the VM atomically
+   * without duplicating `kwdata.img`, releasing 100% of guest RAM while enabling sub-second wake.
+   */
+  async hibernateInstance(userId: string, instanceId: string): Promise<InstanceView> {
+    const meta = await this.storage.readMeta(userId, instanceId);
+    if (!meta) throw new Error("Instance not found");
+    if (meta.computeMode === "browser") {
+      throw new Error("Server hibernation is only supported on Server-Compute instances.");
+    }
+
+    const k = this.key(userId, instanceId);
+    const paths = this.storage.instancePaths(userId, instanceId);
+    const rt = this.runtime.get(k);
+    if (!rt) {
+      const existingHib = await this.snapshots.readHibernateMeta(paths.dir);
+      if (existingHib) {
+        return this.toView(meta);
+      }
+      throw new Error("Instance must be running to hibernate");
+    }
+    if (rt.hibernatePromise) {
+      await rt.hibernatePromise;
+      return this.toView(meta);
+    }
+    if (rt.startPromise) {
+      await rt.startPromise;
+    }
+    if (!rt.vm || rt.status !== "running") {
+      throw new Error("Instance must be running to hibernate");
+    }
+
+    rt.status = "hibernating";
+    rt.hibernating = true;
+    const currentVersion = getInstalledUnkernelVersion();
+
+    const hibernateTask = (async () => {
+      const vm = rt.vm!;
+      try {
+        await this.snapshots.clearHibernateCheckpoint(paths.dir).catch(() => {});
+        await vm.snapshot({
+          dropCaches: true,
+          commitTimeoutMs: 60_000,
+          commit: async (snap) => {
+            const encoded = encodeSnapshot(snap);
+            await this.snapshots.writeHibernateCheckpoint({
+              instanceDir: paths.dir,
+              encodedVmSnap: encoded,
+              meta: {
+                unkernelVersion: currentVersion,
+                fingerprint: snap.fingerprint,
+                distro: meta.distro,
+                cpus: snap.cpus ?? Math.max(1, Math.min(this.config.maxCpusPerInstance, meta.cpus || 1)),
+                memoryMiB: meta.memoryMiB,
+                diskSizeGiB: await readDiskLogicalGiB(paths.dataImgPath, meta.diskSizeGiB),
+                desktop: meta.desktop,
+                desktopSize: meta.desktopSize,
+                desktopBackend: meta.desktopBackend,
+                network: meta.network,
+                mac: deterministicMacForInstance(meta.id),
+                hasTailscale: Boolean(meta.network && meta.tailscale?.enabled),
+                hasNetBird: Boolean(rt.netbirdEnabled)
+              }
+            });
+          },
+          hold: () => "stop"
+        });
+
+        await Promise.race([vm.exited, new Promise((r) => setTimeout(r, 4_000))]).catch(() => {});
+
+        // Tear down host-side NetBird timers and browser WS connections AFTER RAM snapshot committed
+        await this.cleanupNetBirdRuntime(rt);
+        for (const term of rt.terminals.values()) {
+          for (const ws of term.clients) {
+            try {
+              ws.close(1001, "Instance hibernated");
+            } catch {
+              // ignore
+            }
+          }
+          term.clients.clear();
+        }
+        rt.terminals.clear();
+        rt.vm = null;
+        rt.status = "hibernated";
+        if (this.runtime.get(k) === rt) {
+          this.runtime.delete(k);
+        }
+        try {
+          this.onInstanceHibernated?.(userId, instanceId);
+        } catch {
+          // ignore
+        }
+      } catch (err) {
+        rt.hibernating = false;
+        rt.status = rt.vm ? "running" : "stopped";
+        await this.snapshots.clearHibernateCheckpoint(paths.dir).catch(() => {});
+        throw err;
+      } finally {
+        rt.hibernatePromise = undefined;
+      }
+    })();
+
+    rt.hibernatePromise = hibernateTask;
+    await hibernateTask;
+    return this.toView(meta);
+  }
+
+  /**
+   * Ensures a Server-Compute instance is running, transparently waking it from hibernation
+   * (with single-flight coalescing across concurrent requests) and optionally waiting until
+   * a specific guest loopback TCP port accepts connections.
+   */
+  async ensureRunning(
+    userId: string,
+    instanceId: string,
+    opts?: { waitForPort?: number; timeoutMs?: number; allowColdBoot?: boolean; requireWakeOnRequest?: boolean }
+  ): Promise<void> {
+    const k = this.key(userId, instanceId);
+    const existing = this.runtime.get(k);
+    if (existing?.vm && existing.status === "running") {
+      existing.lastActivityMs = Date.now();
+      return;
+    }
+
+    const meta = await this.storage.readMeta(userId, instanceId);
+    if (!meta) throw new Error("Instance not found");
+    if (meta.computeMode === "browser") {
+      throw new Error("Instance is not running");
+    }
+
+    // If a start or hibernate is in flight, serialize cleanly
+    if (existing?.startPromise) {
+      await existing.startPromise;
+    } else {
+      if (existing?.hibernatePromise) {
+        await existing.hibernatePromise;
+      }
+      if (existing?.stopPromise) {
+        await existing.stopPromise;
+      }
+      const rtAfterWait = this.runtime.get(k);
+      if (!rtAfterWait || rtAfterWait.status !== "running") {
+        const paths = this.storage.instancePaths(userId, instanceId);
+        const hibMeta = await this.snapshots.readHibernateMeta(paths.dir);
+        if (hibMeta) {
+          if (opts?.requireWakeOnRequest && !meta.wakeOnRequest) {
+            throw new Error("Instance is hibernated (wake-on-request is disabled)");
+          }
+          await this.startInstance(userId, instanceId);
+        } else if (opts?.allowColdBoot && (!opts.requireWakeOnRequest || meta.wakeOnRequest)) {
+          await this.startInstance(userId, instanceId);
+        } else {
+          throw new Error("Instance is not running");
+        }
+      }
+    }
+
+    const rt = this.runtime.get(k);
+    if (!rt?.vm || rt.status !== "running") {
+      throw new Error("Instance is not running");
+    }
+    rt.lastActivityMs = Date.now();
+
+    if (opts?.waitForPort && Number.isInteger(opts.waitForPort) && opts.waitForPort >= 1 && opts.waitForPort <= 65535) {
+      const deadline = Date.now() + Math.max(2_000, opts.timeoutMs ?? this.config.wakeTimeoutMs);
+      let delayMs = 60;
+      while (Date.now() < deadline) {
+        try {
+          const sock = await rt.vm.connect(opts.waitForPort, { timeout: 1_500 });
+          await sock.close().catch(() => {});
+          return;
+        } catch {
+          if (Date.now() + delayMs >= deadline) break;
+          await new Promise((r) => setTimeout(r, delayMs));
+          delayMs = Math.min(250, Math.round(delayMs * 1.4));
+        }
+      }
+    }
+  }
+
+  async isHibernated(userId: string, instanceId: string): Promise<boolean> {
+    const rt = this.runtime.get(this.key(userId, instanceId));
+    if (rt) return rt.status === "hibernating" || rt.status === "hibernated";
+    const paths = this.storage.instancePaths(userId, instanceId);
+    return (await this.snapshots.readHibernateMeta(paths.dir)) !== null;
   }
 
   async listSnapshots(userId: string, instanceId: string): Promise<InstanceSnapshotSummary[]> {
@@ -934,6 +1303,7 @@ export class VmManager {
             diskSizeGiB: await readDiskLogicalGiB(paths.dataImgPath, meta.diskSizeGiB),
             desktop: meta.desktop,
             desktopSize: meta.desktopSize,
+            desktopBackend: meta.desktopBackend,
             network: meta.network,
             mac: deterministicMacForInstance(meta.id),
             hasTailscale: Boolean(meta.network && meta.tailscale?.enabled),
@@ -977,6 +1347,7 @@ export class VmManager {
 
     // Stop any running instance first so the disk file is unlocked and clean
     await this.stopInstance(userId, instanceId);
+    await this.snapshots.clearHibernateCheckpoint(paths.dir).catch(() => {});
 
     // Restore the exact sparse disk image + .kwsnap timestamp companion
     await this.snapshots.restoreDiskFiles(paths.dir, snapshotId, paths.dataImgPath);
@@ -984,12 +1355,14 @@ export class VmManager {
     const restoredDiskGiB = await readDiskLogicalGiB(paths.dataImgPath, snapMeta.diskSizeGiB ?? meta.diskSizeGiB);
 
     // Keep instance metadata aligned with restored snapshot geometry
+    const restoredBackend = sanitizeDesktopBackend(snapMeta.desktopBackend);
     if (
       meta.cpus !== snapMeta.cpus ||
       meta.memoryMiB !== snapMeta.memoryMiB ||
       meta.diskSizeGiB !== restoredDiskGiB ||
       meta.desktop !== snapMeta.desktop ||
       meta.desktopSize !== snapMeta.desktopSize ||
+      meta.desktopBackend !== restoredBackend ||
       meta.network !== snapMeta.network
     ) {
       meta.cpus = snapMeta.cpus;
@@ -997,6 +1370,7 @@ export class VmManager {
       meta.diskSizeGiB = restoredDiskGiB;
       meta.desktop = snapMeta.desktop;
       meta.desktopSize = snapMeta.desktopSize;
+      meta.desktopBackend = restoredBackend;
       meta.network = snapMeta.network;
       meta.updatedAt = new Date().toISOString();
       await this.storage.writeMeta(meta);
@@ -1014,7 +1388,8 @@ export class VmManager {
 
   private async bootOrRestoreInstance(
     meta: InstanceMeta,
-    restoreOpt?: { snapMeta: StoredSnapshotMeta; snapBytes: Uint8Array }
+    restoreOpt?: { snapMeta: StoredSnapshotMeta; snapBytes: Uint8Array; isWake?: boolean },
+    discardCheckpoint = false
   ): Promise<InstanceView> {
     const { userId, id: instanceId } = meta;
     const k = this.key(userId, instanceId);
@@ -1028,11 +1403,16 @@ export class VmManager {
         await existing.startPromise;
         return this.toView(meta);
       }
+      if (existing.hibernatePromise) {
+        await existing.hibernatePromise;
+      }
       if (existing.stopPromise) {
         await existing.stopPromise;
       }
     }
 
+    // Reserve synchronously before the first await, including restores.
+    if (this.resizing.has(k)) throw new Error("Disk resize in progress");
     if (this.countUserRunning(userId) >= this.config.maxRunningPerUser) {
       throw new Error(`Running instance limit reached (max ${this.config.maxRunningPerUser} running per user)`);
     }
@@ -1043,22 +1423,27 @@ export class VmManager {
       key: k,
       userId,
       instanceId,
-      status: "starting",
+      status: restoreOpt?.isWake ? "waking" : "starting",
       vm: null,
       secretsFs: new MemoryFs(),
       terminals: new Map(),
       nextTabNum: 1,
-      lastActivityMs: Date.now()
+      lastActivityMs: Date.now(),
+      activeExecCount: 0
     };
     this.runtime.set(k, rt);
 
     const startTask = (async () => {
       try {
         const paths = this.storage.instancePaths(userId, instanceId);
+        if (discardCheckpoint) await this.snapshots.clearHibernateCheckpoint(paths.dir);
         await fsp.mkdir(paths.workDir, { recursive: true });
         await this.distros.ensureDataDisk(paths.dataImgPath, meta.diskSizeGiB);
         const distroId = restoreOpt ? restoreOpt.snapMeta.distro : meta.distro;
-        const distroPath = await this.distros.resolveDistroPath(distroId);
+        const distroPath =
+          meta.customDistroFile === "distro.ext4" && fs.existsSync(paths.customDistroPath)
+            ? paths.customDistroPath
+            : await this.distros.resolveDistroPath(distroId);
 
         const enableNetwork = restoreOpt ? restoreOpt.snapMeta.network : meta.network;
         const enableTailscale = restoreOpt
@@ -1073,6 +1458,8 @@ export class VmManager {
           : Math.max(1, Math.min(this.config.maxCpusPerInstance, meta.cpus || 1));
         const desktop = restoreOpt ? restoreOpt.snapMeta.desktop : meta.desktop;
         const desktopSize = restoreOpt ? restoreOpt.snapMeta.desktopSize : meta.desktopSize;
+        const desktopBackend = restoreOpt ? sanitizeDesktopBackend(restoreOpt.snapMeta.desktopBackend) : meta.desktopBackend;
+        const enableWayland = Boolean(desktop && desktopBackend === "wayland");
 
         let tailscaleSpec: TailscaleSpec | undefined;
         if (enableTailscale) {
@@ -1155,6 +1542,17 @@ export class VmManager {
           });
         }
 
+        let wlandrMounted = false;
+        if (enableWayland && this.wlandBin.isAvailable()) {
+          try {
+            const wlandDir = await this.wlandBin.ensureBinaryDir();
+            mountEntries.push({ mountPath: WLAND_BIN_MOUNT, fs: nodeFs(wlandDir), readOnly: true });
+            wlandrMounted = true;
+          } catch (err) {
+            console.warn(`[vm:${meta.id}] Could not prepare bundled wlandr binary:`, err);
+          }
+        }
+
         let nbLaunch: { setupKey?: string; managementURL?: string } | null = null;
         if (enableNetBird) {
           const validatedMgmtUrl = meta.netbird.managementURL
@@ -1231,7 +1629,8 @@ export class VmManager {
           cpus,
           ...(meta.swapMode === "zram" ? { zram: true } : meta.swapMode === "zswap" ? { zswap: true } : {}),
           jit: true,
-          display: desktop ? parseDesktopSize(desktopSize) : false,
+          shm: enableWayland,
+          display: desktop && !enableWayland ? parseDesktopSize(desktopSize) : false,
           log: (msg) => {
             if (process.env.DEBUG_VM === "1") {
               console.log(`[vm:${meta.id}] ${msg}`);
@@ -1240,7 +1639,7 @@ export class VmManager {
         });
 
         // On fresh boots, await explicit vm.mount() calls so /work, /shared, /run/kernbox/secrets,
-        // and NetBird mounts are 100% mounted before startupCommand or /exec runs.
+        // /run/kernbox/wlandr, and NetBird mounts are 100% mounted before startupCommand or /exec runs.
         // (On restore, createKernel already awaited restoreMounts() for all entries in `mounts`.)
         if (!decodedRestore) {
           for (const entry of mountEntries) {
@@ -1252,6 +1651,18 @@ export class VmManager {
                   }
                 : undefined;
             await vm.mount(entry.mountPath, entry.fs, mountOpts);
+          }
+          if (wlandrMounted) {
+            await vm
+              .exec(
+                "/bin/sh",
+                [
+                  "-c",
+                  `mkdir -p /usr/lib/kw /usr/local/bin && ln -sf ${WLAND_BIN_MOUNT}/wlandr /usr/lib/kw/wlandr && ([ -x /usr/lib/kw/bin/wland ] && [ ! -e /usr/local/bin/wland ] && ln -sf /usr/lib/kw/bin/wland /usr/local/bin/wland || true)`
+                ],
+                { user: "root" }
+              )
+              .catch(() => {});
           }
         }
 
@@ -1295,6 +1706,10 @@ export class VmManager {
         });
 
         rt.vm = vm;
+        if (restoreOpt?.isWake) {
+          await this.snapshots.clearHibernateCheckpoint(paths.dir).catch(err =>
+            console.warn("Could not remove consumed checkpoint", err));
+        }
         rt.status = "running";
         rt.lastActivityMs = Date.now();
 
@@ -1343,6 +1758,9 @@ export class VmManager {
 
         // Watch unexpected VM exits (e.g., user ran `poweroff` inside the shell)
         void vm.exited.then(async () => {
+          if (rt.hibernating) {
+            return;
+          }
           await this.cleanupNetBirdRuntime(rt);
           for (const term of rt.terminals.values()) {
             await term.close();
@@ -1355,6 +1773,7 @@ export class VmManager {
           }
         });
       } catch (err) {
+        if (restoreOpt?.isWake && this.runtime.get(k) === rt) this.runtime.delete(k);
         rt.status = "error";
         rt.errorMessage = err instanceof Error ? err.message : String(err);
         rt.vm = null;
@@ -1374,12 +1793,20 @@ export class VmManager {
     if (!meta) throw new Error("Instance not found");
 
     const k = this.key(userId, instanceId);
+    const paths = this.storage.instancePaths(userId, instanceId);
     const rt = this.runtime.get(k);
     if (!rt) {
+      // Stopping a hibernated VM discards its RAM checkpoint and transitions cleanly to stopped
+      await this.snapshots.clearHibernateCheckpoint(paths.dir).catch(() => {});
       return this.toView(meta);
     }
     if (rt.stopPromise) {
       await rt.stopPromise;
+      return this.toView(meta);
+    }
+    if (rt.hibernatePromise) {
+      await rt.hibernatePromise.catch(() => {});
+      await this.snapshots.clearHibernateCheckpoint(paths.dir).catch(() => {});
       return this.toView(meta);
     }
     if (rt.startPromise) {
@@ -1444,6 +1871,7 @@ export class VmManager {
       if (this.runtime.get(k) === rt) {
         this.runtime.delete(k);
       }
+      await this.snapshots.clearHibernateCheckpoint(paths.dir).catch(() => {});
     })();
 
     rt.stopPromise = stopTask;
@@ -1453,7 +1881,7 @@ export class VmManager {
 
   async restartInstance(userId: string, instanceId: string): Promise<InstanceView> {
     await this.stopInstance(userId, instanceId);
-    return this.startInstance(userId, instanceId);
+    return this.startInstance(userId, instanceId, { cold: true });
   }
 
   async cloneInstance(
@@ -1485,6 +1913,11 @@ export class VmManager {
       computeMode: source.computeMode,
       desktop: source.desktop,
       desktopSize: source.desktopSize,
+      desktopBackend: source.desktopBackend,
+      ...(source.ociImage ? { ociImage: source.ociImage } : {}),
+      ...(source.ociDigest ? { ociDigest: source.ociDigest } : {}),
+      ...(source.ociPorts && source.ociPorts.length > 0 ? { ociPorts: source.ociPorts } : {}),
+      ...(source.customDistroFile ? { customDistroFile: source.customDistroFile } : {}),
       browserGpu: source.browserGpu,
       browserAudio: source.browserAudio,
       browserCamera: source.browserCamera,
@@ -1508,6 +1941,13 @@ export class VmManager {
     const srcPaths = this.storage.instancePaths(userId, sourceId);
     const dstPaths = this.storage.instancePaths(userId, clonedMeta.id);
 
+    if (source.customDistroFile === "distro.ext4" && fs.existsSync(srcPaths.customDistroPath)) {
+      try {
+        await fsp.link(srcPaths.customDistroPath, dstPaths.customDistroPath);
+      } catch {
+        await this.storage.copySparseFile(srcPaths.customDistroPath, dstPaths.customDistroPath);
+      }
+    }
     if (fs.existsSync(srcPaths.dataImgPath)) {
       await this.storage.copySparseFile(srcPaths.dataImgPath, dstPaths.dataImgPath);
     } else {
@@ -1590,6 +2030,10 @@ export class VmManager {
         computeMode: source.computeMode,
         desktop: source.desktop,
         desktopSize: source.desktopSize,
+        desktopBackend: source.desktopBackend,
+        ...(source.ociImage ? { ociImage: source.ociImage } : {}),
+        ...(source.ociDigest ? { ociDigest: source.ociDigest } : {}),
+        ...(source.ociPorts && source.ociPorts.length > 0 ? { ociPorts: source.ociPorts } : {}),
         browserGpu: source.browserGpu,
         browserAudio: source.browserAudio,
         browserCamera: source.browserCamera,
@@ -1610,7 +2054,8 @@ export class VmManager {
         recipe: opts.recipe
       },
       srcPaths.dataImgPath,
-      opts.includeWork ? srcPaths.workDir : undefined
+      opts.includeWork ? srcPaths.workDir : undefined,
+      source.customDistroFile === "distro.ext4" ? srcPaths.customDistroPath : undefined
     );
   }
 
@@ -1671,6 +2116,7 @@ export class VmManager {
       diskSizeGiB?: number;
       desktop?: boolean;
       desktopSize?: DesktopSizePreset;
+      desktopBackend?: DesktopBackend;
       keepAlive?: boolean;
       egressPolicy?: Partial<InstanceEgressPolicy>;
       rebuildTemplateId?: string;
@@ -1710,6 +2156,7 @@ export class VmManager {
     const egressPolicy = sanitizeEgressPolicy(params.egressPolicy);
     const desktop = Boolean(params.desktop);
     const desktopSize = sanitizeDesktopSize(params.desktopSize);
+    const desktopBackend = sanitizeDesktopBackend(params.desktopBackend);
     const keepAlive = Boolean(params.keepAlive);
     const startupCommand = (params.startupCommand ?? "").trim().slice(0, 1024);
 
@@ -1925,6 +2372,7 @@ export class VmManager {
               diskSizeGiB,
               desktop,
               desktopSize,
+              desktopBackend,
               keepAlive,
               egressPolicy,
               builtAt
@@ -1940,6 +2388,7 @@ export class VmManager {
                 computeMode: "server",
                 desktop,
                 desktopSize,
+                desktopBackend,
                 memoryMiB,
                 cpus,
                 diskSizeGiB,
@@ -2014,6 +2463,7 @@ export class VmManager {
       diskSizeGiB?: number;
       desktop?: boolean;
       desktopSize?: DesktopSizePreset;
+      desktopBackend?: DesktopBackend;
       keepAlive?: boolean;
       egressPolicy?: Partial<InstanceEgressPolicy>;
     }
@@ -2036,10 +2486,181 @@ export class VmManager {
       diskSizeGiB: patch?.diskSizeGiB ?? existing.diskSizeGiB,
       desktop: patch?.desktop ?? existing.desktop,
       desktopSize: patch?.desktopSize ?? existing.desktopSize,
+      desktopBackend: patch?.desktopBackend ?? existing.desktopBackend,
       keepAlive: patch?.keepAlive ?? existing.keepAlive,
       egressPolicy: patch?.egressPolicy ?? existing.egressPolicy,
       rebuildTemplateId: existing.id
     });
+  }
+
+  /**
+   * Imports any `linux/arm64` OCI/Docker image from an OCI Distribution v2 registry
+   * directly into a reusable Kernbox template (`distro.ext4` with `LABEL=kwroot` + sparse `kwdata.img`)
+   * without requiring a Docker daemon, root privileges, or loop mounts (100% Cloudron-safe).
+   */
+  async startOciTemplateImport(
+    userId: string,
+    userName: string,
+    params: {
+      image: string;
+      name?: string;
+      description?: string;
+      shared?: boolean;
+      startupCommand?: string;
+      memoryMiB?: number;
+      cpus?: number;
+      diskSizeGiB?: number;
+      desktop?: boolean;
+      desktopSize?: DesktopSizePreset;
+      desktopBackend?: DesktopBackend;
+      keepAlive?: boolean;
+      egressPolicy?: Partial<InstanceEgressPolicy>;
+      auth?: OciRegistryAuth;
+      allowInsecureHttp?: boolean;
+    }
+  ): Promise<TemplateBuildJob> {
+    const parsedRef = parseOciImageRef(params.image);
+    const cleanName = sanitizeTemplateName(params.name?.trim() || parsedRef.suggestedName);
+
+    if (this.activeBuildByUser.has(userId)) {
+      throw new Error("A template build or OCI import is already running for your account — wait for it to finish first");
+    }
+
+    const owned = await this.templates.listOwned(userId);
+    if (owned.length >= this.config.maxTemplatesPerUser) {
+      throw new Error(`Template limit reached (max ${this.config.maxTemplatesPerUser} per user)`);
+    }
+
+    const memoryMiB = Math.max(
+      this.config.minMemoryMiB,
+      Math.min(this.config.maxMemoryMiB, Math.floor(params.memoryMiB ?? Math.max(this.config.defaultMemoryMiB, 512)))
+    );
+    const cpus = Math.max(
+      1,
+      Math.min(this.config.maxCpusPerInstance, Math.floor(params.cpus ?? this.config.defaultCpus))
+    );
+    const diskSizeGiB = sanitizeDiskSizeGiB(params.diskSizeGiB, this.config.defaultDiskGiB, this.config.maxDiskGiB);
+    const egressPolicy = sanitizeEgressPolicy(params.egressPolicy);
+    const desktop = Boolean(params.desktop);
+    const desktopSize = sanitizeDesktopSize(params.desktopSize);
+    const desktopBackend = sanitizeDesktopBackend(params.desktopBackend);
+    const keepAlive = Boolean(params.keepAlive);
+
+    const jobId = `oci-${crypto.randomBytes(6).toString("hex")}`;
+    const job: TemplateBuildJob = {
+      id: jobId,
+      ownerId: userId,
+      name: cleanName,
+      distro: "base",
+      status: "running",
+      startedAt: new Date().toISOString(),
+      log: `>>> Importing OCI linux/arm64 image "${parsedRef.canonical}" as template "${cleanName}"...\n`
+    };
+    this.templateBuilds.set(jobId, job);
+    this.activeBuildByUser.set(userId, jobId);
+
+    const appendLog = (chunk: string) => {
+      const normalized = chunk.replace(/\r\n/g, "\n");
+      job.log += normalized;
+      const MAX_LOG = 64 * 1024;
+      if (job.log.length > MAX_LOG) {
+        job.log = "... [truncated] ...\n" + job.log.slice(job.log.length - (MAX_LOG - 64));
+      }
+    };
+
+    void (async () => {
+      const tmpDir = path.join(this.config.dataDir, "tmp", `oci-import-${jobId}`);
+      const tmpDistroExt4 = path.join(tmpDir, "distro.ext4");
+      const tmpDisk = path.join(tmpDir, "kwdata.img");
+      try {
+        await fsp.mkdir(tmpDir, { recursive: true, mode: 0o700 });
+        const result = await importOciImageToExt4({
+          image: parsedRef.raw,
+          outputExt4Path: tmpDistroExt4,
+          tempDir: tmpDir,
+          distroSlug: cleanName,
+          auth: params.auth,
+          allowPrivateNetwork: this.config.allowPrivateNetwork,
+          allowedPrivateHosts: this.config.allowedPrivateHosts,
+          allowInsecureHttp: params.allowInsecureHttp,
+          maxUnpackedBytes: this.config.maxOciImportBytes,
+          onLog: (line) => appendLog(`${line}\n`)
+        });
+
+        appendLog(`>>> Preparing sparse ${diskSizeGiB} GiB overlay disk (kwdata.img)...\n`);
+        await this.distros.ensureDataDisk(tmpDisk, diskSizeGiB);
+
+        const startupCommand = (
+          params.startupCommand !== undefined ? params.startupCommand : result.defaultStartupCommand
+        )
+          .trim()
+          .slice(0, 1024);
+
+        const description =
+          params.description?.trim() ||
+          `OCI linux/arm64 image ${result.canonicalRef} (${result.layerCount} layer${result.layerCount === 1 ? "" : "s"}, ${(result.ext4Bytes / (1024 * 1024)).toFixed(1)} MiB)`;
+
+        appendLog(`>>> Saving OCI template "${cleanName}"...\n`);
+        const saved = await this.templates.createOciTemplate(
+          {
+            ownerId: userId,
+            ownerName: userName,
+            name: cleanName,
+            description,
+            shared: Boolean(params.shared),
+            distro: "base",
+            computeMode: "server",
+            desktop,
+            desktopSize,
+            desktopBackend,
+            memoryMiB,
+            cpus,
+            diskSizeGiB,
+            network: true,
+            egressPolicy,
+            keepAlive,
+            startupCommand,
+            includeWork: false,
+            ociImage: result.canonicalRef,
+            ociDigest: result.digest,
+            ociPorts: result.exposedPorts
+          },
+          tmpDistroExt4,
+          tmpDisk
+        );
+
+        await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+        if (this.activeBuildByUser.get(userId) === jobId) {
+          this.activeBuildByUser.delete(userId);
+        }
+        job.templateId = saved.id;
+        job.exitCode = 0;
+        job.finishedAt = new Date().toISOString();
+        appendLog(
+          `>>> OCI template "${saved.name}" (${saved.id}) ready! Digest: ${result.digest.slice(0, 19)}${result.exposedPorts.length > 0 ? ` · Exposed ports: ${result.exposedPorts.join(", ")}` : ""}\n`
+        );
+        job.status = "succeeded";
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+        if (this.activeBuildByUser.get(userId) === jobId) {
+          this.activeBuildByUser.delete(userId);
+        }
+        job.error = msg;
+        job.exitCode = 1;
+        job.finishedAt = new Date().toISOString();
+        appendLog(`\n>>> OCI IMPORT FAILED: ${msg}\n`);
+        job.status = "failed";
+      } finally {
+        await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+        if (this.activeBuildByUser.get(userId) === jobId) {
+          this.activeBuildByUser.delete(userId);
+        }
+        this.pruneOldBuilds(userId);
+      }
+    })();
+
+    return { ...job };
   }
 
   async migrateInstances(
@@ -2126,6 +2747,8 @@ export class VmManager {
     };
   }
 
+  private readonly resizing = new Set<string>();
+
   async resizeInstanceDisk(
     userId: string,
     instanceId: string,
@@ -2158,18 +2781,25 @@ export class VmManager {
     }
 
     const paths = this.storage.instancePaths(userId, instanceId);
-    if (!fs.existsSync(paths.dataImgPath)) {
+    const key = this.key(userId, instanceId);
+    if (this.resizing.has(key)) throw new Error("Disk resize in progress");
+    this.resizing.add(key);
+    let previousDiskSizeGiB: number;
+    try {
+      previousDiskSizeGiB = await readDiskLogicalGiB(paths.dataImgPath, meta.diskSizeGiB);
+      if (requested <= previousDiskSizeGiB) {
+        throw new Error(
+          `Target disk size (${requested} GiB) must be larger than the current disk size (${previousDiskSizeGiB} GiB); shrinking is not supported`
+        );
+      }
+      if (await this.snapshots.readHibernateMeta(paths.dir)) {
+        throw new Error("Stop the instance before expanding its disk. Stopping discards saved RAM.");
+      }
       await this.distros.ensureDataDisk(paths.dataImgPath, meta.diskSizeGiB);
+      await growExt4DiskImage(paths.dataImgPath, requested);
+    } finally {
+      this.resizing.delete(key);
     }
-
-    const previousDiskSizeGiB = await readDiskLogicalGiB(paths.dataImgPath, meta.diskSizeGiB);
-    if (requested <= previousDiskSizeGiB) {
-      throw new Error(
-        `Target disk size (${requested} GiB) must be larger than the current disk size (${previousDiskSizeGiB} GiB); shrinking is not supported`
-      );
-    }
-
-    await growExt4DiskImage(paths.dataImgPath, requested);
 
     let snapshotsCleared = 0;
     let snapshotWarning: string | undefined;
@@ -2205,6 +2835,7 @@ export class VmManager {
     await fsp.rm(paths.dataImgPath, { force: true });
     await fsp.rm(`${paths.dataImgPath}.kwsnap`, { force: true });
     await this.snapshots.removeAll(paths.dir);
+    await this.snapshots.clearHibernateCheckpoint(paths.dir).catch(() => {});
     await this.distros.ensureDataDisk(paths.dataImgPath, meta.diskSizeGiB);
 
     if (!keepWork) {
@@ -2694,9 +3325,11 @@ export class VmManager {
     }
 
     let rt = this.runtime.get(this.key(userId, instanceId));
-    if ((!rt || !rt.vm || rt.status !== "running") && opts?.autoStart) {
-      await this.startInstance(userId, instanceId);
-      rt = this.runtime.get(this.key(userId, instanceId));
+    if (!rt || !rt.vm || rt.status !== "running") {
+      if (opts?.autoStart || (await this.isHibernated(userId, instanceId))) {
+        await this.startInstance(userId, instanceId);
+        rt = this.runtime.get(this.key(userId, instanceId));
+      }
     }
     if (!rt || !rt.vm || rt.status !== "running") {
       throw withStatus(409, "Instance is not running");
@@ -2742,7 +3375,11 @@ export class VmManager {
       throw withStatus(409, `Graphical desktop (/dev/fb0) is not enabled on instance "${meta.name}" — enable desktop: true first`);
     }
 
-    const rt = this.runtime.get(this.key(userId, instanceId));
+    let rt = this.runtime.get(this.key(userId, instanceId));
+    if ((!rt || !rt.vm || rt.status !== "running") && (await this.isHibernated(userId, instanceId))) {
+      await this.startInstance(userId, instanceId);
+      rt = this.runtime.get(this.key(userId, instanceId));
+    }
     if (!rt || !rt.vm || rt.status !== "running") {
       throw withStatus(409, "Instance is not running");
     }
@@ -2753,6 +3390,37 @@ export class VmManager {
     rt.lastActivityMs = Date.now();
     const displaySize = parseDesktopSize(meta.desktopSize);
     return executeDesktopActionsOnEvdev(rt.vm.evdev, actions, displaySize);
+  }
+
+  /**
+   * Attaches a browser `wland/client` WebSocket to a Server-Compute VM's Wayland relay
+   * (`vsock:1023` + `/dev/kwshm`). Automatically wakes hibernated instances.
+   */
+  async attachWaylandBridge(userId: string, instanceId: string, ws: WebSocket): Promise<() => void> {
+    const meta = await this.storage.readMeta(userId, instanceId);
+    if (!meta) {
+      ws.close(1008, "Instance not found");
+      return () => {};
+    }
+    if (meta.computeMode === "browser") {
+      ws.close(1008, "Wayland bridge is only for Server-Compute instances");
+      return () => {};
+    }
+    if (!meta.desktop || meta.desktopBackend !== "wayland") {
+      ws.close(1008, "Wayland desktop backend is not enabled on this instance");
+      return () => {};
+    }
+    let rt = this.runtime.get(this.key(userId, instanceId));
+    if ((!rt || !rt.vm || rt.status !== "running") && (await this.isHibernated(userId, instanceId))) {
+      await this.startInstance(userId, instanceId);
+      rt = this.runtime.get(this.key(userId, instanceId));
+    }
+    if (!rt || !rt.vm || rt.status !== "running") {
+      ws.close(1011, "Instance is not running");
+      return () => {};
+    }
+    rt.lastActivityMs = Date.now();
+    return attachServerWaylandBridge(rt.vm, ws, () => this.touchActivity(userId, instanceId));
   }
 
   async execInInstance(
@@ -2766,6 +3434,7 @@ export class VmManager {
       cwd?: string;
       argv?: string[];
       env?: Record<string, string>;
+      user?: "root" | "user";
       onStdout?: (chunk: string) => void;
       onStderr?: (chunk: string) => void;
     }
@@ -2778,136 +3447,187 @@ export class VmManager {
     truncated: boolean;
   }> {
     let rt = this.runtime.get(this.key(userId, instanceId));
-    if ((!rt || !rt.vm || rt.status !== "running") && opts?.autoStart) {
-      await this.startInstance(userId, instanceId);
-      rt = this.runtime.get(this.key(userId, instanceId));
+    if (!rt || !rt.vm || rt.status !== "running") {
+      if (opts?.autoStart || (await this.isHibernated(userId, instanceId))) {
+        await this.startInstance(userId, instanceId);
+        rt = this.runtime.get(this.key(userId, instanceId));
+      }
     }
     if (!rt || !rt.vm || rt.status !== "running") {
       throw new Error("Instance is not running");
     }
     rt.lastActivityMs = Date.now();
-    const baseEnv = this.buildRuntimeEnv(rt, await this.secrets.resolveEffectiveSecrets(userId, instanceId));
-    const mergedEnv: Record<string, string> = { ...baseEnv };
-    if (opts?.env && typeof opts.env === "object") {
-      for (const [k, v] of Object.entries(opts.env)) {
-        if (/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(k) && typeof v === "string" && !v.includes("\0")) {
-          mergedEnv[k] = v;
+    rt.activeExecCount += 1;
+    try {
+      const baseEnv = this.buildRuntimeEnv(rt, await this.secrets.resolveEffectiveSecrets(userId, instanceId));
+      const mergedEnv: Record<string, string> = { ...baseEnv };
+      if (opts?.env && typeof opts.env === "object") {
+        for (const [k, v] of Object.entries(opts.env)) {
+          if (/^[A-Za-z_][A-Za-z0-9_]{0,127}$/.test(k) && typeof v === "string" && !v.includes("\0")) {
+            mergedEnv[k] = v;
+          }
         }
       }
-    }
 
-    const timeoutMs = Math.max(1000, Math.min(300_000, Math.floor(opts?.timeoutMs ?? 30_000)));
-    const MAX_OUTPUT_CHARS = 1024 * 1024; // 1 MiB per stream
-    const startedAt = Date.now();
+      const timeoutMs = Math.max(1000, Math.min(300_000, Math.floor(opts?.timeoutMs ?? 30_000)));
+      const MAX_OUTPUT_CHARS = 1024 * 1024; // 1 MiB per stream
+      const startedAt = Date.now();
 
-    const baseCmd = Array.isArray(opts?.argv) && opts.argv.length > 0 ? String(opts.argv[0]) : command;
-    const baseArgs = Array.isArray(opts?.argv) && opts.argv.length > 0 ? opts.argv.slice(1).map(String) : args;
+      const baseCmd = Array.isArray(opts?.argv) && opts.argv.length > 0 ? String(opts.argv[0]) : command;
+      const baseArgs = Array.isArray(opts?.argv) && opts.argv.length > 0 ? opts.argv.slice(1).map(String) : args;
 
-    let execCmd = baseCmd;
-    let execArgs = baseArgs;
-    if (opts?.cwd) {
-      // Run inside requested working directory via sh wrapper when cwd is provided
-      const safeCwd = opts.cwd.replace(/'/g, "'\\''");
-      execCmd = "/bin/sh";
-      execArgs = ["-c", `cd '${safeCwd}' && exec "$@"`, "--", baseCmd, ...baseArgs];
-    }
+      let execCmd = baseCmd;
+      let execArgs = baseArgs;
+      if (opts?.cwd) {
+        // Run inside requested working directory via sh wrapper when cwd is provided
+        const safeCwd = opts.cwd.replace(/'/g, "'\\''");
+        execCmd = "/bin/sh";
+        execArgs = ["-c", `cd '${safeCwd}' && exec "$@"`, "--", baseCmd, ...baseArgs];
+      }
 
-    let timer: NodeJS.Timeout | null = null;
-    const timeoutPromise = new Promise<"__TIMEOUT__">((resolve) => {
-      timer = setTimeout(() => resolve("__TIMEOUT__"), timeoutMs);
-    });
+      let timer: NodeJS.Timeout | null = null;
+      const timeoutPromise = new Promise<"__TIMEOUT__">((resolve) => {
+        timer = setTimeout(() => resolve("__TIMEOUT__"), timeoutMs);
+      });
 
-    if (opts?.onStdout || opts?.onStderr) {
-      const sub = await rt.vm.spawn(execCmd, execArgs, { pty: false, env: mergedEnv });
-      void sub.stdin.close().catch(() => {});
+      if (opts?.onStdout || opts?.onStderr) {
+        const sub = await rt.vm.spawn(execCmd, execArgs, {
+          pty: false,
+          env: mergedEnv,
+          ...(opts.user ? { user: opts.user } : {})
+        });
+        void sub.stdin.close().catch(() => {});
 
-      let stdout = "";
-      let stderr = "";
-      let truncated = false;
+        let stdout = "";
+        let stderr = "";
+        let truncated = false;
 
-      const appendChunk = (sink: "stdout" | "stderr", chunk: string, cb?: (c: string) => void): void => {
-        if (!chunk) return;
-        const currentLen = sink === "stdout" ? stdout.length : stderr.length;
-        const remaining = MAX_OUTPUT_CHARS - currentLen;
-        if (remaining <= 0) {
-          truncated = true;
-          return;
-        }
-        const slice = chunk.length > remaining ? chunk.slice(0, remaining) : chunk;
-        if (slice.length < chunk.length) {
-          truncated = true;
-        }
-        if (sink === "stdout") {
-          stdout += slice;
-        } else {
-          stderr += slice;
-        }
-        try {
-          cb?.(slice);
-        } catch {
-          // ignore callback errors so guest stream keeps draining
-        }
-      };
-
-      const pumpPipe = async (
-        stream: ReadableStream<Uint8Array>,
-        sink: "stdout" | "stderr",
-        cb?: (c: string) => void
-      ): Promise<void> => {
-        const reader = stream.getReader();
-        const decoder = new TextDecoder();
-        try {
-          while (true) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            if (!value || value.byteLength === 0) continue;
-            appendChunk(sink, decoder.decode(value, { stream: true }), cb);
+        const appendChunk = (sink: "stdout" | "stderr", chunk: string, cb?: (c: string) => void): void => {
+          if (!chunk) return;
+          const currentLen = sink === "stdout" ? stdout.length : stderr.length;
+          const remaining = MAX_OUTPUT_CHARS - currentLen;
+          if (remaining <= 0) {
+            truncated = true;
+            return;
           }
-          const tail = decoder.decode();
-          if (tail) appendChunk(sink, tail, cb);
-        } catch {
-          // pipe terminated
-        } finally {
+          const slice = chunk.length > remaining ? chunk.slice(0, remaining) : chunk;
+          if (slice.length < chunk.length) {
+            truncated = true;
+          }
+          if (sink === "stdout") {
+            stdout += slice;
+          } else {
+            stderr += slice;
+          }
           try {
-            reader.releaseLock();
+            cb?.(slice);
           } catch {
-            // ignore
+            // ignore callback errors so guest stream keeps draining
           }
-        }
-      };
+        };
 
-      const outPump = pumpPipe(sub.stdout, "stdout", opts.onStdout);
-      const errPump = pumpPipe(sub.stderr, "stderr", opts.onStderr);
+        const pumpPipe = async (
+          stream: ReadableStream<Uint8Array>,
+          sink: "stdout" | "stderr",
+          cb?: (c: string) => void
+        ): Promise<void> => {
+          const reader = stream.getReader();
+          const decoder = new TextDecoder();
+          try {
+            while (true) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              if (!value || value.byteLength === 0) continue;
+              appendChunk(sink, decoder.decode(value, { stream: true }), cb);
+            }
+            const tail = decoder.decode();
+            if (tail) appendChunk(sink, tail, cb);
+          } catch {
+            // pipe terminated
+          } finally {
+            try {
+              reader.releaseLock();
+            } catch {
+              // ignore
+            }
+          }
+        };
+
+        const outPump = pumpPipe(sub.stdout, "stdout", opts.onStdout);
+        const errPump = pumpPipe(sub.stderr, "stderr", opts.onStderr);
+
+        try {
+          const raced = await Promise.race([
+            Promise.all([outPump, errPump, sub.ended]).then(([, , endInfo]) => endInfo),
+            timeoutPromise
+          ]);
+          const durationMs = Date.now() - startedAt;
+          if (raced === "__TIMEOUT__") {
+            try {
+              sub.kill("SIGKILL");
+            } catch {
+              // ignore
+            }
+            await sub.close().catch(() => {});
+            await Promise.race([Promise.allSettled([outPump, errPump]), new Promise((r) => setTimeout(r, 200))]);
+            const timeoutMsg = `Command timed out after ${timeoutMs}ms`;
+            return {
+              stdout,
+              stderr: stderr ? `${stderr}\n${timeoutMsg}` : timeoutMsg,
+              exitCode: 124,
+              durationMs,
+              timedOut: true,
+              truncated
+            };
+          }
+          const exitCode = raced.type === "exit" ? raced.code : sub.exitCode;
+          return {
+            stdout,
+            stderr,
+            exitCode,
+            durationMs,
+            timedOut: false,
+            truncated
+          };
+        } finally {
+          if (timer) clearTimeout(timer);
+        }
+      }
 
       try {
         const raced = await Promise.race([
-          Promise.all([outPump, errPump, sub.ended]).then(([, , endInfo]) => endInfo),
+          rt.vm.exec(execCmd, execArgs, {
+            env: mergedEnv,
+            ...(opts?.user ? { user: opts.user } : {})
+          }),
           timeoutPromise
         ]);
         const durationMs = Date.now() - startedAt;
         if (raced === "__TIMEOUT__") {
-          try {
-            sub.kill("SIGKILL");
-          } catch {
-            // ignore
-          }
-          await sub.close().catch(() => {});
-          await Promise.race([Promise.allSettled([outPump, errPump]), new Promise((r) => setTimeout(r, 200))]);
-          const timeoutMsg = `Command timed out after ${timeoutMs}ms`;
           return {
-            stdout,
-            stderr: stderr ? `${stderr}\n${timeoutMsg}` : timeoutMsg,
+            stdout: "",
+            stderr: `Command timed out after ${timeoutMs}ms`,
             exitCode: 124,
             durationMs,
             timedOut: true,
-            truncated
+            truncated: false
           };
         }
-        const exitCode = raced.type === "exit" ? raced.code : sub.exitCode;
+        let stdout = typeof raced.stdout === "string" ? raced.stdout : Buffer.from(raced.stdout).toString("utf8");
+        let stderr = typeof raced.stderr === "string" ? raced.stderr : Buffer.from(raced.stderr).toString("utf8");
+        let truncated = false;
+        if (stdout.length > MAX_OUTPUT_CHARS) {
+          stdout = stdout.slice(0, MAX_OUTPUT_CHARS);
+          truncated = true;
+        }
+        if (stderr.length > MAX_OUTPUT_CHARS) {
+          stderr = stderr.slice(0, MAX_OUTPUT_CHARS);
+          truncated = true;
+        }
         return {
           stdout,
           stderr,
-          exitCode,
+          exitCode: raced.exitCode,
           durationMs,
           timedOut: false,
           truncated
@@ -2915,45 +3635,9 @@ export class VmManager {
       } finally {
         if (timer) clearTimeout(timer);
       }
-    }
-
-    try {
-      const raced = await Promise.race([
-        rt.vm.exec(execCmd, execArgs, { env: mergedEnv }),
-        timeoutPromise
-      ]);
-      const durationMs = Date.now() - startedAt;
-      if (raced === "__TIMEOUT__") {
-        return {
-          stdout: "",
-          stderr: `Command timed out after ${timeoutMs}ms`,
-          exitCode: 124,
-          durationMs,
-          timedOut: true,
-          truncated: false
-        };
-      }
-      let stdout = typeof raced.stdout === "string" ? raced.stdout : Buffer.from(raced.stdout).toString("utf8");
-      let stderr = typeof raced.stderr === "string" ? raced.stderr : Buffer.from(raced.stderr).toString("utf8");
-      let truncated = false;
-      if (stdout.length > MAX_OUTPUT_CHARS) {
-        stdout = stdout.slice(0, MAX_OUTPUT_CHARS);
-        truncated = true;
-      }
-      if (stderr.length > MAX_OUTPUT_CHARS) {
-        stderr = stderr.slice(0, MAX_OUTPUT_CHARS);
-        truncated = true;
-      }
-      return {
-        stdout,
-        stderr,
-        exitCode: raced.exitCode,
-        durationMs,
-        timedOut: false,
-        truncated
-      };
     } finally {
-      if (timer) clearTimeout(timer);
+      rt.activeExecCount = Math.max(0, rt.activeExecCount - 1);
+      rt.lastActivityMs = Date.now();
     }
   }
 
@@ -3017,6 +3701,7 @@ export class VmManager {
   /**
    * Connects a raw TCP stream from one running VM to another running VM belonging
    * strictly to the SAME user (`<name>.kernbox.local:<port>` or `<name>.internal:<port>`).
+   * Automatically wakes a hibernated peer VM when `wakeOnRequest` is enabled.
    */
   async connectMeshPeer(
     userId: string,
@@ -3031,7 +3716,13 @@ export class VmManager {
     if (!targetMeta.network) {
       throw new Error(`Mesh peer "${targetMeta.name}" has networking disabled`);
     }
-    const targetRt = this.runtime.get(this.key(userId, targetMeta.id));
+    let targetRt = this.runtime.get(this.key(userId, targetMeta.id));
+    if (!targetRt || !targetRt.vm || targetRt.status !== "running") {
+      if (targetMeta.wakeOnRequest && (await this.isHibernated(userId, targetMeta.id))) {
+        await this.ensureRunning(userId, targetMeta.id, { waitForPort: port, requireWakeOnRequest: true });
+        targetRt = this.runtime.get(this.key(userId, targetMeta.id));
+      }
+    }
     if (!targetRt || !targetRt.vm || targetRt.status !== "running") {
       throw new Error(`Mesh peer "${targetMeta.name}" is not running`);
     }
@@ -3057,15 +3748,14 @@ export class VmManager {
   }
 
   async reapIdleInstances(now = Date.now(), timeoutMs = this.config.idleTimeoutMs): Promise<string[]> {
-    if (timeoutMs <= 0) return [];
-    const stopped: string[] = [];
+    const reaped: string[] = [];
     for (const rt of [...this.runtime.values()]) {
       if (rt.status !== "running") continue;
       let activeClients = 0;
       for (const t of rt.terminals.values()) {
         activeClients += t.clients.size;
       }
-      if (activeClients > 0) {
+      if (activeClients > 0 || rt.activeExecCount > 0) {
         rt.lastActivityMs = now;
         continue;
       }
@@ -3074,13 +3764,31 @@ export class VmManager {
         rt.lastActivityMs = now;
         continue;
       }
-      if (now - rt.lastActivityMs >= timeoutMs) {
+      const effectiveTimeoutMs =
+        meta?.idleTimeoutMinutes != null ? meta.idleTimeoutMinutes * 60_000 : timeoutMs;
+      if (effectiveTimeoutMs <= 0) continue;
+
+      if (now - rt.lastActivityMs >= effectiveTimeoutMs) {
+        if (meta?.autoHibernate && meta.computeMode === "server") {
+          console.log(`[vm] Auto-hibernating idle instance ${rt.instanceId} for user ${rt.userId}`);
+          try {
+            await this.hibernateInstance(rt.userId, rt.instanceId);
+            reaped.push(rt.instanceId);
+            continue;
+          } catch (err) {
+            rt.lastActivityMs = now;
+            console.warn(
+              `[vm] Auto-hibernate failed for ${rt.instanceId}, keeping VM running: ${err instanceof Error ? err.message : String(err)}`
+            );
+            continue;
+          }
+        }
         console.log(`[vm] Auto-stopping idle instance ${rt.instanceId} for user ${rt.userId}`);
         await this.stopInstance(rt.userId, rt.instanceId).catch(() => {});
-        stopped.push(rt.instanceId);
+        reaped.push(rt.instanceId);
       }
     }
-    return stopped;
+    return reaped;
   }
 
   async shutdownAll(): Promise<void> {

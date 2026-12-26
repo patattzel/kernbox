@@ -1,11 +1,19 @@
-# Getting Started on Cloudron
+# Getting Started (Cloudron & Standalone Docker)
 
-Kernbox is packaged as a standard Cloudron community app. It needs no root access, no host kernel tweaks, and configures Cloudron OpenID Connect (SSO) automatically on install.
+Kernbox runs first-class on **Cloudron** (using the dedicated root `Dockerfile`, `start.sh`, and `CloudronManifest.json`) and can also be self-hosted anywhere via **Standalone Docker Compose** (`Dockerfile.standalone`, `docker-compose.yml`, and `.env.standalone.example`). Neither deployment requires root privileges, KVM, or a Docker socket.
+
+---
+
+::: tip Upgrading from v0.18.1 on Cloudron
+Keep your existing `/app/data` and `env.sh`. Cloudron OIDC stays active. Local accounts and automatic hibernation remain off by default. Existing desktop snapshots without a backend field restore with Framebuffer (`fbdev`). Before upgrading, make a backup and save any unsaved work in running VMs.
+:::
 
 ## 1. Install on Cloudron
 
-### Option A: Cloudron Community App Store / Package URL
-Install Kernbox from your Cloudron dashboard (or via the Cloudron CLI if you build your own image):
+Kernbox is packaged as a standard Cloudron community app. It needs no root access, no host kernel tweaks, and configures **Cloudron OpenID Connect (SSO)** automatically on install (`LOCAL_AUTH_ENABLED=false` by default).
+
+### Cloudron Community App Store / CLI
+Install Kernbox from your Cloudron dashboard (or build and install via the Cloudron CLI):
 
 ```bash
 git clone https://github.com/patattzel/kernbox.git
@@ -15,60 +23,132 @@ cloudron install --location kernbox.yourdomain.com
 ```
 
 ::: tip Multi-domain ready out of the box
-Starting with **v0.17.0**, `CloudronManifest.json` sets `"multiDomain": true`. You can attach extra alias domains or a wildcard alias (`*.apps.yourdomain.com`) anytime under **Cloudron → Kernbox → Location → Aliases**.
+`CloudronManifest.json` sets `"multiDomain": true`. You can attach extra alias domains or a wildcard alias (`*.apps.yourdomain.com`) anytime under **Cloudron → Kernbox → Location → Aliases**.
 :::
 
-## 2. Sign In & Create Your First Playground
+---
 
-1. Open your Kernbox URL and sign in with your **Cloudron account**.
-2. Click **`+ New`** in the top-left of the sidebar.
-3. Pick a base OS (or switch to **📦 Custom Templates** once you've built one):
+## 2. Install via Standalone Docker Compose
+
+Want to run Kernbox on your own VPS, homelab, Coolify, Dokploy, or Unraid server? Use the dedicated `Dockerfile.standalone`, `docker-compose.yml`, and `.env.standalone.example` files:
+
+```bash
+git clone https://github.com/patattzel/kernbox.git
+cd kernbox
+cp .env.standalone.example .env
+# Edit .env: set APP_ORIGIN=https://kernbox.example.com (and optional OIDC or quotas)
+docker compose up -d
+```
+
+- **Hardened unprivileged container**: `Dockerfile.standalone` runs as the non-root `node` user with `security_opt: ["no-new-privileges:true"]`, zero `--privileged` flags, no `/dev/kvm`, and no Docker socket.
+- **Persistent `/data` volume**: All VMs, `/work` files, templates, snapshots, local accounts, and secrets persist in the `kernbox_data:/data` volume.
+- **Pre-bundled distros**: Alpine Linux is baked into the image by default. Set build arg `PREFETCH_DISTROS="alpine debian"` in `docker-compose.yml` to pre-bundle Debian 13 (~78 MB) as well.
+- **Reverse Proxy (Caddy / Traefik / Nginx)**: Terminate TLS in front of port `3000` (with WebSocket upgrade headers enabled), set `APP_ORIGIN=https://kernbox.example.com`, and set `TRUST_PROXY_IPS` to your reverse proxy's IP address so Express trusts `X-Forwarded-*` headers safely. For custom or wildcard domains, also set `ALIAS_DOMAINS` (and optionally `PREVIEW_WILDCARD_DOMAIN`).
+
+---
+
+## 3. Authentication (Cloudron OIDC, Built-In Local Auth & Generic OIDC)
+
+Kernbox supports three production authentication modes — and you can even enable **Local Auth + Generic OIDC** side-by-side in standalone setups:
+
+### Cloudron OIDC (Default on Cloudron)
+Cloudron injects `CLOUDRON_OIDC_*` automatically, so every Cloudron user signs in immediately with their Cloudron account. Cloudron keeps `LOCAL_AUTH_ENABLED=false` by default.
+
+### Built-In Local Accounts (Default in Standalone Docker)
+Enabled automatically in `Dockerfile.standalone` and `docker-compose.yml` (`LOCAL_AUTH_ENABLED=true`):
+
+- **First-run admin setup screen**: On first launch with no users configured, Kernbox opens the initial admin setup screen (`POST /auth/local/setup`) right in the browser to create your admin account.
+- **Headless / automated seeding**: Optionally set `LOCAL_AUTH_ADMIN_USER` and `LOCAL_AUTH_ADMIN_PASSWORD` (and optional comma-separated `LOCAL_AUTH_USERS=alice:pass1,bob:pass2`) in `.env` to seed accounts idempotently on first boot (existing passwords are never overwritten on restart).
+- **Strong security defaults**: Passwords are hashed with Node.js `scrypt` (`N=16384, r=8, p=1`, timing-safe verification), protected by built-in brute-force rate limiting (10 failed attempts per 15-minute window), and open self-registration is off by default (`LOCAL_AUTH_ALLOW_SIGNUP=false`).
+
+### Generic OIDC SSO (Authentik, Authelia, Keycloak, Pocket ID, Zitadel, Google & more)
+Set `OIDC_ISSUER` and `OIDC_CLIENT_ID` (plus `OIDC_CLIENT_SECRET` for confidential clients) in `.env` (or `/app/data/env.sh`) and register `<APP_ORIGIN>/auth/callback` as the redirect URI in your identity provider:
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `OIDC_ISSUER` | *(empty)* | OIDC issuer URL (auto-discovers `/.well-known/openid-configuration`; overrides `OIDC_DISCOVERY_URL` if needed) |
+| `OIDC_CLIENT_ID` | *(empty)* | OIDC client ID |
+| `OIDC_CLIENT_SECRET` | *(empty)* | OIDC client secret (omit only when using PKCE public client `OIDC_CLIENT_AUTH_METHOD=none`) |
+| `OIDC_PROVIDER_NAME` | `SSO` | Label shown on the login button (e.g. `Authentik`, `Pocket ID`, `Keycloak`) |
+| `OIDC_SCOPES` | `openid profile email` | Space-separated OAuth scopes (add `groups` if enforcing group membership) |
+| `OIDC_CLIENT_AUTH_METHOD` | `client_secret_post` | Token endpoint auth method: `client_secret_post`, `client_secret_basic`, or `none` |
+| `OIDC_USERNAME_CLAIM` | *(auto)* | Optional claim name override for username extraction (defaults to `preferred_username` / `email` / `sub`) |
+| `OIDC_GROUPS_CLAIM` | *(auto)* | Optional claim name holding user groups (e.g. `groups` or `roles`) |
+| `OIDC_ALLOWED_GROUPS` | *(empty)* | Optional comma/space-separated group allowlist required to sign in (e.g. `developers,admins`) |
+
+---
+
+## 4. Sign In & Create Your First Playground
+
+1. Open your Kernbox URL and sign in with your **Cloudron account**, **OIDC provider**, or **Local Account**.
+2. Choose **Create instance** or use **+ New** in the sidebar.
+3. Pick a base OS (or switch to **📦 Custom Templates** once you've built a Blueprint or imported a `linux/arm64` OCI image):
    - **Alpine Linux** (~4 MB, pre-bundled in the image) — fastest cold boot, great for CLIs, Go, Node.js, Python, and lightweight services.
-   - **Debian 13** (~78 MB, cached on first use in `/app/data/cache/distros`) — full `apt` ecosystem, `glibc`, Tor, Python wheels, and Xorg Desktop.
+   - **Debian 13** (~78 MB, cached on first use in `cache/distros`) — full `apt` ecosystem, `glibc`, Tor, Python wheels, Xorg / Computer-Use Desktop, and Wayland (`wland`) Desktop.
    - **Base BusyBox** — instant zero-download shell for quick experiments.
-4. Pick your **Compute Runtime** (**☁️ Server** or **💻 Browser**), RAM, vCPUs, sparse OS disk size (`4 GiB` – `32 GiB`), and **Guest Swap** (`zram` is enabled by default so builds and desktop apps don't hit OOM).
+4. Pick your **Compute Runtime** (**☁️ Server** or **💻 Browser**), RAM, vCPUs, sparse OS disk size (`4 GiB` – `32 GiB`), **Guest Swap** (`zram` is enabled by default), optional **Display Backend** (**🖥️ Framebuffer `/dev/fb0`** or **🪟 Wayland `wland`**), and optional **Auto-Hibernate (Scale-to-Zero)** with **Wake-on-Request**.
 
-![Create Linux Playground modal](../screenshot-create.png)
+Under **Advanced → When idle**, choose **Keep running**, **Hibernate** or **Stop**. The footer shows the effective idle policy. On mobile, use the **⋯** menu for Hibernate and SSH.
+
+If a wake fails because all slots are occupied, stop another instance and try again. A rejected wake or disk resize preserves saved RAM. Before changing hardware or growing the disk, wake the instance, save your work and stop it. **Cold Boot** discards the saved session. Disk growth uses a temporary sparse copy, so allow free space for the allocated data and filesystem expansion.
+
+![Create instance dialog](../screenshot-create.png)
 <p class="kb-caption">Creating a new instance: pick Base OS or Custom Templates, Server vs Browser compute, RAM, vCPUs, sparse OS disk size, and zram swap.</p>
 
-## 3. Understand Where Your Files Live
+---
 
-Every Server-Compute instance has two storage layers, both stored inside Cloudron's `/app/data` and automatically included in Cloudron backups:
+## 5. Understand Where Your Files Live
 
-| Path inside VM | Stored on Cloudron | What it's for |
+Every Server-Compute instance has two storage layers, both stored inside `/app/data` (Cloudron) or `/data` (Standalone Docker) and included in backups:
+
+| Path inside VM | Stored on Host (`DATA_DIR`) | What it's for |
 | --- | --- | --- |
 | `/` (root filesystem & `/home/user`) | `kwdata.img` (sparse `ext4` overlay) | Installed packages (`apk`, `apt`), configs in `/etc`, binaries in `/usr/local/bin`, and SQLite/database-backed apps (e.g. `/home/user/ZeroNetX`). Only used blocks consume real disk space. |
-| `/work` | Real host folder via 9p mount | Your projects, scripts, and logs (e.g. `/work/zeronet-log`). Accessible in the Web UI file browser, inline code editor, and REST/MCP file APIs — even when the VM is stopped. |
-| `/shared` *(optional)* | `/app/data/users/<you>/shared` | A private folder shared (`ro` or `rw`) across **your own** VMs. Great for passing datasets, build artifacts, or shared notes between boxes. |
+| `/work` | Real host folder via 9p mount | Your projects, scripts, and logs (e.g. `/work/zeronet-log`). Accessible in the Web UI file browser, inline code editor, and REST/MCP file APIs — even when the VM is stopped or hibernated. |
+| `/shared` *(optional)* | `<DATA_DIR>/users/<you>/shared` | A private folder shared (`ro` or `rw`) across **your own** VMs. Great for passing datasets, build artifacts, or shared notes between boxes. |
 
 ::: info Safe OS Reset
 Because `/work` is separate from `kwdata.img`, you can always click **⋯ → ⟲ Reset OS Overlay** to wipe a broken OS setup back to a fresh Alpine/Debian install while keeping every file in `/work` untouched.
 :::
 
-## 4. Upgrading Existing Instances (`⚡ Migrate`)
+---
+
+## 6. Upgrading Existing Instances (`⚡ Migrate`)
 
 If you created instances on an older pre-`v0.16.0` version of Kernbox, you may see a **`⚡ Migrate N legacy box(es)`** button in the sidebar (and in Instance Settings). Clicking it safely enables `zram` swap, cleans out snapshots created with incompatible older kernel versions, and keeps 100% of your `/work` files and `kwdata.img` OS overlay intact.
 
-## 5. Tuning Quotas & Runtime Config (`/app/data/env.sh`)
+---
 
-On first boot, Kernbox creates `/app/data/env.sh`. Open it in the **Cloudron File Manager**, edit any values you want, and restart the app:
+## 7. Tuning Quotas & Runtime Config (`/app/data/env.sh` or `.env`)
+
+- **On Cloudron**: Edit `/app/data/env.sh` in the **Cloudron File Manager** and restart the app.
+- **On Standalone Docker**: Edit `.env` next to `docker-compose.yml` and run `docker compose up -d`.
 
 | Variable | Default | What it controls |
 | --- | --- | --- |
-| `MAX_INSTANCES_PER_USER` | `12` | Maximum stored instances per Cloudron user |
+| `MAX_INSTANCES_PER_USER` | `12` | Maximum stored instances per user |
 | `MAX_RUNNING_PER_USER` | `3` | Maximum concurrently running Server-VMs per user |
 | `MAX_TEMPLATES_PER_USER` | `16` | Maximum owned custom templates per user |
 | `MIN_MEMORY_MIB` / `DEFAULT_MEMORY_MIB` / `MAX_MEMORY_MIB` | `128` / `512` / `2048` | Guest RAM bounds (MiB) |
 | `DEFAULT_CPUS` / `MAX_CPUS_PER_INSTANCE` | `2` / `4` | Default and max SMP vCPUs per VM |
 | `DEFAULT_DISK_GIB` / `MAX_DISK_GIB` | `4` / `32` | Default and max sparse OS disk size (`kwdata.img`, up to `256`) |
-| `IDLE_TIMEOUT_MINUTES` | `30` | Auto-stop idle VMs with no open terminal/WS traffic (`0` disables globally; also overrideable per VM via **Keep running**) |
+| `IDLE_TIMEOUT_MINUTES` | `30` | Idle timeout before auto-stop or auto-hibernate (`0` disables globally; overrideable per VM via `idleTimeoutMinutes` or **Keep running**) |
+| `DEFAULT_AUTO_HIBERNATE` | `false` *(Docker Compose: `true`)* | Default **Auto-Hibernate** setting for newly created Server-VMs (hibernate to 0 B RAM checkpoint on idle instead of powering off) |
+| `WAKE_TIMEOUT_MS` | `30000` | Max milliseconds to wait when transparently waking a hibernated VM on request (`5000`–`120000`) |
+| `PUBLIC_WAKE_RATE_LIMIT` | `10` | Max unauthenticated Wake-on-Request triggers per minute per instance on public domains/shares (`1`–`120`, config key `publicWakeRateLimitPerMin`) |
 | `BLUEPRINT_BUILD_TIMEOUT_MINUTES` | `20` | Blueprint Builder recipe timeout in minutes (`1`–`60`; Debian builds also default to `1024 MiB` RAM) |
 | `MAX_UPLOAD_MB` / `MAX_IMPORT_MB` | `50` / `500` | Max `/work` file upload size and `.kernbox.tar.gz` archive import size |
+| `MAX_OCI_IMPORT_MB` | `1536` | Max unpacked/compressed size limit in MiB for `linux/arm64` OCI image imports (`64`–`8192`) |
 | `MAX_SNAPSHOTS_PER_INSTANCE` | `8` | Max live RAM+disk checkpoints per instance |
 | `ALLOW_PRIVATE_NETWORK` | `false` | Allow guests to reach RFC1918/loopback IPs (keep `false` on multi-user servers!) |
+| `ALLOWED_PRIVATE_HOSTS` | *(empty)* | Comma/space-separated hostnames or `*.domain` wildcards allowed to resolve to private/hairpin IPs (e.g. sibling apps like `rakazo.example.com,gitea.example.com`) while keeping `ALLOW_PRIVATE_NETWORK=false` and unconditionally blocking cloud metadata (`169.254.169.254`) |
 | `WISP_MAX_STREAMS` | `256` | Max concurrent outbound TCP/UDP streams per VM (`32`–`1024`; raise for heavy P2P/Tor) |
-| `PREVIEW_WILDCARD_DOMAIN` | *(auto)* | Base domain for automatic `https://<port>-<id>.<wildcard>/` previews. Auto-detected from Cloudron's `CLOUDRON_ALIAS_DOMAINS` when a `*.domain` alias is added; set explicitly to override, or set to `off` to disable |
+| `TRUST_PROXY_IPS` | *(empty)* | Comma/space-separated reverse proxy IPs for standalone deployments (Cloudron injects `CLOUDRON_PROXY_IP` automatically) |
+| `ALIAS_DOMAINS` | *(empty)* | Comma/space-separated alias or wildcard domains pointed at standalone Kernbox (e.g. `*.apps.example.com,zeronet.example.com`; Cloudron injects `CLOUDRON_ALIAS_DOMAINS` automatically) |
+| `PREVIEW_WILDCARD_DOMAIN` | *(auto)* | Base domain for automatic `https://<port>-<id>.<wildcard>/` previews. Auto-detected from `CLOUDRON_ALIAS_DOMAINS` / `ALIAS_DOMAINS` when a `*.domain` alias is configured; set explicitly to override, or set to `off` to disable |
 | `ALLOWED_CUSTOM_DOMAINS` | *(empty)* | Optional comma-separated allowlist for custom domains (e.g. `zeronet.example.com,*.apps.example.com`) |
 | `MAX_DOMAINS_PER_USER` | `5` | Max explicit custom domain routes per user (`0` disables) |
 | `ALLOW_PUBLIC_DOMAIN_ROUTES` | `true` | Allow users to make a custom domain route `public` (no login). Set `false` to enforce owner-only auth everywhere |
-| `SECRETS_MASTER_KEY` | *(auto)* | Optional 64-char hex master key for AES-256-GCM Secret Vault (defaults to `/app/data/.secrets-master-key`) |
+| `LOCAL_AUTH_ENABLED` / `LOCAL_AUTH_ALLOW_SIGNUP` | `false` / `false` *(Docker: `true` / `false`)* | Enable built-in local accounts (with `scrypt` + rate limiting) and optional self-signup |
+| `LOCAL_AUTH_ADMIN_USER` / `LOCAL_AUTH_ADMIN_PASSWORD` | *(empty)* | Optional headless admin seeding on first boot when `LOCAL_AUTH_ENABLED=true` |
+| `SECRETS_MASTER_KEY` | *(auto)* | Optional 64-char hex master key for AES-256-GCM Secret Vault (defaults to `<DATA_DIR>/.secrets-master-key`) |

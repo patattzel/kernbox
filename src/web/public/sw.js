@@ -1,4 +1,4 @@
-const CACHE_NAME = "kernbox-shell-v40";
+const CACHE_NAME = "kernbox-shell-v42";
 const SHELL_ASSETS = ["/", "/manifest.webmanifest", "/icons/icon-192.png", "/icons/icon-512.png"];
 
 self.addEventListener("install", (event) => {
@@ -25,14 +25,19 @@ self.addEventListener("fetch", (event) => {
   const url = new URL(req.url);
   if (url.origin !== self.location.origin) return;
 
-  // Never cache dynamic API, auth, WebSocket, preview, or health routes
+  // Never cache dynamic API, CLI download, auth, OAuth, MCP, WebSocket, preview, or health routes
   if (
     url.pathname.startsWith("/api/") ||
+    url.pathname.startsWith("/cli/") ||
     url.pathname.startsWith("/auth/") ||
+    url.pathname.startsWith("/oauth/") ||
+    url.pathname.startsWith("/.well-known/") ||
     url.pathname.startsWith("/ws/") ||
     url.pathname.startsWith("/preview/") ||
+    url.pathname.startsWith("/preview-cap/") ||
     url.pathname.startsWith("/share/") ||
     url.pathname.startsWith("/unkernel/") ||
+    url.pathname === "/mcp" ||
     url.pathname === "/health"
   ) {
     return;

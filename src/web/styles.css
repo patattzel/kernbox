@@ -8,7 +8,7 @@
   --border-strong: #31435f;
   --text-primary: #e8eef7;
   --text-secondary: #98a8be;
-  --text-muted: #687a94;
+  --text-muted: #8b9cb3;
   --accent: #38bdf8;
   --accent-strong: #0ea5e9;
   --accent-bg: rgba(56, 189, 248, 0.14);
@@ -473,9 +473,16 @@ button:disabled {
 }
 
 .status-dot.starting,
-.status-dot.stopping {
+.status-dot.stopping,
+.status-dot.hibernating,
+.status-dot.waking {
   background: var(--amber);
   animation: pulse 1.1s infinite ease-in-out;
+}
+
+.status-dot.hibernated {
+  background: #818cf8;
+  box-shadow: 0 0 8px rgba(129, 140, 248, 0.55);
 }
 
 .status-dot.error {
@@ -1093,6 +1100,7 @@ button:disabled {
   box-shadow: 0 20px 52px rgba(0, 0, 0, 0.48);
 }
 
+.stage-card h1,
 .stage-card h2 {
   margin: 0;
   font-size: 19px;
@@ -3100,6 +3108,123 @@ textarea.input {
   }
 }
 
+/* Native Wayland Compositor (wland) multi-window stage & taskbar */
+.wayland-stage-wrap {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+  background: radial-gradient(circle at 25% 18%, rgba(56, 189, 248, 0.08), transparent 46%),
+    radial-gradient(circle at 80% 82%, rgba(99, 102, 241, 0.08), transparent 46%),
+    #0b1019;
+}
+
+.wayland-stage-wrap.is-fullscreen {
+  background: #090d14;
+}
+
+.wayland-stage {
+  position: relative;
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  outline: none;
+}
+
+.wayland-taskbar {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  min-height: 34px;
+  background: var(--bg-panel);
+  border-top: 1px solid var(--border);
+  overflow-x: auto;
+  flex-shrink: 0;
+}
+
+.wayland-taskbar-empty {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.wayland-win-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 2px 5px 2px 8px;
+  border-radius: 7px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border);
+  color: var(--text-secondary);
+  max-width: 240px;
+  flex-shrink: 0;
+}
+
+.wayland-win-chip.active {
+  border-color: rgba(56, 189, 248, 0.55);
+  background: var(--accent-bg);
+  color: var(--text-primary);
+}
+
+.wayland-win-chip.minimized {
+  opacity: 0.65;
+}
+
+.wayland-win-title {
+  background: none;
+  border: none;
+  color: inherit;
+  font-size: 12px;
+  cursor: pointer;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  max-width: 150px;
+  padding: 2px 4px 2px 0;
+}
+
+.wayland-win-act {
+  background: none;
+  border: none;
+  color: var(--text-muted);
+  font-size: 11px;
+  line-height: 1;
+  padding: 3px 4px;
+  border-radius: 4px;
+  cursor: pointer;
+}
+
+.wayland-win-act:hover {
+  background: rgba(255, 255, 255, 0.08);
+  color: var(--text-primary);
+}
+
+.wayland-win-act.danger:hover {
+  background: rgba(248, 113, 113, 0.2);
+  color: var(--red);
+}
 
 
 
+
+
+
+#modal-layer {
+  position: fixed;
+  inset: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  width: 100%;
+  height: 100%;
+  max-width: none;
+  max-height: none;
+  color: inherit;
+  background: transparent;
+}
+#modal-layer::backdrop { background: transparent; }
+#modal-layer :focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+#new-summary { flex: 1 1 220px; color: var(--text-secondary); font-size: 12px; }
+#ma-reset { margin-top: 12px; color: var(--amber); }
+#modal-layer:has(#oci-import-details[open]) #tpl-save-current { display: none; }

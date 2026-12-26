@@ -1,6 +1,6 @@
 <script setup>
 import domainsVideo from '../showcase-domains.mp4'
-import posterZeronet from '../screenshot-zeronet.png'
+import posterDomains from '../screenshot-domains.png'
 </script>
 
 # Custom Domains, Wildcard Subdomains & Port Previews
@@ -34,11 +34,26 @@ Because Kernbox enables `"multiDomain": true` in `CloudronManifest.json`, Cloudr
 4. Inside Kernbox, click **`🌐 Domains & Preview`** in the topbar, pick a listening Web UI port, click an alias chip (or type a subdomain under your wildcard), choose **🔒 Private (Owner only)** or **🌍 Public (No login)**, and click **`Bind :PORT`**.
 
 ![Preview and Custom Domains modal](../screenshot-domains.png)
-<p class="kb-caption">Click to zoom: live detected port :43110, automatic *.apps.yourdomain.com wildcard preview, bound zeronet.yourdomain.com route, and 1-click Cloudron alias chips.</p>
+<p class="kb-caption">The sample HTTP service listens on port 8080. Only the owner can open lab.example.org. Use port 43110 for the ZeroNetX example below.</p>
 
 ::: tip What does "Preserve external Host header" do?
 Leave this **unchecked** (default) for **ZeroNetX**, Vite, Webpack, Jupyter, and most dev servers — Kernbox rewrites `Host` (and matching same-domain `Origin`/`Referer` headers for HTTP & WebSockets) to `127.0.0.1:<port>` so apps that enforce loopback `Host` or strict `Origin == Host` WebSocket checks work right away. Turn it **on** only for apps that specifically inspect their public external hostname (for example, reverse-proxy-aware OAuth callbacks or multi-tenant web frameworks).
 :::
+
+::: info Standalone Docker Reverse Proxy Setup
+Running Kernbox via Standalone Docker Compose? Point your reverse proxy (Caddy, Traefik, or Nginx) for any alias or wildcard domains (`*.apps.example.com`) at Kernbox port `3000`, then set `TRUST_PROXY_IPS=<proxy-ip>` and `ALIAS_DOMAINS=*.apps.example.com,zeronet.example.com` in `.env` — Kernbox auto-discovers aliases and wildcard previews identically to Cloudron.
+:::
+
+---
+
+## Scale-to-Zero & Transparent Wake-on-Request
+
+When a Server-Compute VM is **hibernated** (`💤 Hibernate` or `autoHibernate: true`) and has **`wakeOnRequest`** enabled (default `true`), you don't need to wake it manually before opening a web app:
+
+- **Automatic wake across all HTTP & WS routes**: The first request arriving on a **Custom Alias Domain**, **Wildcard Subdomain Preview**, **`/preview/`**, or **`/share/`** wakes the VM transparently from its live RAM checkpoint (~1 s) with running servers and `/tmp` intact, then forwards the request seamlessly.
+- **Single-flight coalescing**: Concurrent browser asset/API requests coalesce onto a single wake operation (bounded by `WAKE_TIMEOUT_MS`, default `30000` ms) so parallel tabs never race.
+- **Public route rate limiting**: Unauthenticated public custom domains and `/share/` links enforce a per-instance sliding-window limit (`PUBLIC_WAKE_RATE_LIMIT`, default `10` wakes/minute) to prevent abuse.
+- **Unbuffered SSE & NDJSON streaming**: Responses with `text/event-stream` or `application/x-ndjson` automatically set `X-Accel-Buffering: no`, so streamed LLM tokens and live event feeds flush immediately through Cloudron's nginx or standalone reverse proxies.
 
 ---
 
@@ -62,9 +77,9 @@ ZeroNetX is a decentralized P2P web platform whose UI expects root `/`, sandboxe
 
 <DemoVideo
   :src="domainsVideo"
-  :poster="posterZeronet"
+  :poster="posterDomains"
   duration="0:12"
-  caption="Watch the 12-second walkthrough: binding a Cloudron alias domain in one click and selecting the ZeroNetX + Tor (Debian) Blueprint preset."
+  caption="Bind lab.example.org privately to port 8080, then load the ZeroNetX + Tor preset in the Blueprint Builder."
 />
 
 ::: info How Tor works with ZeroNetX in Kernbox (`--tor enable` vs `always`)
@@ -75,7 +90,7 @@ By default the preset runs with **`--tor enable`** so Tor handles `.onion` peers
 
 ## Real-World Example: Grafana or code-server on a Wildcard Subdomain
 
-If you added `*.apps.yourdomain.com` as a Cloudron alias:
+If you added `*.apps.yourdomain.com` as a Cloudron alias (or `ALIAS_DOMAINS` in Standalone Docker):
 
 ```sh
 # Inside any Alpine or Debian VM, start your app on localhost:
@@ -97,7 +112,7 @@ No manual domain mapping required — it authenticates you silently via a one-ti
 
 Removing `CSP: sandbox` on a custom domain is only safe when the guest app **cannot touch Kernbox's own session or APIs**. Kernbox enforces this at every layer:
 
-- **Top-level Host Isolation**: Requests arriving on any non-primary hostname are routed exclusively to the domain proxy and can **never** reach `/api/*`, `/auth/*`, `/mcp`, `/ws/*`, or Kernbox's SPA. Unmapped domains always return `404`.
+- **Top-level Host Isolation**: Requests arriving on any non-primary hostname are routed exclusively to the domain proxy and can **never** reach `/api/*`, `/auth/*`, `/oauth/*`, `/.well-known/*`, `/mcp`, `/ws/*`, or Kernbox's SPA. Unmapped domains always return `404`.
 - **`__Host-` Cookie Isolation**: On HTTPS deployments, Kernbox's primary session cookie is `__Host-kernbox_session` (strictly host-only, `Secure`, `HttpOnly`, `SameSite=Lax`, no `Domain` attribute). A guest app on `app.example.com` or `sub.kernbox.example.com` can neither read nor overwrite Kernbox's session cookie.
 - **Single-Use Auth Handoff**: Private custom domains redirect to `/auth/domain-handoff` on your primary Kernbox origin, mint a 60-second single-use HMAC ticket, and redeem it at `/__kernbox_auth` for a scoped `__Host-kernbox_dom_auth` cookie. Visit `/__kernbox_logout` on any custom domain to clear it immediately.
 - **Cookie & Header Hygiene**: Kernbox strips all `kernbox_*` cookies before forwarding requests to your VM, strips `Domain=` attributes and blocks `kernbox_*` names in guest `Set-Cookie` headers, strips guest `Strict-Transport-Security`, enforces same-origin CSRF & WebSocket CSWSH checks, streams large responses without heap buffering, and immediately disconnects active WebSocket tunnels when you delete or change a route.

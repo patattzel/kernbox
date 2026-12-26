@@ -8,6 +8,7 @@ import os from "node:os";
 import path from "node:path";
 import { Readable, type Duplex } from "node:stream";
 import type { ReadableStream as NodeWebReadableStream } from "node:stream/web";
+import { fileURLToPath } from "node:url";
 import express from "express";
 import { checkSupport, type GuestSocket } from "unkernel/node";
 import { WebSocket, WebSocketServer } from "ws";
@@ -33,12 +34,14 @@ import {
   verifyDomainAuthCookie,
   verifyDomainHandoffTicket
 } from "./domains.js";
-import { createMcpHandler } from "./mcp.js";
+import { createMcpServer } from "./mcp.js";
+import { McpOAuthService } from "./mcp-oauth.js";
 import { buildOpenApiSpec } from "./openapi.js";
 import { SafeWispServer } from "./safe-wisp.js";
 import { SecretVault } from "./secrets.js";
 import { PublicShareStore } from "./shares.js";
 import { isValidSnapshotId } from "./snapshots.js";
+import { buildSshConnectionGuide, parseSshPublicKeys, sanitizeSshPort, setupInstanceSsh } from "./ssh-setup.js";
 import { InstanceStorage, isValidInstanceId } from "./storage.js";
 import { ApiTokenStore, isValidTokenScope } from "./tokens.js";
 import { VmManager } from "./vm-manager.js";
@@ -53,6 +56,7 @@ export interface KernboxServerHandle {
   domains: DomainRouteStore;
   tokens: ApiTokenStore;
   auth: AuthService;
+  mcpOAuth: McpOAuthService;
   vmManager: VmManager;
   wisp: SafeWispServer;
   close: () => Promise<void>;
@@ -60,6 +64,8 @@ export interface KernboxServerHandle {
 
 const WS_TERM_PATH_RE = /^\/ws\/instances\/([a-z0-9-]+)\/terminals\/([a-zA-Z0-9_-]+)$/;
 const WS_DISPLAY_PATH_RE = /^\/ws\/instances\/([a-z0-9-]+)\/display$/;
+const WS_WAYLAND_PATH_RE = /^\/ws\/instances\/([a-z0-9-]+)\/wayland$/;
+const WS_TCP_PATH_RE = /^\/ws\/instances\/([^/]+)\/tcp\/(\d+)$/;
 const WS_WISP_PATH_RE = /^\/ws\/instances\/([a-z0-9-]+)\/wisp$/;
 const WS_PREVIEW_PATH_RE = /^\/preview\/([^/]+)\/(\d+)(\/.*)?$/;
 const WS_PREVIEW_CAP_PATH_RE = /^\/preview-cap\/([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)(\/.*)?$/;
@@ -171,6 +177,15 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
   });
   const tokens = new ApiTokenStore(config.dataDir);
   const auth = new AuthService(config, tokens);
+  const mcpOAuth = new McpOAuthService(config);
+  auth.setMcpOAuth(mcpOAuth);
+  if (config.localAuth.enabled) {
+    await auth.localUsers.seedFromEnv({
+      adminUser: config.localAuth.adminUser,
+      adminPassword: config.localAuth.adminPassword,
+      extraUsers: config.localAuth.extraUsers
+    });
+  }
   const distros = new DistroManager(config);
   const wisp = new SafeWispServer({
     allowPrivateNetwork: config.allowPrivateNetwork,
@@ -236,6 +251,26 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       }
     }
     activeProxySocketsByInstance.delete(instKey);
+  };
+  vmManager.setOnInstanceHibernated((userId, instanceId) => {
+    disconnectInstanceProxies(userId, instanceId);
+  });
+
+  // Per-instance sliding-window rate limiter for unauthenticated public Wake-on-Request triggers
+  const publicWakeWindow = new Map<string, number[]>();
+  const checkPublicWakeRateLimit = (instanceId: string): boolean => {
+    const limit = config.publicWakeRateLimitPerMin;
+    if (limit <= 0) return true;
+    const now = Date.now();
+    const cutoff = now - 60_000;
+    const hits = (publicWakeWindow.get(instanceId) || []).filter((ts) => ts > cutoff);
+    if (hits.length >= limit) {
+      publicWakeWindow.set(instanceId, hits);
+      return false;
+    }
+    hits.push(now);
+    publicWakeWindow.set(instanceId, hits);
+    return true;
   };
 
   // Single-use short-lived tickets for primary -> custom-domain auth handoff (jti -> expiresAtMs)
@@ -457,19 +492,32 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     res.setHeader("X-Content-Type-Options", "nosniff");
     res.setHeader("X-Frame-Options", "SAMEORIGIN");
     res.setHeader("Referrer-Policy", "same-origin");
-    // Enable SharedArrayBuffer in modern browsers for local Browser-Compute VMs (exempt sandboxed previews/shares)
+    // Enable SharedArrayBuffer in modern browsers for local Browser-Compute VMs
+    // (exempt sandboxed previews/shares and cross-origin OAuth/MCP discovery endpoints)
     const isSandboxedProxy =
       req.path.startsWith("/preview/") || req.path.startsWith("/preview-cap/") || req.path.startsWith("/share/");
-    if (!isSandboxedProxy) {
+    const isCrossOriginOAuthOrMcp =
+      req.path.startsWith("/.well-known/") ||
+      req.path === "/oauth/register" ||
+      req.path === "/oauth/token" ||
+      req.path === "/oauth/revoke" ||
+      req.path === "/mcp";
+    if (!isSandboxedProxy && !isCrossOriginOAuthOrMcp) {
       res.setHeader("Cross-Origin-Opener-Policy", "same-origin");
       res.setHeader("Cross-Origin-Embedder-Policy", "require-corp");
       res.setHeader("Cross-Origin-Resource-Policy", "same-origin");
     }
     // Enforce Origin check on cookie-authenticated state-changing requests
-    // (exempt capability-authenticated /share/ & /preview-cap/ proxies and explicit Bearer-token requests)
+    // (exempt capability-authenticated /share/ & /preview-cap/ proxies, Bearer-token requests,
+    //  stateless OAuth client endpoints, and cookie-less /mcp discovery calls)
     const hasBearer = typeof req.headers.authorization === "string" && req.headers.authorization.startsWith("Bearer ");
+    const isStatelessOAuthEndpoint =
+      req.path === "/oauth/register" || req.path === "/oauth/token" || req.path === "/oauth/revoke";
+    const isCookieLessMcp = req.path === "/mcp" && !req.headers.cookie;
     if (
       !hasBearer &&
+      !isStatelessOAuthEndpoint &&
+      !isCookieLessMcp &&
       !req.path.startsWith("/share/") &&
       !req.path.startsWith("/preview-cap/") &&
       req.method !== "GET" &&
@@ -484,6 +532,10 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     }
     next();
   });
+
+  // OAuth 2.1 Authorization Server + RFC 9728 Protected Resource Metadata + RFC 7591 DCR for MCP clients
+  // Mounted strictly AFTER the Top-Level Host Router so custom/alias domains can never reach /oauth/* or /.well-known/*.
+  app.use(mcpOAuth.createRouter(auth));
 
   // Serve unkernel browser wasm/gl runtime assets with Brotli/Gzip + version-pinned immutable caching
   const unkernelVersion = getInstalledUnkernelVersion();
@@ -504,7 +556,35 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     res.json(buildOpenApiSpec(origin));
   });
 
-  // Streamable HTTP Model Context Protocol (MCP 2025-03-26) server for AI agents
+  // Standalone zero-dependency SSH-over-WebSocket CLI helper (unauthenticated download)
+  app.get("/cli/kernbox-ssh", (_req, res) => {
+    const serverDir = path.dirname(fileURLToPath(import.meta.url));
+    const candidates = [
+      path.resolve(serverDir, "../../bin/kernbox-ssh.mjs"),
+      path.resolve(process.cwd(), "bin/kernbox-ssh.mjs")
+    ];
+    const cliPath = candidates.find((p) => fs.existsSync(p));
+    if (!cliPath) {
+      res.status(404).type("text/plain").send("kernbox-ssh CLI script not found\n");
+      return;
+    }
+    res.setHeader("Content-Type", "text/plain; charset=utf-8");
+    res.setHeader("Content-Disposition", 'inline; filename="kernbox-ssh"');
+    res.setHeader("Cache-Control", "public, max-age=300");
+    res.sendFile(cliPath);
+  });
+
+  // Streamable HTTP Model Context Protocol (MCP 2026-07-28 .. 2025-03-26) server for AI agents
+  const mcpServer = createMcpServer({
+    vmManager,
+    storage,
+    shares,
+    domains,
+    config,
+    appOrigin: config.appOrigin,
+    onDomainRemoved: disconnectDomainProxies
+  });
+
   const setMcpCorsHeaders = (res: express.Response) => {
     // Allow cross-origin Bearer-token MCP clients without `Access-Control-Allow-Credentials`,
     // so browser cookies are never exposed cross-origin.
@@ -514,7 +594,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       "Access-Control-Allow-Headers",
       "Authorization, Content-Type, Accept, Mcp-Session-Id, MCP-Protocol-Version"
     );
-    res.setHeader("Access-Control-Expose-Headers", "Mcp-Session-Id, Allow");
+    res.setHeader("Access-Control-Expose-Headers", "Mcp-Session-Id, MCP-Protocol-Version, Allow");
     res.setHeader("Cross-Origin-Resource-Policy", "cross-origin");
   };
 
@@ -529,12 +609,14 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     setMcpCorsHeaders(res);
     res.setHeader("Allow", "POST, DELETE, OPTIONS");
     res.status(405).json({
-      error: "Method Not Allowed: Kernbox MCP uses stateless Streamable HTTP POST /mcp"
+      error: "Method Not Allowed: Kernbox MCP uses Streamable HTTP POST /mcp"
     });
   });
 
-  app.delete("/mcp", (_req, res) => {
+  app.delete("/mcp", (req, res) => {
     setMcpCorsHeaders(res);
+    const sid = typeof req.headers["mcp-session-id"] === "string" ? req.headers["mcp-session-id"] : undefined;
+    mcpServer.deleteSession(sid);
     res.status(204).end();
   });
 
@@ -544,17 +626,9 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       setMcpCorsHeaders(res);
       next();
     },
-    auth.requireAuth,
+    auth.requireMcpAuth,
     express.json({ limit: "2mb" }),
-    createMcpHandler({
-      vmManager,
-      storage,
-      shares,
-      domains,
-      config,
-      appOrigin: config.appOrigin,
-      onDomainRemoved: disconnectDomainProxies
-    })
+    mcpServer.handlePost
   );
 
   // Primary-origin -> Custom-domain authenticated handoff (issues single-use 60s ticket)
@@ -661,6 +735,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     res.json({
       user: req.user,
       unkernelVersion,
+      wlandVersion: vmManager.getWlandVersion(),
       limits: {
         maxInstancesPerUser: config.maxInstancesPerUser,
         maxRunningPerUser: config.maxRunningPerUser,
@@ -673,8 +748,12 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         defaultDiskGiB: config.defaultDiskGiB,
         maxDiskGiB: config.maxDiskGiB,
         idleTimeoutMinutes: Math.round(config.idleTimeoutMs / 60_000),
+        defaultAutoHibernate: config.defaultAutoHibernate,
+        wakeTimeoutMs: config.wakeTimeoutMs,
+        localAuthEnabled: config.localAuth.enabled,
         maxSnapshotsPerInstance: config.maxSnapshotsPerInstance,
         maxTemplatesPerUser: config.maxTemplatesPerUser,
+        maxOciImportMiB: Math.round(config.maxOciImportBytes / (1024 * 1024)),
         maxDomainsPerUser: config.maxDomainsPerUser,
         previewWildcardDomain: config.previewWildcardDomain,
         cloudronAliasDomains: config.cloudronAliasDomains,
@@ -748,6 +827,10 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         req.body?.desktopSize === "800x600" || req.body?.desktopSize === "1024x640" || req.body?.desktopSize === "1280x720"
           ? req.body.desktopSize
           : undefined;
+      const desktopBackend =
+        req.body?.desktopBackend === "wayland" || req.body?.desktopBackend === "fbdev"
+          ? req.body.desktopBackend
+          : undefined;
       const keepAlive = req.body?.keepAlive === true;
       const egressPolicy =
         req.body?.egressPolicy && typeof req.body.egressPolicy === "object" ? req.body.egressPolicy : undefined;
@@ -767,8 +850,68 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
           diskSizeGiB,
           desktop,
           desktopSize,
+          desktopBackend,
           keepAlive,
           egressPolicy
+        }
+      );
+      res.status(202).json({ job });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
+  // Import any linux/arm64 OCI/Docker image into a reusable Kernbox template (zero Docker daemon, Cloudron-safe)
+  api.post("/templates/import-oci", auth.requireScope("full"), async (req: AuthenticatedRequest, res) => {
+    try {
+      const image = typeof req.body?.image === "string" ? req.body.image.trim() : "";
+      if (!image) {
+        res.status(400).json({ error: "image is required (e.g. python:3.12-alpine, node:22-slim, ghcr.io/org/app:tag)" });
+        return;
+      }
+      const name = typeof req.body?.name === "string" ? req.body.name : undefined;
+      const description = typeof req.body?.description === "string" ? req.body.description : undefined;
+      const shared = req.body?.shared === true;
+      const startupCommand = typeof req.body?.startupCommand === "string" ? req.body.startupCommand : undefined;
+      const memoryMiB = typeof req.body?.memoryMiB === "number" ? req.body.memoryMiB : undefined;
+      const cpus = typeof req.body?.cpus === "number" ? req.body.cpus : undefined;
+      const diskSizeGiB = typeof req.body?.diskSizeGiB === "number" ? req.body.diskSizeGiB : undefined;
+      const desktop = req.body?.desktop === true;
+      const desktopSize =
+        req.body?.desktopSize === "800x600" || req.body?.desktopSize === "1024x640" || req.body?.desktopSize === "1280x720"
+          ? req.body.desktopSize
+          : undefined;
+      const desktopBackend =
+        req.body?.desktopBackend === "wayland" || req.body?.desktopBackend === "fbdev"
+          ? req.body.desktopBackend
+          : undefined;
+      const keepAlive = req.body?.keepAlive === true;
+      const egressPolicy =
+        req.body?.egressPolicy && typeof req.body.egressPolicy === "object" ? req.body.egressPolicy : undefined;
+      const username = typeof req.body?.username === "string" ? req.body.username : undefined;
+      const password = typeof req.body?.password === "string" ? req.body.password : undefined;
+      const authCreds = username || password ? { username, password } : undefined;
+      const allowInsecureHttp = req.body?.allowInsecureHttp === true && config.allowPrivateNetwork;
+
+      const job = await vmManager.startOciTemplateImport(
+        req.user!.id,
+        req.user!.name || req.user!.username || req.user!.id,
+        {
+          image,
+          name,
+          description,
+          shared,
+          startupCommand,
+          memoryMiB,
+          cpus,
+          diskSizeGiB,
+          desktop,
+          desktopSize,
+          desktopBackend,
+          keepAlive,
+          egressPolicy,
+          auth: authCreds,
+          allowInsecureHttp
         }
       );
       res.status(202).json({ job });
@@ -807,6 +950,10 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
           desktopSize:
             req.body?.desktopSize === "800x600" || req.body?.desktopSize === "1024x640" || req.body?.desktopSize === "1280x720"
               ? req.body.desktopSize
+              : undefined,
+          desktopBackend:
+            req.body?.desktopBackend === "wayland" || req.body?.desktopBackend === "fbdev"
+              ? req.body.desktopBackend
               : undefined,
           keepAlive: typeof req.body?.keepAlive === "boolean" ? req.body.keepAlive : undefined,
           egressPolicy:
@@ -1059,6 +1206,10 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         req.body?.desktopSize === "800x600" || req.body?.desktopSize === "1024x640" || req.body?.desktopSize === "1280x720"
           ? req.body.desktopSize
           : undefined;
+      const desktopBackend =
+        req.body?.desktopBackend === "wayland" || req.body?.desktopBackend === "fbdev"
+          ? req.body.desktopBackend
+          : undefined;
       const browserGpu = typeof req.body?.browserGpu === "boolean" ? req.body.browserGpu : undefined;
       const browserAudio = typeof req.body?.browserAudio === "boolean" ? req.body.browserAudio : undefined;
       const browserCamera = typeof req.body?.browserCamera === "boolean" ? req.body.browserCamera : undefined;
@@ -1080,6 +1231,12 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
           : undefined;
       const allowGuestShare = typeof req.body?.allowGuestShare === "boolean" ? req.body.allowGuestShare : undefined;
       const keepAlive = typeof req.body?.keepAlive === "boolean" ? req.body.keepAlive : undefined;
+      const autoHibernate = typeof req.body?.autoHibernate === "boolean" ? req.body.autoHibernate : undefined;
+      const idleTimeoutMinutes =
+        typeof req.body?.idleTimeoutMinutes === "number" && Number.isFinite(req.body.idleTimeoutMinutes)
+          ? req.body.idleTimeoutMinutes
+          : undefined;
+      const wakeOnRequest = typeof req.body?.wakeOnRequest === "boolean" ? req.body.wakeOnRequest : undefined;
       const autoStartOnBoot = req.body?.autoStartOnBoot === true;
       const startupCommand = typeof req.body?.startupCommand === "string" ? req.body.startupCommand : undefined;
       const tailscale = req.body?.tailscale && typeof req.body.tailscale === "object" ? req.body.tailscale : undefined;
@@ -1096,6 +1253,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         computeMode,
         desktop,
         desktopSize,
+        desktopBackend,
         browserGpu,
         browserAudio,
         browserCamera,
@@ -1111,6 +1269,9 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         sharedMount,
         allowGuestShare,
         keepAlive,
+        autoHibernate,
+        idleTimeoutMinutes,
+        wakeOnRequest,
         autoStartOnBoot,
         startupCommand,
         tailscale,
@@ -1327,6 +1488,10 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
           req.body?.desktopSize === "800x600" || req.body?.desktopSize === "1024x640" || req.body?.desktopSize === "1280x720"
             ? req.body.desktopSize
             : undefined,
+        desktopBackend:
+          req.body?.desktopBackend === "wayland" || req.body?.desktopBackend === "fbdev"
+            ? req.body.desktopBackend
+            : undefined,
         browserGpu: typeof req.body?.browserGpu === "boolean" ? req.body.browserGpu : undefined,
         browserAudio: typeof req.body?.browserAudio === "boolean" ? req.body.browserAudio : undefined,
         browserCamera: typeof req.body?.browserCamera === "boolean" ? req.body.browserCamera : undefined,
@@ -1347,6 +1512,14 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
             : undefined,
         allowGuestShare: typeof req.body?.allowGuestShare === "boolean" ? req.body.allowGuestShare : undefined,
         keepAlive: typeof req.body?.keepAlive === "boolean" ? req.body.keepAlive : undefined,
+        autoHibernate: typeof req.body?.autoHibernate === "boolean" ? req.body.autoHibernate : undefined,
+        idleTimeoutMinutes:
+          req.body?.idleTimeoutMinutes === null
+            ? null
+            : typeof req.body?.idleTimeoutMinutes === "number" && Number.isFinite(req.body.idleTimeoutMinutes)
+              ? req.body.idleTimeoutMinutes
+              : undefined,
+        wakeOnRequest: typeof req.body?.wakeOnRequest === "boolean" ? req.body.wakeOnRequest : undefined,
         autoStartOnBoot: typeof req.body?.autoStartOnBoot === "boolean" ? req.body.autoStartOnBoot : undefined,
         startupCommand: typeof req.body?.startupCommand === "string" ? req.body.startupCommand : undefined,
         tailscale: req.body?.tailscale && typeof req.body.tailscale === "object" ? req.body.tailscale : undefined,
@@ -1357,6 +1530,74 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         clearNetBirdSetupKey: req.body?.clearNetBirdSetupKey === true
       });
       res.json({ instance });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
+  // SSH-over-WebSocket (VS Code / Cursor Remote-SSH) connection guide & one-click sshd setup
+  api.get("/instances/:id/ssh/info", auth.requireScope("read"), async (req: AuthenticatedRequest, res) => {
+    try {
+      const ref = paramStr(req.params.id);
+      const meta = await storage.resolveInstanceMeta(req.user!.id, ref);
+      if (!meta) {
+        res.status(404).json({ error: "Instance not found" });
+        return;
+      }
+      const port = sanitizeSshPort(req.query.port);
+      const username = req.query.username === "root" ? "root" : "user";
+      const origin = req.headers.host ? `${req.protocol}://${req.headers.host}` : config.appOrigin;
+      const guide = buildSshConnectionGuide({
+        appOrigin: origin,
+        instanceName: meta.name,
+        instanceId: meta.id,
+        port,
+        username
+      });
+      const ports = vmManager.getRunningVm(req.user!.id, meta.id)
+        ? await vmManager.listListeningPorts(req.user!.id, meta.id, { fresh: true }).catch(() => [])
+        : [];
+      res.json({
+        instanceId: meta.id,
+        instanceName: meta.name,
+        port,
+        username,
+        sshdListening: ports.includes(port),
+        ...guide
+      });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.post("/instances/:id/ssh/setup", auth.requireScope("exec"), async (req: AuthenticatedRequest, res) => {
+    try {
+      const ref = paramStr(req.params.id);
+      const meta = await storage.resolveInstanceMeta(req.user!.id, ref);
+      if (!meta) {
+        res.status(404).json({ error: "Instance not found" });
+        return;
+      }
+      const rawKeys = req.body?.publicKeys ?? req.body?.publicKey ?? "";
+      const publicKeys = parseSshPublicKeys(rawKeys);
+      const port = sanitizeSshPort(req.body?.port);
+      const username = req.body?.username === "root" ? "root" : "user";
+      const allowRoot = req.body?.allowRoot === true || username === "root";
+      const installVsCodeDeps = req.body?.installVsCodeDeps !== false;
+      const persistOnBoot = req.body?.persistOnBoot !== false;
+      const autoStart = req.body?.autoStart !== false;
+      const origin = req.headers.host ? `${req.protocol}://${req.headers.host}` : config.appOrigin;
+
+      const result = await setupInstanceSsh(vmManager, req.user!.id, meta.id, origin, {
+        publicKeys,
+        port,
+        username,
+        allowRoot,
+        installVsCodeDeps,
+        persistOnBoot,
+        autoStart
+      });
+      res.json(result);
     } catch (err) {
       res.status(statusForError(err)).json({ error: errorMessage(err) });
     }
@@ -1481,7 +1722,40 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       return;
     }
     try {
-      const instance = await vmManager.startInstance(req.user!.id, id);
+      const cold = req.body?.cold === true;
+      const instance = await vmManager.startInstance(req.user!.id, id, { cold });
+      res.json({ instance });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.post("/instances/:id/hibernate", auth.requireScope("exec"), async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    if (!isValidInstanceId(id)) {
+      res.status(400).json({ error: "Invalid instance ID" });
+      return;
+    }
+    try {
+      const instance = await vmManager.hibernateInstance(req.user!.id, id);
+      res.json({ instance });
+    } catch (err) {
+      res.status(statusForError(err)).json({ error: errorMessage(err) });
+    }
+  });
+
+  api.post("/instances/:id/wake", auth.requireScope("exec"), async (req: AuthenticatedRequest, res) => {
+    const id = paramStr(req.params.id);
+    if (!isValidInstanceId(id)) {
+      res.status(400).json({ error: "Invalid instance ID" });
+      return;
+    }
+    try {
+      const waitForPort =
+        typeof req.body?.waitForPort === "number" && Number.isInteger(req.body.waitForPort)
+          ? req.body.waitForPort
+          : undefined;
+      const instance = await vmManager.wakeInstance(req.user!.id, id, { waitForPort });
       res.json({ instance });
     } catch (err) {
       res.status(statusForError(err)).json({ error: errorMessage(err) });
@@ -2564,6 +2838,18 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         return;
       }
 
+      if (!vmManager.getRunningVm(opts.userId, opts.meta.id) && (await vmManager.isHibernated(opts.userId, opts.meta.id))) {
+        if (!opts.isPrivate && !checkPublicWakeRateLimit(opts.meta.id)) {
+          res.setHeader("Retry-After", "60");
+          res.status(429).send("Too many wake requests for this instance. Please try again shortly.");
+          return;
+        }
+        await vmManager.ensureRunning(opts.userId, opts.meta.id, {
+          waitForPort: opts.port,
+          requireWakeOnRequest: true
+        });
+      }
+
       const guestRes = await vmManager.fetchFromGuest(opts.userId, opts.meta.id, opts.port, subPath, {
         method,
         headers: forwardHeaders,
@@ -2708,6 +2994,12 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       if (!bodyResult.ok) {
         res.status(413).send("Request body too large");
         return;
+      }
+      if (!vmManager.getRunningVm(userId, meta.id) && (await vmManager.isHibernated(userId, meta.id))) {
+        await vmManager.ensureRunning(userId, meta.id, {
+          waitForPort: port,
+          requireWakeOnRequest: true
+        });
       }
       const guestRes = await vmManager.fetchFromGuest(userId, meta.id, port, subPath, {
         method,
@@ -2935,6 +3227,17 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         res.status(413).send("Request body too large");
         return;
       }
+      if (!vmManager.getRunningVm(share.userId, share.instanceId) && (await vmManager.isHibernated(share.userId, share.instanceId))) {
+        if (!checkPublicWakeRateLimit(share.instanceId)) {
+          res.setHeader("Retry-After", "60");
+          res.status(429).send("Too many wake requests for this shared app. Please try again shortly.");
+          return;
+        }
+        await vmManager.ensureRunning(share.userId, share.instanceId, {
+          waitForPort: share.port,
+          requireWakeOnRequest: true
+        });
+      }
       const guestRes = await vmManager.fetchFromGuest(share.userId, share.instanceId, share.port, subPath, {
         method,
         headers: forwardHeaders,
@@ -3024,9 +3327,13 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     app.get("/{*splat}", (req, res, next) => {
       if (
         req.path.startsWith("/api/") ||
+        req.path.startsWith("/cli/") ||
         req.path.startsWith("/auth/") ||
+        req.path.startsWith("/oauth/") ||
+        req.path.startsWith("/.well-known/") ||
         req.path.startsWith("/ws/") ||
         req.path.startsWith("/preview/") ||
+        req.path.startsWith("/preview-cap/") ||
         req.path.startsWith("/share/") ||
         req.path === "/mcp"
       ) {
@@ -3041,7 +3348,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
   const wss = new WebSocketServer({
     noServer: true,
     perMessageDeflate: false,
-    maxPayload: 1024 * 1024
+    maxPayload: 4 * 1024 * 1024
   });
 
   server.on("upgrade", async (req, socket, head) => {
@@ -3058,6 +3365,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         targetPath: string;
         shareToken?: string;
         domainHostname?: string;
+        isPublic?: boolean;
         hostHeader?: string;
         rewriteOriginForHostname?: string;
         isHttpsOrigin?: boolean;
@@ -3073,6 +3381,23 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
           socket.write("HTTP/1.1 503 Service Unavailable\r\n\r\n");
           socket.destroy();
           return;
+        }
+        if (!vmManager.getRunningVm(opts.userId, opts.instanceId) && (await vmManager.isHibernated(opts.userId, opts.instanceId))) {
+          if ((opts.isPublic || Boolean(opts.shareToken)) && !checkPublicWakeRateLimit(opts.instanceId)) {
+            socket.write("HTTP/1.1 429 Too Many Requests\r\nRetry-After: 60\r\n\r\n");
+            socket.destroy();
+            return;
+          }
+          try {
+            await vmManager.ensureRunning(opts.userId, opts.instanceId, {
+              waitForPort: opts.port,
+              requireWakeOnRequest: true
+            });
+          } catch {
+            socket.write("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+            socket.destroy();
+            return;
+          }
         }
         let guestSock;
         try {
@@ -3236,6 +3561,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
           port: target.port,
           targetPath,
           domainHostname: hostname,
+          isPublic: target.access === "public",
           hostHeader: target.preserveHost ? hostname : undefined,
           rewriteOriginForHostname: target.preserveHost ? undefined : hostname,
           isHttpsOrigin: isHttpsPrimary,
@@ -3352,10 +3678,185 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         return;
       }
 
+      // 0d. Authenticated raw TCP-over-WebSocket tunnel (/ws/instances/:idOrName/tcp/:port)
+      // Used by `kernbox-ssh proxy` (VS Code / Cursor Remote-SSH) and `kernbox-ssh forward`.
+      const tcpWsMatch = WS_TCP_PATH_RE.exec(url.pathname);
+      if (tcpWsMatch) {
+        const authCtx = await auth.authenticateRequestContext(req);
+        if (!authCtx) {
+          socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+        if (authCtx.authKind === "session") {
+          const origin = req.headers.origin;
+          if (origin && !isAllowedOrigin(origin, req.headers.host, config.appOrigin)) {
+            socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+            socket.destroy();
+            return;
+          }
+        } else if (authCtx.tokenScope !== "exec" && authCtx.tokenScope !== "full") {
+          socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+
+        const rawId = decodeURIComponent(tcpWsMatch[1]);
+        const port = Number.parseInt(tcpWsMatch[2], 10);
+        if (!rawId || !Number.isInteger(port) || port < 1 || port > 65535) {
+          socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+
+        let meta;
+        try {
+          meta = await storage.resolveInstanceMeta(authCtx.user.id, rawId);
+        } catch {
+          socket.write("HTTP/1.1 409 Conflict\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+        if (!meta) {
+          socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+        if (meta.computeMode === "browser") {
+          socket.write("HTTP/1.1 409 Conflict\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+
+        const instKey = `${authCtx.user.id}:${meta.id}`;
+        const existingSet = activeProxySocketsByInstance.get(instKey);
+        if (existingSet && existingSet.size >= MAX_WS_PROXIES_PER_INSTANCE) {
+          socket.write("HTTP/1.1 503 Service Unavailable\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+
+        const autoStart = url.searchParams.get("autoStart") === "1" || url.searchParams.get("autoStart") === "true";
+        if (!vmManager.getRunningVm(authCtx.user.id, meta.id)) {
+          const hibernated = await vmManager.isHibernated(authCtx.user.id, meta.id);
+          if (autoStart || hibernated) {
+            try {
+              await vmManager.ensureRunning(authCtx.user.id, meta.id, {
+                allowColdBoot: autoStart,
+                waitForPort: port,
+                requireWakeOnRequest: false
+              });
+            } catch {
+              socket.write("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+              socket.destroy();
+              return;
+            }
+          } else {
+            socket.write("HTTP/1.1 409 Conflict\r\n\r\n");
+            socket.destroy();
+            return;
+          }
+        }
+
+        let guestSock: GuestSocket;
+        try {
+          guestSock = await vmManager.connectToGuestPort(authCtx.user.id, meta.id, port);
+        } catch {
+          socket.write("HTTP/1.1 502 Bad Gateway\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          const instSet = activeProxySocketsByInstance.get(instKey) || new Set<() => void>();
+          activeProxySocketsByInstance.set(instKey, instSet);
+
+          let closed = false;
+          let lastTouchMs = 0;
+          const writer = guestSock.writable.getWriter();
+          const reader = guestSock.readable.getReader();
+          let writeChain = Promise.resolve();
+
+          const touch = () => {
+            const now = Date.now();
+            if (now - lastTouchMs >= 10_000) {
+              lastTouchMs = now;
+              vmManager.touchActivity(authCtx.user.id, meta.id);
+            }
+          };
+
+          const teardown = () => {
+            if (closed) return;
+            closed = true;
+            instSet.delete(teardown);
+            if (instSet.size === 0) activeProxySocketsByInstance.delete(instKey);
+            try {
+              reader.cancel().catch(() => {});
+            } catch {
+              // ignore
+            }
+            try {
+              writer.abort().catch(() => {});
+            } catch {
+              // ignore
+            }
+            void guestSock.close().catch(() => {});
+            if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
+              try {
+                ws.close(1000, "Tunnel closed");
+              } catch {
+                // ignore
+              }
+            }
+          };
+
+          instSet.add(teardown);
+          touch();
+
+          ws.on("message", (data) => {
+            if (closed) return;
+            touch();
+            const buf = Buffer.isBuffer(data)
+              ? data
+              : Array.isArray(data)
+                ? Buffer.concat(data)
+                : Buffer.from(data as ArrayBuffer);
+            if (buf.byteLength === 0) return;
+            const copy = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+            writeChain = writeChain.then(() => writer.write(copy)).catch(() => teardown());
+          });
+
+          ws.on("close", () => teardown());
+          ws.on("error", () => teardown());
+
+          void (async () => {
+            try {
+              while (!closed) {
+                const { done, value } = await reader.read();
+                if (done) break;
+                if (!value || value.byteLength === 0) continue;
+                touch();
+                if (ws.readyState === WebSocket.OPEN) {
+                  ws.send(Buffer.from(value.buffer, value.byteOffset, value.byteLength), { binary: true });
+                } else {
+                  break;
+                }
+              }
+            } catch {
+              // guest socket closed
+            } finally {
+              teardown();
+            }
+          })();
+        });
+        return;
+      }
+
       const termMatch = WS_TERM_PATH_RE.exec(url.pathname);
       const displayMatch = !termMatch ? WS_DISPLAY_PATH_RE.exec(url.pathname) : null;
-      const wispMatch = !termMatch && !displayMatch ? WS_WISP_PATH_RE.exec(url.pathname) : null;
-      if (!termMatch && !displayMatch && !wispMatch) {
+      const waylandMatch = !termMatch && !displayMatch ? WS_WAYLAND_PATH_RE.exec(url.pathname) : null;
+      const wispMatch = !termMatch && !displayMatch && !waylandMatch ? WS_WISP_PATH_RE.exec(url.pathname) : null;
+      if (!termMatch && !displayMatch && !waylandMatch && !wispMatch) {
         socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
         socket.destroy();
         return;
@@ -3376,7 +3877,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
         return;
       }
 
-      const instanceId = (termMatch || displayMatch || wispMatch)![1];
+      const instanceId = (termMatch || displayMatch || waylandMatch || wispMatch)![1];
       if (!isValidInstanceId(instanceId)) {
         socket.write("HTTP/1.1 400 Bad Request\r\n\r\n");
         socket.destroy();
@@ -3387,6 +3888,23 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       if (!meta) {
         socket.write("HTTP/1.1 404 Not Found\r\n\r\n");
         socket.destroy();
+        return;
+      }
+
+      // 0e. Authenticated Wayland compositor bridge (wlandr vsock:1023 + /dev/kwshm)
+      if (waylandMatch) {
+        if (!meta.desktop || meta.desktopBackend !== "wayland") {
+          socket.write("HTTP/1.1 409 Conflict\r\n\r\n");
+          socket.destroy();
+          return;
+        }
+        wss.handleUpgrade(req, socket, head, (ws) => {
+          void vmManager.attachWaylandBridge(user.id, instanceId, ws).catch((err) => {
+            if (ws.readyState === WebSocket.OPEN) {
+              ws.close(1011, errorMessage(err).slice(0, 120));
+            }
+          });
+        });
         return;
       }
 
@@ -3438,6 +3956,9 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
 
       // 2. Native /dev/fb0 framebuffer streaming + /dev/input evdev forwarding for Server-Compute VMs
       if (displayMatch) {
+        if (!vmManager.getRunningVm(user.id, instanceId) && (await vmManager.isHibernated(user.id, instanceId))) {
+          void vmManager.ensureRunning(user.id, instanceId, { requireWakeOnRequest: false }).catch(() => {});
+        }
         wss.handleUpgrade(req, socket, head, (ws) => {
           const prevFrameState: { width: number; height: number; pixels: Uint8Array | null } = {
             width: 0,
@@ -3732,7 +4253,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
     });
   };
 
-  return { server, port: actualPort, config, storage, secrets, shares, domains, tokens, auth, vmManager, wisp, close };
+  return { server, port: actualPort, config, storage, secrets, shares, domains, tokens, auth, mcpOAuth, vmManager, wisp, close };
 }
 
 /**
@@ -4022,7 +4543,7 @@ if (isDirectRun) {
   createKernboxServer()
     .then((handle) => {
       console.log(
-        `[kernbox] listening on http://${handle.config.host}:${handle.port} (data=${handle.config.dataDir}, oidc=${handle.auth.isOidcEnabled}, devAuth=${handle.auth.isDevAuthEnabled})`
+        `[kernbox] listening on http://${handle.config.host}:${handle.port} (data=${handle.config.dataDir}, oidc=${handle.auth.isOidcEnabled}, localAuth=${handle.auth.isLocalAuthEnabled}, devAuth=${handle.auth.isDevAuthEnabled})`
       );
       const shutdown = async (sig: string) => {
         console.log(`[kernbox] received ${sig}, syncing & shutting down VMs cleanly...`);

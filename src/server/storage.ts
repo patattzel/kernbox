@@ -6,6 +6,7 @@ import path from "node:path";
 import { promisify } from "node:util";
 import type {
   ComputeMode,
+  DesktopBackend,
   DesktopSizePreset,
   DistroId,
   InstanceEgressPolicy,
@@ -42,6 +43,10 @@ export function sanitizeSwapMode(input: unknown, fallback: SwapMode = "off"): Sw
 export function sanitizeDesktopSize(input: unknown): DesktopSizePreset {
   if (input === "800x600" || input === "1024x640" || input === "1280x720") return input;
   return "1024x640";
+}
+
+export function sanitizeDesktopBackend(input: unknown): DesktopBackend {
+  return input === "wayland" ? "wayland" : "fbdev";
 }
 
 export function parseDesktopSize(preset: DesktopSizePreset): { width: number; height: number } {
@@ -96,6 +101,7 @@ export interface InstancePaths {
   dir: string;
   metaPath: string;
   dataImgPath: string;
+  customDistroPath: string;
   workDir: string;
 }
 
@@ -134,6 +140,7 @@ export class InstanceStorage {
       dir,
       metaPath: path.join(dir, "meta.json"),
       dataImgPath: path.join(dir, "kwdata.img"),
+      customDistroPath: path.join(dir, "distro.ext4"),
       workDir: path.join(dir, "work")
     };
   }
@@ -193,6 +200,11 @@ export class InstanceStorage {
             computeMode: sanitizeComputeMode(parsed.computeMode),
             desktop: Boolean(parsed.desktop),
             desktopSize: sanitizeDesktopSize(parsed.desktopSize),
+            desktopBackend: sanitizeDesktopBackend(parsed.desktopBackend),
+            ...(typeof parsed.ociImage === "string" && parsed.ociImage.trim() ? { ociImage: parsed.ociImage.trim() } : {}),
+            ...(typeof parsed.ociDigest === "string" && parsed.ociDigest.trim() ? { ociDigest: parsed.ociDigest.trim() } : {}),
+            ...(Array.isArray(parsed.ociPorts) ? { ociPorts: parsed.ociPorts.filter((p): p is number => typeof p === "number" && Number.isInteger(p) && p >= 1 && p <= 65535) } : {}),
+            ...(typeof parsed.customDistroFile === "string" && parsed.customDistroFile === "distro.ext4" ? { customDistroFile: "distro.ext4" } : {}),
             browserGpu: parsed.browserGpu !== undefined ? Boolean(parsed.browserGpu) : parsed.distro === "debian",
             browserAudio: parsed.browserAudio !== undefined ? Boolean(parsed.browserAudio) : Boolean(parsed.desktop),
             browserCamera: Boolean(parsed.browserCamera),
@@ -207,6 +219,12 @@ export class InstanceStorage {
             allowGuestShare: Boolean(parsed.allowGuestShare),
             keepAlive: Boolean(parsed.keepAlive),
             autoStartOnBoot: Boolean(parsed.autoStartOnBoot),
+            autoHibernate: Boolean(parsed.autoHibernate),
+            idleTimeoutMinutes:
+              typeof parsed.idleTimeoutMinutes === "number" && Number.isFinite(parsed.idleTimeoutMinutes) && parsed.idleTimeoutMinutes >= 0
+                ? Math.min(1440, Math.floor(parsed.idleTimeoutMinutes))
+                : null,
+            wakeOnRequest: parsed.wakeOnRequest !== undefined ? Boolean(parsed.wakeOnRequest) : true,
             startupCommand: typeof parsed.startupCommand === "string" ? parsed.startupCommand : "",
             tailscale: sanitizeTailscaleConfig(parsed.tailscale),
             netbird: sanitizeNetBirdConfig(parsed.netbird)
@@ -232,6 +250,11 @@ export class InstanceStorage {
         computeMode: sanitizeComputeMode(parsed.computeMode),
         desktop: Boolean(parsed.desktop),
         desktopSize: sanitizeDesktopSize(parsed.desktopSize),
+        desktopBackend: sanitizeDesktopBackend(parsed.desktopBackend),
+        ...(typeof parsed.ociImage === "string" && parsed.ociImage.trim() ? { ociImage: parsed.ociImage.trim() } : {}),
+        ...(typeof parsed.ociDigest === "string" && parsed.ociDigest.trim() ? { ociDigest: parsed.ociDigest.trim() } : {}),
+        ...(Array.isArray(parsed.ociPorts) ? { ociPorts: parsed.ociPorts.filter((p): p is number => typeof p === "number" && Number.isInteger(p) && p >= 1 && p <= 65535) } : {}),
+        ...(typeof parsed.customDistroFile === "string" && parsed.customDistroFile === "distro.ext4" ? { customDistroFile: "distro.ext4" } : {}),
         browserGpu: parsed.browserGpu !== undefined ? Boolean(parsed.browserGpu) : parsed.distro === "debian",
         browserAudio: parsed.browserAudio !== undefined ? Boolean(parsed.browserAudio) : Boolean(parsed.desktop),
         browserCamera: Boolean(parsed.browserCamera),
@@ -246,6 +269,12 @@ export class InstanceStorage {
         allowGuestShare: Boolean(parsed.allowGuestShare),
         keepAlive: Boolean(parsed.keepAlive),
         autoStartOnBoot: Boolean(parsed.autoStartOnBoot),
+        autoHibernate: Boolean(parsed.autoHibernate),
+        idleTimeoutMinutes:
+          typeof parsed.idleTimeoutMinutes === "number" && Number.isFinite(parsed.idleTimeoutMinutes) && parsed.idleTimeoutMinutes >= 0
+            ? Math.min(1440, Math.floor(parsed.idleTimeoutMinutes))
+            : null,
+        wakeOnRequest: parsed.wakeOnRequest !== undefined ? Boolean(parsed.wakeOnRequest) : true,
         startupCommand: typeof parsed.startupCommand === "string" ? parsed.startupCommand : "",
         tailscale: sanitizeTailscaleConfig(parsed.tailscale),
         netbird: sanitizeNetBirdConfig(parsed.netbird)
@@ -309,6 +338,11 @@ export class InstanceStorage {
     computeMode?: ComputeMode;
     desktop?: boolean;
     desktopSize?: DesktopSizePreset;
+    desktopBackend?: DesktopBackend;
+    ociImage?: string;
+    ociDigest?: string;
+    ociPorts?: number[];
+    customDistroFile?: string;
     browserGpu?: boolean;
     browserAudio?: boolean;
     browserCamera?: boolean;
@@ -325,6 +359,9 @@ export class InstanceStorage {
     allowGuestShare?: boolean;
     keepAlive?: boolean;
     autoStartOnBoot?: boolean;
+    autoHibernate?: boolean;
+    idleTimeoutMinutes?: number | null;
+    wakeOnRequest?: boolean;
     startupCommand?: string;
     tailscale?: Partial<InstanceTailscaleConfig>;
     netbird?: Partial<InstanceNetBirdConfig>;
@@ -332,6 +369,12 @@ export class InstanceStorage {
     const now = new Date().toISOString();
     const id = generateInstanceId(params.name);
     const desktop = Boolean(params.desktop);
+    const idleTimeoutMinutes =
+      typeof params.idleTimeoutMinutes === "number" &&
+      Number.isFinite(params.idleTimeoutMinutes) &&
+      params.idleTimeoutMinutes >= 0
+        ? Math.min(1440, Math.floor(params.idleTimeoutMinutes))
+        : null;
     const meta: InstanceMeta = {
       id,
       userId: params.userId,
@@ -341,6 +384,11 @@ export class InstanceStorage {
       computeMode: sanitizeComputeMode(params.computeMode),
       desktop,
       desktopSize: sanitizeDesktopSize(params.desktopSize),
+      desktopBackend: sanitizeDesktopBackend(params.desktopBackend),
+      ...(params.ociImage ? { ociImage: params.ociImage } : {}),
+      ...(params.ociDigest ? { ociDigest: params.ociDigest } : {}),
+      ...(params.ociPorts && params.ociPorts.length > 0 ? { ociPorts: params.ociPorts } : {}),
+      ...(params.customDistroFile === "distro.ext4" ? { customDistroFile: "distro.ext4" } : {}),
       browserGpu: params.browserGpu !== undefined ? Boolean(params.browserGpu) : params.distro === "debian",
       browserAudio: params.browserAudio !== undefined ? Boolean(params.browserAudio) : desktop,
       browserCamera: Boolean(params.browserCamera),
@@ -357,6 +405,9 @@ export class InstanceStorage {
       allowGuestShare: Boolean(params.allowGuestShare),
       keepAlive: Boolean(params.keepAlive),
       autoStartOnBoot: Boolean(params.autoStartOnBoot),
+      autoHibernate: Boolean(params.autoHibernate),
+      idleTimeoutMinutes,
+      wakeOnRequest: params.wakeOnRequest !== undefined ? Boolean(params.wakeOnRequest) : true,
       startupCommand: (params.startupCommand ?? "").trim().slice(0, 2000),
       tailscale: sanitizeTailscaleConfig(params.tailscale),
       netbird: sanitizeNetBirdConfig(params.netbird),

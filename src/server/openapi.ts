@@ -3,9 +3,9 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
     openapi: "3.1.0",
     info: {
       title: "Kernbox API",
-      version: "0.18.1",
+      version: "0.20.0",
       description:
-        "Self-hosted Linux playground & code-execution sandbox API powered by unkernel on Cloudron. Authenticate using `Authorization: Bearer kbx_...` Personal Access Tokens. Path parameter `{id}` accepts either the full instance ID (e.g. `devbox-1a2b3c4d`) or a unique instance name (e.g. `devbox`)."
+        "Self-hosted Linux playground & remote dev sandbox API powered by unkernel (Cloudron & Standalone Docker). Includes SSH-over-WebSocket (VS Code/Cursor Remote-SSH), OCI linux/arm64 image import, Wayland (wland) multi-window desktops, Scale-to-Zero Auto-Hibernate, and MCP 2026. Authenticate using `Authorization: Bearer kbx_...` Personal Access Tokens or MCP OAuth 2.1 tokens (`kbo_...` on `/mcp`). Path parameter `{id}` accepts either the full instance ID (e.g. `devbox-1a2b3c4d`) or a unique instance name (e.g. `devbox`)."
     },
     servers: [{ url: serverOrigin }],
     components: {
@@ -14,7 +14,7 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
           type: "http",
           scheme: "bearer",
           bearerFormat: "kbx_...",
-          description: "Personal Access Token created in Kernbox UI (scopes: read, exec, full)."
+          description: "Personal Access Token created in Kernbox UI (scopes: read, exec, full) or OAuth 2.1 token (kbo_... on /mcp)."
         }
       }
     },
@@ -25,6 +25,13 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
           summary: "Health check",
           security: [],
           responses: { "200": { description: "Server health and running VM summary" } }
+        }
+      },
+      "/cli/kernbox-ssh": {
+        get: {
+          summary: "Download standalone zero-dependency kernbox-ssh CLI helper (Node >= 18) for VS Code / Cursor Remote-SSH & TCP port forwarding",
+          security: [],
+          responses: { "200": { description: "Executable Node.js CLI script (text/plain)" } }
         }
       },
       "/api/me": {
@@ -48,7 +55,7 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
       },
       "/api/templates": {
         get: {
-          summary: "List reusable custom VM templates (owned + shared) and recent blueprint builds (scope: read)",
+          summary: "List reusable custom VM templates (owned + shared) and recent blueprint/OCI builds (scope: read)",
           responses: { "200": { description: "Visible templates and build jobs" } }
         }
       },
@@ -98,6 +105,8 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
                     cpus: { type: "integer" },
                     diskSizeGiB: { type: "integer", description: "Sparse ext4 OS overlay disk size in GiB (min 4)" },
                     desktop: { type: "boolean" },
+                    desktopSize: { type: "string", enum: ["800x600", "1024x640", "1280x720"] },
+                    desktopBackend: { type: "string", enum: ["fbdev", "wayland"], default: "fbdev" },
                     keepAlive: { type: "boolean" }
                   }
                 }
@@ -107,9 +116,38 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
           responses: { "202": { description: "Started blueprint build job" } }
         }
       },
+      "/api/templates/import-oci": {
+        post: {
+          summary: "Import any linux/arm64 OCI/Docker image from an OCI Distribution v2 registry into a reusable Kernbox template (no Docker daemon; scope: full)",
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["image"],
+                  properties: {
+                    image: { type: "string", description: "OCI image ref (e.g. python:3.12-alpine, node:22-slim, ghcr.io/org/app:v1)" },
+                    name: { type: "string", description: "Optional template name override" },
+                    description: { type: "string" },
+                    shared: { type: "boolean", default: false },
+                    startupCommand: { type: "string", description: "Optional startup command override (defaults to OCI ENTRYPOINT/CMD)" },
+                    memoryMiB: { type: "integer" },
+                    cpus: { type: "integer" },
+                    diskSizeGiB: { type: "integer" },
+                    username: { type: "string", description: "Optional private registry username" },
+                    password: { type: "string", description: "Optional private registry password or token" }
+                  }
+                }
+              }
+            }
+          },
+          responses: { "202": { description: "Started OCI image import job" } }
+        }
+      },
       "/api/templates/builds/{jobId}": {
         get: {
-          summary: "Poll live status and log output of a blueprint template build job (scope: read)",
+          summary: "Poll live status and log output of a blueprint build or OCI image import job (scope: read)",
           parameters: [{ name: "jobId", in: "path", required: true, schema: { type: "string" } }],
           responses: { "200": { description: "TemplateBuildJob status and log" } }
         }
@@ -146,7 +184,7 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
           responses: { "200": { description: "Array of instances" } }
         },
         post: {
-          summary: "Create a new Linux instance from a base distro or custom template (scope: full)",
+          summary: "Create a new Linux instance from a base distro or custom/OCI template (scope: full)",
           requestBody: {
             required: true,
             content: {
@@ -157,11 +195,12 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
                   properties: {
                     name: { type: "string" },
                     distro: { type: "string", enum: ["alpine", "debian", "base"], default: "alpine" },
-                    templateId: { type: "string", description: "Optional custom template ID or unique name" },
+                    templateId: { type: "string", description: "Optional custom or OCI template ID or unique name" },
                     includeTemplateWork: { type: "boolean", default: true },
                     computeMode: { type: "string", enum: ["server", "browser"], default: "server" },
-                    desktop: { type: "boolean", default: false, description: "Enable graphical /dev/fb0 framebuffer desktop" },
+                    desktop: { type: "boolean", default: false, description: "Enable graphical desktop (/dev/fb0 or Wayland wland)" },
                     desktopSize: { type: "string", enum: ["800x600", "1024x640", "1280x720"], default: "1024x640" },
+                    desktopBackend: { type: "string", enum: ["fbdev", "wayland"], default: "fbdev", description: "Desktop display backend: 'fbdev' (/dev/fb0 Xorg + Computer-Use) or 'wayland' (wland multi-window compositor)" },
                     memoryMiB: { type: "integer", default: 512 },
                     cpus: { type: "integer", default: 2 },
                     swapMode: {
@@ -178,6 +217,9 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
                     browserUsb: { type: "boolean", default: false },
                     browserBluetooth: { type: "boolean", default: false },
                     keepAlive: { type: "boolean", default: false },
+                    autoHibernate: { type: "boolean", default: false, description: "Hibernate to live RAM checkpoint on idle instead of stopping" },
+                    idleTimeoutMinutes: { type: "integer", minimum: 1, maximum: 1440, description: "Optional per-instance idle timeout override in minutes" },
+                    wakeOnRequest: { type: "boolean", default: true, description: "Wake hibernated VM transparently on incoming HTTP/WS/MCP traffic" },
                     autoStartOnBoot: { type: "boolean", default: false },
                     startupCommand: { type: "string", default: "" },
                     autoStart: { type: "boolean", default: false }
@@ -255,9 +297,61 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
           responses: { "200": { description: "Sorted listening TCP port numbers" } }
         }
       },
+      "/api/instances/{id}/ssh/info": {
+        get: {
+          summary: "Get SSH-over-WebSocket connection guide (~/.ssh/config, VS Code/Cursor Remote-SSH commands, and sshd status; scope: read)",
+          parameters: [
+            { name: "id", in: "path", required: true, schema: { type: "string" } },
+            { name: "port", in: "query", schema: { type: "integer", default: 22 } },
+            { name: "username", in: "query", schema: { type: "string", enum: ["user", "root"], default: "user" } }
+          ],
+          responses: { "200": { description: "SSH config snippet, CLI install command, and sshdListening status" } }
+        }
+      },
+      "/api/instances/{id}/ssh/setup": {
+        post: {
+          summary: "One-click install/configure loopback-only OpenSSH server (sshd) and authorized public keys inside a VM for VS Code / Cursor Remote-SSH (scope: exec)",
+          parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+          requestBody: {
+            required: true,
+            content: {
+              "application/json": {
+                schema: {
+                  type: "object",
+                  required: ["publicKeys"],
+                  properties: {
+                    publicKeys: { type: "array", items: { type: "string" }, description: "One or more OpenSSH public keys" },
+                    port: { type: "integer", default: 22 },
+                    username: { type: "string", enum: ["user", "root"], default: "user" },
+                    allowRoot: { type: "boolean", default: false },
+                    installVsCodeDeps: { type: "boolean", default: true },
+                    persistOnBoot: { type: "boolean", default: true },
+                    autoStart: { type: "boolean", default: true }
+                  }
+                }
+              }
+            }
+          },
+          responses: { "200": { description: "Configured SSH status, ~/.ssh/config snippet, and VS Code/Cursor commands" } }
+        }
+      },
       "/api/instances/{id}/start": {
         post: {
-          summary: "Boot instance (scope: exec)",
+          summary: "Boot instance or wake from hibernation (pass cold: true to force cold boot; scope: exec)",
+          parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+          responses: { "200": { description: "Running instance" } }
+        }
+      },
+      "/api/instances/{id}/hibernate": {
+        post: {
+          summary: "Hibernate a running Server-Compute instance to a live RAM checkpoint and release 100% of guest RAM (scope: exec)",
+          parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+          responses: { "200": { description: "Hibernated instance" } }
+        }
+      },
+      "/api/instances/{id}/wake": {
+        post: {
+          summary: "Wake a hibernated instance (optionally waiting until waitForPort accepts TCP connections; scope: exec)",
           parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
           responses: { "200": { description: "Running instance" } }
         }
@@ -601,25 +695,91 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
           responses: { "200": { description: "Deleted" } }
         }
       },
+      "/auth/local/setup": {
+        post: {
+          summary: "First-run local admin account creation when Local Auth is enabled and no local users exist",
+          security: [],
+          responses: { "201": { description: "Created admin user and session cookie" } }
+        }
+      },
+      "/auth/local/login": {
+        post: {
+          summary: "Sign in with a local username and password (scrypt-verified, rate-limited)",
+          security: [],
+          responses: { "200": { description: "Authenticated local user and session cookie" } }
+        }
+      },
+      "/auth/local/register": {
+        post: {
+          summary: "Self-register a local account when LOCAL_AUTH_ALLOW_SIGNUP=true",
+          security: [],
+          responses: { "201": { description: "Created local user and session cookie" } }
+        }
+      },
+      "/.well-known/oauth-protected-resource": {
+        get: {
+          summary: "RFC 9728 OAuth 2.1 Protected Resource Metadata for MCP clients",
+          security: [],
+          responses: { "200": { description: "Protected resource metadata JSON" } }
+        }
+      },
+      "/.well-known/oauth-authorization-server": {
+        get: {
+          summary: "RFC 8414 OAuth 2.1 Authorization Server Metadata for MCP clients",
+          security: [],
+          responses: { "200": { description: "Authorization server metadata JSON" } }
+        }
+      },
+      "/oauth/register": {
+        post: {
+          summary: "RFC 7591 Dynamic Client Registration (public PKCE clients)",
+          security: [],
+          responses: { "201": { description: "Registered OAuth client metadata" } }
+        }
+      },
+      "/oauth/authorize": {
+        get: {
+          summary: "OAuth 2.1 Authorization Code + PKCE S256 consent screen",
+          responses: { "200": { description: "HTML consent screen" }, "302": { description: "Redirect to sign-in or client redirect_uri" } }
+        }
+      },
+      "/oauth/token": {
+        post: {
+          summary: "OAuth 2.1 Token endpoint (authorization_code with PKCE S256 + refresh_token rotation)",
+          security: [],
+          responses: { "200": { description: "Issued access_token (kbo_...) and refresh_token (kbr_...)" } }
+        }
+      },
+      "/oauth/revoke": {
+        post: {
+          summary: "RFC 7009 OAuth 2.1 Token Revocation",
+          security: [],
+          responses: { "200": { description: "Token revoked" } }
+        }
+      },
       "/mcp": {
         options: {
-          summary: "MCP Streamable HTTP (2025-03-26) CORS preflight",
+          summary: "MCP Streamable HTTP (2026-07-28 .. 2025-03-26) CORS preflight",
           security: [],
           responses: { "204": { description: "Allowed methods and MCP headers" } }
         },
         get: {
-          summary: "Stateless MCP Streamable HTTP SSE probe (returns 405 Method Not Allowed with Allow: POST, DELETE, OPTIONS)",
+          summary: "MCP Streamable HTTP SSE probe (returns 405 Method Not Allowed with Allow: POST, DELETE, OPTIONS)",
           security: [],
-          responses: { "405": { description: "Stateless Streamable HTTP does not expose GET SSE" } }
+          responses: { "405": { description: "Streamable HTTP uses POST /mcp" } }
         },
         delete: {
-          summary: "Stateless MCP Streamable HTTP session termination no-op",
+          summary: "Terminate an MCP session (Mcp-Session-Id)",
           security: [],
           responses: { "204": { description: "Session closed" } }
         },
         post: {
-          summary: "Streamable HTTP Model Context Protocol (MCP 2025-03-26) JSON-RPC 2.0 endpoint (27 tools)",
-          responses: { "200": { description: "JSON-RPC 2.0 MCP response" }, "202": { description: "JSON-RPC notification accepted" } }
+          summary: "Streamable HTTP Model Context Protocol (2026-07-28 .. 2025-03-26) JSON-RPC 2.0 endpoint — 30 tools, Tasks, Elicitation, Resources, Prompts & OAuth 2.1",
+          responses: {
+            "200": { description: "JSON-RPC 2.0 MCP response" },
+            "202": { description: "JSON-RPC notification accepted" },
+            "401": { description: "Unauthorized with RFC 9728 WWW-Authenticate resource_metadata pointer" }
+          }
         }
       }
     }

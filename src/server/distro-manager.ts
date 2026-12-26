@@ -1,3 +1,4 @@
+import { copySparseFilePreserve } from "./snapshots.js";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
@@ -44,7 +45,7 @@ export async function readDiskLogicalGiB(dataImgPath: string, fallbackGiB = DEFA
 }
 
 /**
- * Safely grows a sparse ext4 OS overlay image (`kwdata.img`) in-place while the VM is stopped.
+ * Safely grows a sparse ext4 OS overlay image (`kwdata.img`) using a staged copy while the VM is stopped.
  * Preserves sparseness via POSIX truncate(2), checks the filesystem with `e2fsck -f -y`,
  * expands ext4 metadata with `resize2fs`, and invalidates any stale `.kwsnap` companion file.
  */
@@ -63,9 +64,22 @@ export async function growExt4DiskImage(dataImgPath: string, targetDiskGiB: numb
     return;
   }
 
-  // Sparse extend (zero-filled hole, no extra physical blocks allocated)
-  await fsp.truncate(dataImgPath, targetBytes);
+  // Stage on the same filesystem. A failed resize2fs may already have
+  // modified ext4 metadata, so truncating an in-place image is unsafe.
+  const stage = await fsp.mkdtemp(dataImgPath + ".resize-");
+  const image = path.join(stage, "disk.img");
+  try {
+    await copySparseFilePreserve(dataImgPath, image);
+    await fsp.truncate(image, targetBytes);
+    await expandFilesystem(image);
+    await fsp.rm(`${dataImgPath}.kwsnap`, { force: true });
+    await fsp.rename(image, dataImgPath);
+  } finally {
+    await fsp.rm(stage, { recursive: true, force: true });
+  }
+}
 
+async function expandFilesystem(dataImgPath: string): Promise<void> {
   // Run e2fsck -f -y (exit codes 0 = clean, 1 = errors corrected, 2 = corrected/reboot are all success)
   const e2fsckBin = resolveSystemBin("e2fsck");
   try {
@@ -73,8 +87,6 @@ export async function growExt4DiskImage(dataImgPath: string, targetDiskGiB: numb
   } catch (err: unknown) {
     const execErr = err as { code?: number | string; stderr?: string; stdout?: string; message?: string };
     if (execErr.code !== 1 && execErr.code !== 2) {
-      // Revert file size if e2fsck failed before resize2fs touched it
-      await fsp.truncate(dataImgPath, st.size).catch(() => {});
       const detail = (execErr.stderr || execErr.stdout || execErr.message || String(err)).trim();
       throw new Error(`e2fsck failed while expanding OS disk: ${detail}`);
     }
@@ -89,9 +101,6 @@ export async function growExt4DiskImage(dataImgPath: string, targetDiskGiB: numb
     const detail = (execErr.stderr || execErr.stdout || execErr.message || String(err)).trim();
     throw new Error(`resize2fs failed while expanding OS disk: ${detail}`);
   }
-
-  // Disk geometry changed: remove any stale .kwsnap sidecar so unkernel doesn't mismatch timestamps/size
-  await fsp.rm(`${dataImgPath}.kwsnap`, { force: true }).catch(() => {});
 }
 
 interface DistroMeta {

@@ -38,6 +38,7 @@ RUN npm ci --include=dev
 
 COPY tsconfig.server.json tsconfig.web.json vite.config.ts ./
 COPY src ./src
+COPY bin ./bin
 COPY scripts ./scripts
 
 RUN npm run build \

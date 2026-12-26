@@ -1,15 +1,26 @@
 export type DistroId = "alpine" | "debian" | "base";
 export type ComputeMode = "server" | "browser";
 export type DesktopSizePreset = "800x600" | "1024x640" | "1280x720";
-export type InstanceStatus = "stopped" | "starting" | "running" | "stopping" | "error";
+export type DesktopBackend = "fbdev" | "wayland";
+export type InstanceStatus =
+  | "stopped"
+  | "starting"
+  | "running"
+  | "stopping"
+  | "hibernating"
+  | "hibernated"
+  | "waking"
+  | "error";
 export type TokenScope = "read" | "exec" | "full";
+export type UserRole = "admin" | "user";
 
 export interface AuthUser {
   id: string;
   username: string;
   name: string;
   email?: string;
-  authMode: "oidc" | "dev" | "token";
+  authMode: "oidc" | "local" | "dev" | "token";
+  role?: UserRole;
 }
 
 export interface ApiTokenSummary {
@@ -26,6 +37,9 @@ export interface AuthStatus {
   authenticated: boolean;
   user: AuthUser | null;
   oidcEnabled: boolean;
+  localAuthEnabled?: boolean;
+  localSignupEnabled?: boolean;
+  needsLocalSetup?: boolean;
   devAuthEnabled: boolean;
   providerName: string;
   defaultDevUser?: string;
@@ -43,8 +57,12 @@ export interface UserLimits {
   defaultDiskGiB?: number;
   maxDiskGiB?: number;
   idleTimeoutMinutes: number;
+  defaultAutoHibernate?: boolean;
+  wakeTimeoutMs?: number;
+  localAuthEnabled?: boolean;
   maxSnapshotsPerInstance: number;
   maxTemplatesPerUser?: number;
+  maxOciImportMiB?: number;
   maxDomainsPerUser?: number;
   previewWildcardDomain?: string;
   cloudronAliasDomains?: string[];
@@ -159,6 +177,12 @@ export interface InstanceView {
   computeMode: ComputeMode;
   desktop: boolean;
   desktopSize: DesktopSizePreset;
+  desktopBackend?: DesktopBackend;
+  ociImage?: string;
+  ociDigest?: string;
+  ociPorts?: number[];
+  customDistroFile?: string;
+  hasCustomRootfs?: boolean;
   browserGpu: boolean;
   browserAudio: boolean;
   browserCamera: boolean;
@@ -176,6 +200,9 @@ export interface InstanceView {
   sharedMount: SharedMountMode;
   allowGuestShare: boolean;
   keepAlive: boolean;
+  autoHibernate?: boolean;
+  idleTimeoutMinutes?: number;
+  wakeOnRequest?: boolean;
   autoStartOnBoot: boolean;
   startupCommand: string;
   tailscale: InstanceTailscaleConfig;
@@ -191,6 +218,9 @@ export interface InstanceView {
   updatedAt: string;
   lastStartedAt: string | null;
   status: InstanceStatus;
+  hibernatedAt?: string;
+  hibernateSizeBytes?: number;
+  hibernateCompatible?: boolean;
   errorMessage?: string;
   diskError?: string;
   diskUsageBytes: number;
@@ -282,6 +312,11 @@ export interface TemplateView {
   computeMode: ComputeMode;
   desktop: boolean;
   desktopSize: DesktopSizePreset;
+  desktopBackend?: DesktopBackend;
+  ociImage?: string;
+  ociDigest?: string;
+  ociPorts?: number[];
+  customDistroFile?: string;
   browserGpu: boolean;
   browserAudio: boolean;
   browserCamera: boolean;
@@ -320,6 +355,35 @@ export interface TemplateBuildJob {
   log: string;
 }
 
+export interface SshInfoResponse {
+  instanceId: string;
+  instanceName: string;
+  port: number;
+  username: string;
+  sshdListening: boolean;
+  hostAlias: string;
+  cliInstallCommand: string;
+  sshConfig: string;
+  sshCommand: string;
+  vscodeCommand: string;
+  cursorCommand: string;
+}
+
+export interface SshSetupResponse {
+  instanceId: string;
+  instanceName: string;
+  port: number;
+  username: string;
+  keysAdded: number;
+  sshdRunning: boolean;
+  persistedOnBoot: boolean;
+  cliInstallCommand: string;
+  sshConfig: string;
+  sshCommand: string;
+  vscodeCommand: string;
+  cursorCommand: string;
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const res = await fetch(url, {
     credentials: "same-origin",
@@ -352,9 +416,32 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ username })
     }),
+  localSetup: (payload: { username: string; password: string; displayName?: string; email?: string }) =>
+    requestJson<{ user: AuthUser }>("/auth/local/setup", {
+      method: "POST",
+      body: JSON.stringify(payload)
+    }),
+  localLogin: (username: string, password: string) =>
+    requestJson<{ user: AuthUser }>("/auth/local/login", {
+      method: "POST",
+      body: JSON.stringify({ username, password })
+    }),
+  localRegister: (payload: { username: string; password: string; displayName?: string; email?: string }) =>
+    requestJson<{ user: AuthUser }>("/auth/local/register", {
+      method: "POST",
+      body: JSON.stringify(payload)
+    }),
+  changePassword: (currentPassword: string, newPassword: string) =>
+    requestJson<{ ok: boolean }>("/auth/local/password", {
+      method: "POST",
+      body: JSON.stringify({ currentPassword, newPassword })
+    }),
   logout: () => requestJson<{ ok: boolean; logoutUrl: string | null }>("/auth/logout", { method: "POST" }),
 
-  me: () => requestJson<{ user: AuthUser; unkernelVersion?: string; limits: UserLimits }>("/api/me"),
+  me: () =>
+    requestJson<{ user: AuthUser; unkernelVersion?: string; wlandVersion?: string | null; limits: UserLimits }>(
+      "/api/me"
+    ),
   pollNotifications: (since = 0) =>
     requestJson<{ notifications: UserNotification[]; latestId: number }>(
       `/api/notifications?since=${encodeURIComponent(String(since))}`
@@ -386,10 +473,27 @@ export const api = {
     diskSizeGiB?: number;
     desktop?: boolean;
     desktopSize?: DesktopSizePreset;
+    desktopBackend?: DesktopBackend;
     keepAlive?: boolean;
     egressPolicy?: Partial<InstanceEgressPolicy>;
   }) =>
     requestJson<{ job: TemplateBuildJob }>("/api/templates/build", {
+      method: "POST",
+      body: JSON.stringify(payload)
+    }),
+  importOciTemplate: (payload: {
+    image: string;
+    name?: string;
+    description?: string;
+    shared?: boolean;
+    startupCommand?: string;
+    memoryMiB?: number;
+    cpus?: number;
+    diskSizeGiB?: number;
+    username?: string;
+    password?: string;
+  }) =>
+    requestJson<{ job: TemplateBuildJob }>("/api/templates/import-oci", {
       method: "POST",
       body: JSON.stringify(payload)
     }),
@@ -407,6 +511,7 @@ export const api = {
       cpus?: number;
       diskSizeGiB?: number;
       desktop?: boolean;
+      desktopBackend?: DesktopBackend;
       keepAlive?: boolean;
     }
   ) =>
@@ -460,6 +565,29 @@ export const api = {
     requestJson<{ ports: number[] }>(
       `/api/instances/${encodeURIComponent(id)}/ports${fresh ? "?fresh=1" : ""}`
     ),
+  getSshInfo: (id: string, opts?: { port?: number; username?: "user" | "root" }) => {
+    const qs = new URLSearchParams();
+    if (opts?.port) qs.set("port", String(opts.port));
+    if (opts?.username) qs.set("username", opts.username);
+    const suffix = qs.toString() ? `?${qs.toString()}` : "";
+    return requestJson<SshInfoResponse>(`/api/instances/${encodeURIComponent(id)}/ssh/info${suffix}`);
+  },
+  setupInstanceSsh: (
+    id: string,
+    payload: {
+      publicKeys: string[];
+      port?: number;
+      username?: "user" | "root";
+      allowRoot?: boolean;
+      installVsCodeDeps?: boolean;
+      persistOnBoot?: boolean;
+      autoStart?: boolean;
+    }
+  ) =>
+    requestJson<SshSetupResponse>(`/api/instances/${encodeURIComponent(id)}/ssh/setup`, {
+      method: "POST",
+      body: JSON.stringify(payload)
+    }),
   createInstance: (payload: {
     name: string;
     distro: DistroId;
@@ -468,6 +596,7 @@ export const api = {
     computeMode?: ComputeMode;
     desktop?: boolean;
     desktopSize?: DesktopSizePreset;
+    desktopBackend?: DesktopBackend;
     browserGpu?: boolean;
     browserAudio?: boolean;
     browserCamera?: boolean;
@@ -483,6 +612,9 @@ export const api = {
     sharedMount?: SharedMountMode;
     allowGuestShare?: boolean;
     keepAlive?: boolean;
+    autoHibernate?: boolean;
+    idleTimeoutMinutes?: number;
+    wakeOnRequest?: boolean;
     autoStartOnBoot?: boolean;
     startupCommand?: string;
     autoStart: boolean;
@@ -509,6 +641,7 @@ export const api = {
       computeMode?: ComputeMode;
       desktop?: boolean;
       desktopSize?: DesktopSizePreset;
+      desktopBackend?: DesktopBackend;
       browserGpu?: boolean;
       browserAudio?: boolean;
       browserCamera?: boolean;
@@ -523,6 +656,9 @@ export const api = {
       sharedMount?: SharedMountMode;
       allowGuestShare?: boolean;
       keepAlive?: boolean;
+      autoHibernate?: boolean;
+      idleTimeoutMinutes?: number | null;
+      wakeOnRequest?: boolean;
       autoStartOnBoot?: boolean;
       startupCommand?: string;
       tailscale?: Partial<InstanceTailscaleConfig>;
@@ -564,8 +700,18 @@ export const api = {
     }),
   deleteInstance: (id: string) =>
     requestJson<{ ok: boolean }>(`/api/instances/${encodeURIComponent(id)}`, { method: "DELETE" }),
-  startInstance: (id: string) =>
-    requestJson<{ instance: InstanceView }>(`/api/instances/${encodeURIComponent(id)}/start`, { method: "POST" }),
+  startInstance: (id: string, opts?: { cold?: boolean }) =>
+    requestJson<{ instance: InstanceView }>(`/api/instances/${encodeURIComponent(id)}/start`, {
+      method: "POST",
+      body: JSON.stringify(opts ?? {})
+    }),
+  hibernateInstance: (id: string) =>
+    requestJson<{ instance: InstanceView }>(`/api/instances/${encodeURIComponent(id)}/hibernate`, { method: "POST" }),
+  wakeInstance: (id: string, opts?: { waitForPort?: number }) =>
+    requestJson<{ instance: InstanceView }>(`/api/instances/${encodeURIComponent(id)}/wake`, {
+      method: "POST",
+      body: JSON.stringify(opts ?? {})
+    }),
   stopInstance: (id: string) =>
     requestJson<{ instance: InstanceView }>(`/api/instances/${encodeURIComponent(id)}/stop`, { method: "POST" }),
   restartInstance: (id: string) =>
