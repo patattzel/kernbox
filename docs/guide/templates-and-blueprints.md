@@ -61,6 +61,14 @@ Blueprint builds run in a temporary build VM (`1024 MiB` RAM by default for Debi
 3. Click **`🚀 Use`** to launch an isolated desktop or agent box (pair it with **Auto-Hibernate** so it drops to 0 B RAM when idle!).
 4. For `computer-use-desktop`, your AI agent can immediately observe `/dev/fb0` via **`kernbox_screenshot`** (`POST /api/instances/:id/screenshot`) and drive GUI actions via **`kernbox_desktop_input`** (`POST /api/instances/:id/display/actions`). For `wayland-desktop-debian`, switch to the **🖥️ Desktop** tab to open multiple native Wayland windows (`foot`, `mousepad`, etc.) directly in your browser.
 
+### Startup and upgrades in v0.20.1
+
+On a fresh boot, the Wayland preset waits for the **Desktop** tab to attach before starting `wland foot`. If you see an old “no compositor” message in Startup, open Desktop and choose **▶ foot**. A connected shell only confirms the terminal connection. The Computer-Use desktop starts independently and waits for Xorg to respond before it opens the window manager and terminal.
+
+Browser VMs now run the startup command from the creation form on a fresh boot. Review the command before starting a shared template. Restoring a live snapshot resumes its saved processes and skips the startup command.
+
+For ZeroNetX the launcher checks the local Tor control and SOCKS ports before it starts the web interface on port 43110. Remote Tor connectivity can take longer.
+
 ## Example 2: Build a Custom Multi-Agent Golden Image
 
 Suppose you want to spin up three isolated AI agent sandboxes (`VpTechops`, `VpLegal`, `VpSecurity`) that all start with the exact same CLI tools and boot script:
@@ -86,6 +94,8 @@ Prefer configuring things interactively in the terminal first?
 3. Give it a name (e.g. `rust-dev-box`), optionally check **Include `/work` skeleton** if you want starter files bundled into new instances, and save.
 
 ## Updating Templates & Built-In Presets
+
+After upgrading, review custom edits before updating saved Computer-Use, Wayland and ZeroNetX presets. A failed recipe leaves the previous command and sharing settings in place. A successful rebuild applies to **new instances**. Existing VM disks keep their installed scripts and files. Make a backup before moving work to a new instance.
 
 Whenever a recipe-based template needs fresh upstream packages, a tweak to its setup script, or an updated built-in preset after a Kernbox release:
 - **`✨ Preset update` / `↻ Update Preset`**: If an owned template matches a built-in preset whose recipe was updated in a newer Kernbox version, click **`↻ Update Preset`** on the template card to load the new recipe and rebuild in place without creating duplicates.
