@@ -321,6 +321,7 @@ export class TerminalSession {
 }
 
 interface RunningInstance {
+  pendingWaylandFoot?: boolean;
   key: string;
   userId: string;
   instanceId: string;
@@ -1710,6 +1711,10 @@ export class VmManager {
           await this.snapshots.clearHibernateCheckpoint(paths.dir).catch(err =>
             console.warn("Could not remove consumed checkpoint", err));
         }
+        // wlandr dials vsock:1023 immediately. Only the Desktop WebSocket binds it.
+        // Keep arbitrary user scripts and restored sessions on their existing paths.
+        const deferFoot = enableWayland && meta.startupCommand.trim() === "wland foot";
+        rt.pendingWaylandFoot = !restoreOpt && deferFoot;
         rt.status = "running";
         rt.lastActivityMs = Date.now();
 
@@ -1750,7 +1755,7 @@ export class VmManager {
         }
 
         // Run optional startup command on fresh boots (restored snapshots already have their running state)
-        if (!restoreOpt && meta.startupCommand.trim()) {
+        if (!restoreOpt && !deferFoot && meta.startupCommand.trim()) {
           await this.spawnStartupTerminal(rt, meta).catch((err) => {
             console.warn(`[vm:${meta.id}] Failed to spawn startup command: ${err instanceof Error ? err.message : String(err)}`);
           });
@@ -3420,7 +3425,15 @@ export class VmManager {
       return () => {};
     }
     rt.lastActivityMs = Date.now();
-    return attachServerWaylandBridge(rt.vm, ws, () => this.touchActivity(userId, instanceId));
+    const running = rt;
+    return attachServerWaylandBridge(rt.vm, ws, () => this.touchActivity(userId, instanceId), () => {
+      if (!running.pendingWaylandFoot || meta.startupCommand.trim() !== "wland foot") return;
+      running.pendingWaylandFoot = false;
+      void this.spawnStartupTerminal(running, meta).catch((err) => {
+        running.pendingWaylandFoot = true;
+        console.warn(`[vm:${meta.id}] Failed to start Wayland terminal:`, err);
+      });
+    });
   }
 
   async execInInstance(

@@ -790,6 +790,7 @@ test(
           distro: "alpine",
           desktop: true,
           desktopBackend: "wayland",
+          startupCommand: "wland foot",
           memoryMiB: 256,
           cpus: 1,
           network: false,
@@ -801,6 +802,12 @@ test(
       assert.equal(createWlVm.data.instance.desktop, true);
       assert.equal(createWlVm.data.instance.desktopBackend, "wayland");
       const wlVmId = createWlVm.data.instance.id;
+
+      const hasStartup = async () => {
+        const res = await alice.json<{ instance: { terminals: { id: string }[] } }>(`/api/instances/${wlVmId}`);
+        return res.data.instance.terminals.some(t => t.id === "startup");
+      };
+      assert.equal(await hasStartup(), false, "foot must wait for the Desktop bridge");
 
       // Verify /dev/kwshm AND bundled /usr/lib/kw/wlandr executable inside the guest ARM64 kernel!
       const wlGuestCheck = await alice.json<{ stdout: string; stderr: string; exitCode: number }>(
@@ -866,6 +873,7 @@ test(
       });
       assert.equal(gotStreamOpen, true, "Wayland bridge must emit WL_MSG_STREAM_OPEN when guest wlandr dials vsock:1023");
 
+      assert.equal(await hasStartup(), true, "the first connected Desktop starts foot");
       await alice.json(`/api/instances/${wlVmId}/stop`, { method: "POST" });
     } finally {
       if (mockRegistry) {

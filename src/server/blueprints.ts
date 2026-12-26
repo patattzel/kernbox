@@ -1,0 +1,264 @@
+import type { DesktopBackend, DesktopSizePreset, DistroId } from "./types.js";
+
+export const XORG_CONFIG = `Section "ServerFlags"
+    Option "AutoAddDevices" "false"
+    Option "DontVTSwitch" "true"
+EndSection
+
+Section "Device"
+    Identifier "KernboxFB"
+    Driver "fbdev"
+    Option "fbdev" "/dev/fb0"
+EndSection
+
+Section "Screen"
+    Identifier "KernboxScreen"
+    Device "KernboxFB"
+    DefaultDepth 24
+EndSection
+
+Section "InputDevice"
+    Identifier "KernboxKeyboard"
+    Driver "evdev"
+    Option "Device" "/dev/input/event0"
+    Option "CoreKeyboard" "true"
+EndSection
+
+Section "InputDevice"
+    Identifier "KernboxMouse"
+    Driver "evdev"
+    Option "Device" "/dev/input/event1"
+    Option "SendCoreEvents" "true"
+EndSection
+
+Section "InputDevice"
+    Identifier "KernboxTablet"
+    Driver "evdev"
+    Option "Device" "/dev/input/event2"
+    Option "CorePointer" "true"
+EndSection
+
+Section "ServerLayout"
+    Identifier "KernboxLayout"
+    Screen "KernboxScreen"
+    InputDevice "KernboxKeyboard" "CoreKeyboard"
+    InputDevice "KernboxTablet" "CorePointer"
+    InputDevice "KernboxMouse" "SendCoreEvents"
+EndSection`;
+
+export interface StarterBlueprintPreset {
+  id: string;
+  label: string;
+  name: string;
+  distro: DistroId;
+  description: string;
+  recipe: string;
+  startupCommand?: string;
+  desktop?: boolean;
+  desktopSize?: DesktopSizePreset;
+  desktopBackend?: DesktopBackend;
+  memoryMiB?: number;
+  cpus?: number;
+  diskSizeGiB?: number;
+}
+
+export const STARTER_BLUEPRINT_PRESETS: readonly StarterBlueprintPreset[] = [
+  {
+    id: "rakazo-agent-alpine",
+    label: "🚀 Rakazo Agent Sandbox (Alpine)",
+    name: "rakazo-agent-sandbox",
+    distro: "alpine",
+    description: "Rakazo AI agent sandbox with git, Python 3, Node.js, curl, jq & ripgrep",
+    recipe: [
+      'grep -q "/community" /etc/apk/repositories || sed -n "s#/main#/community#p" /etc/apk/repositories >> /etc/apk/repositories',
+      "apk add --no-cache git python3 py3-pip nodejs npm curl jq ripgrep bash openssh-client ca-certificates",
+      "git --version && python3 --version && node -v && rg --version && jq --version"
+    ].join("\n")
+  },
+  {
+    id: "rakazo-agent-debian",
+    label: "🚀 Rakazo Agent Sandbox (Debian)",
+    name: "rakazo-agent-debian",
+    distro: "debian",
+    description: "Debian 13 Rakazo AI agent sandbox with git, Python 3, Node.js, curl, jq & ripgrep",
+    recipe: [
+      "apt-get update -q",
+      "apt-get install -y --no-install-recommends git python3 python3-venv python3-pip nodejs npm curl jq ripgrep bash openssh-client ca-certificates",
+      "apt-get clean && rm -rf /var/lib/apt/lists/*",
+      "git --version && python3 --version && node -v && rg --version && jq --version"
+    ].join("\n")
+  },
+  {
+    id: "computer-use-desktop",
+    label: "🖥️ Computer-Use Desktop (Debian)",
+    name: "computer-use-desktop",
+    distro: "debian",
+    desktop: true,
+    desktopBackend: "fbdev",
+    memoryMiB: 1024,
+    cpus: 2,
+    diskSizeGiB: 8,
+    description: "AI Computer-Use GUI sandbox (Xorg fbdev + Openbox + xterm + xdotool + Python 3) ready for MCP screenshot & evdev input",
+    startupCommand: "exec /usr/local/bin/start-computer-use-desktop",
+    recipe: [
+      "export DEBIAN_FRONTEND=noninteractive",
+      "apt-get update -q",
+      "apt-get install -y --no-install-recommends systemd-standalone-sysusers systemd-standalone-tmpfiles x11-utils dbus-x11 xserver-xorg-core xserver-xorg-video-fbdev xserver-xorg-input-evdev xinit openbox tint2 xterm xdotool xclip x11-xkb-utils fonts-dejavu-core python3 python3-pip curl jq git ca-certificates",
+      "mkdir -p /etc/X11/xorg.conf.d /usr/local/bin",
+      `cat > /etc/X11/xorg.conf.d/10-kernbox.conf <<'EOF'
+${XORG_CONFIG}
+EOF`,
+      `cat > /usr/local/bin/start-computer-use-desktop <<'EOF'
+#!/bin/sh
+set -eu
+export DISPLAY=:0
+mkdir -p "$HOME/.config/openbox"
+sudo -n install -d -m 1777 /tmp/.X11-unix
+sudo -n setsid Xorg :0 -nolisten tcp -noreset -logfile /tmp/xorg.log </dev/null >/tmp/xorg-stdout.log 2>&1 &
+pid=$!
+i=0
+until xdpyinfo >/dev/null 2>&1; do
+  if ! kill -0 "$pid" 2>/dev/null || [ "$i" -ge 100 ]; then
+    echo "Xorg failed to start" >&2
+    tail -n 25 /tmp/xorg*.log >&2 || true
+    exit 1
+  fi
+  i=$((i+1))
+  sleep 0.2
+done
+openbox >/tmp/openbox.log 2>&1 &
+tint2 >/tmp/tint2.log 2>&1 &
+xterm -fa 'DejaVu Sans Mono' -fs 11 -geometry 96x28+24+24 >/tmp/xterm.log 2>&1 &
+wait "$pid"
+EOF`,
+      "chmod 755 /usr/local/bin/start-computer-use-desktop",
+      "apt-get clean && rm -rf /var/lib/apt/lists/*"
+    ].join("\n")
+  },
+  {
+    id: "wayland-desktop-debian",
+    label: "🪟 Wayland Desktop (Debian + wland)",
+    name: "wayland-desktop-debian",
+    distro: "debian",
+    desktop: true,
+    desktopBackend: "wayland",
+    memoryMiB: 1024,
+    cpus: 2,
+    diskSizeGiB: 8,
+    description: "Native multi-window Wayland compositor (wland) with foot terminal, Mousepad editor, XWayland & Mesa",
+    startupCommand: "wland foot",
+    recipe: [
+      "export DEBIAN_FRONTEND=noninteractive",
+      "apt-get update -q",
+      "apt-get install -y --no-install-recommends foot mousepad xwayland wl-clipboard libwayland-client0 libwayland-egl1 libegl1 libgles2 libvulkan1 mesa-vulkan-drivers dbus-x11 fonts-dejavu-core fonts-liberation git curl jq ca-certificates",
+      "apt-get clean && rm -rf /var/lib/apt/lists/*",
+      "foot --version; command -v wland; command -v mousepad"
+    ].join("\n")
+  },
+  {
+    id: "agent-alpine",
+    label: "🤖 Agent Toolkit (Alpine)",
+    name: "agent-base-alpine",
+    distro: "alpine",
+    description: "git, uv, Go, Python 3, ripgrep, jq, curl, bash & OpenSSH",
+    recipe: [
+      'grep -q "/community" /etc/apk/repositories || sed -n "s#/main#/community#p" /etc/apk/repositories >> /etc/apk/repositories',
+      "apk add --no-cache git curl bash jq ripgrep python3 py3-pip go openssh-client ca-certificates",
+      "curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh",
+      "kernbox-compat /usr/local/bin/uv >/dev/null 2>&1 || true",
+      "git --version && uv --version && go version"
+    ].join("\n")
+  },
+  {
+    id: "agent-debian",
+    label: "🤖 Agent Toolkit (Debian)",
+    name: "agent-base-debian",
+    distro: "debian",
+    description: "Debian 13 with git, uv, Go, Python 3, ripgrep, jq & build tools",
+    recipe: [
+      "apt-get update -q",
+      "apt-get install -y --no-install-recommends git curl jq ripgrep python3 python3-venv golang-go openssh-client ca-certificates",
+      "curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh",
+      "kernbox-compat /usr/local/bin/uv >/dev/null 2>&1 || true",
+      "apt-get clean",
+      "git --version && uv --version && go version"
+    ].join("\n")
+  },
+  {
+    id: "dev-node-py",
+    label: "🌐 Node + Python (Alpine)",
+    name: "dev-node-python",
+    distro: "alpine",
+    description: "git, Node.js, npm, Python 3, uv, ripgrep & jq",
+    recipe: [
+      'grep -q "/community" /etc/apk/repositories || sed -n "s#/main#/community#p" /etc/apk/repositories >> /etc/apk/repositories',
+      "apk add --no-cache git curl bash jq ripgrep nodejs npm python3 ca-certificates",
+      "curl -LsSf https://astral.sh/uv/install.sh | env UV_INSTALL_DIR=/usr/local/bin sh",
+      "kernbox-compat /usr/local/bin/uv >/dev/null 2>&1 || true",
+      "node -v && uv --version"
+    ].join("\n")
+  },
+  {
+    id: "zeronetx-tor",
+    label: "🧅 ZeroNetX + Tor (Debian)",
+    name: "zeronetx-tor",
+    distro: "debian",
+    description: "Debian 13 with Tor hidden services + ZeroNetX on :43110 (pair with a Custom Domain or Wildcard Subdomain)",
+    recipe: [
+      "printf '#!/bin/sh\\nexit 101\\n' > /usr/sbin/policy-rc.d && chmod +x /usr/sbin/policy-rc.d",
+      "echo '>>> Installing Debian 13 packages (background service start is intentionally paused during template build)...'",
+      "apt-get update -q",
+      "apt-get install -y --no-install-recommends curl ca-certificates tor python3 python3-venv python3-pip python3-setuptools python3-gevent python3-msgpack python3-base58 python3-socks python3-rsa python3-pyasn1 python3-websocket python3-maxminddb",
+      "rm -f /usr/sbin/policy-rc.d",
+      "update-rc.d tor disable 2>/dev/null || true; chmod -x /etc/init.d/tor 2>/dev/null || true",
+      "rm -rf /home/user/ZeroNetX && mkdir -p /home/user/ZeroNetX/plugins/NameYo /home/user/ZeroNetX/plugins/PeerMessage /home/user/ZeroNetX/data /home/user/tor-data",
+      "curl -fsSL https://github.com/ZeroNetX/ZeroNet/archive/refs/heads/py3-latest.tar.gz | tar -xz --strip-components=1 -C /home/user/ZeroNetX",
+      "curl -fsSL https://github.com/ZeroNetX/ZeroNet-Plugins/archive/refs/heads/master.tar.gz | tar -xz --strip-components=1 -C /home/user/ZeroNetX/plugins",
+      "curl -fsSL https://github.com/ZeroNetX/Plugin-NameYo/archive/refs/heads/master.tar.gz | tar -xz --strip-components=1 -C /home/user/ZeroNetX/plugins/NameYo",
+      "curl -fsSL https://github.com/ZeroNetX/Plugin-PeerMessage/archive/refs/heads/py3.tar.gz | tar -xz --strip-components=1 -C /home/user/ZeroNetX/plugins/PeerMessage",
+      "sed -i 's/yield self\\.formatRedirect(url)/yield from self.formatRedirect(url)/' /home/user/ZeroNetX/src/Ui/UiRequest.py",
+      "python3 -m venv --system-site-packages /opt/zeronetx-venv",
+      "/opt/zeronetx-venv/bin/pip install --no-cache-dir --no-build-isolation --prefer-binary gevent-ws https://github.com/ZeroNetX/pymerkletools/archive/refs/heads/dev.tar.gz",
+      "/opt/zeronetx-venv/bin/pip install --no-cache-dir --only-binary :all: coincurve || true",
+      "cat <<'TORCFG' > /etc/tor/torrc.kernbox",
+      "SocksPort 127.0.0.1:9052",
+      "ControlPort 127.0.0.1:9053",
+      "CookieAuthentication 1",
+      "DataDirectory /home/user/tor-data",
+      "TORCFG",
+      "cat <<'LAUNCHER' > /usr/local/bin/start-zeronetx",
+      "#!/bin/sh",
+      "set -eu",
+      "mkdir -p /home/user/tor-data /home/user/ZeroNetX/data /work/zeronet-log",
+      "chmod 700 /home/user/tor-data",
+      "tor -f /etc/tor/torrc.kernbox --RunAsDaemon 1",
+      `python3 - <<'PROBE'
+import pathlib, socket, time, sys
+for _ in range(60):
+    try:
+        cookie = pathlib.Path('/home/user/tor-data/control_auth_cookie').read_bytes()
+        with socket.create_connection(('127.0.0.1', 9053), 1) as ctrl:
+            ctrl.sendall(b'AUTHENTICATE ' + cookie.hex().encode() + bytes([13, 10]))
+            if ctrl.recv(128).startswith(b'250 '):
+                with socket.create_connection(('127.0.0.1', 9052), 1) as socks:
+                    socks.sendall(bytes([5, 1, 0]))
+                    if socks.recv(2, socket.MSG_WAITALL) == bytes([5, 0]):
+                        break
+    except OSError:
+        pass
+    time.sleep(0.5)
+else:
+    sys.exit('Tor control or SOCKS listener unavailable. ZeroNetX was not started.')
+PROBE`,
+      "cd /home/user/ZeroNetX",
+      "exec /opt/zeronetx-venv/bin/python3 /home/user/ZeroNetX/zeronet.py --config_file /home/user/ZeroNetX/zeronet.conf --data_dir /home/user/ZeroNetX/data --log_dir /work/zeronet-log --ui_ip 127.0.0.1 --ui_port 43110 --open_browser False --tor enable --tor_controller 127.0.0.1:9053 --tor_proxy 127.0.0.1:9052 --connected_limit 32",
+      "LAUNCHER",
+      "chmod +x /usr/local/bin/start-zeronetx",
+      "ln -sf /usr/local/bin/start-zeronetx /home/user/ZeroNetX/start.sh",
+      "chown -R user:user /home/user/ZeroNetX /home/user/tor-data",
+      "apt-get clean && rm -rf /var/lib/apt/lists/*",
+      "tor --version && su -s /bin/sh user -c '/opt/zeronetx-venv/bin/python3 /home/user/ZeroNetX/zeronet.py --version'"
+    ].join("\n"),
+    startupCommand: "exec /usr/local/bin/start-zeronetx"
+  }
+];
