@@ -921,7 +921,9 @@ async function refreshInstances(reconnectIfNeeded = true): Promise<void> {
       if (active.status === "running") {
         const isDesktop = state.activeTabId === DESKTOP_TAB_ID && active.desktop;
         if (!isDesktop && (!state.activeTabId || !active.terminals.some((t) => t.id === state.activeTabId))) {
-          state.activeTabId = active.terminals[0]?.id ?? (active.computeMode === "browser" ? null : "default");
+          state.activeTabId = active.desktop && active.desktopBackend === "wayland"
+            ? DESKTOP_TAB_ID
+            : active.terminals[0]?.id ?? (active.computeMode === "browser" ? null : "default");
         }
       } else {
         if (term || activeWsKey?.startsWith(`${active.id}:`) || activeLocalTermKey?.startsWith(`${active.id}:`)) {
@@ -963,7 +965,9 @@ async function selectInstance(id: string): Promise<void> {
   disposeTerminal();
   const inst = selectedInstance();
   if (inst && inst.status === "running") {
-    state.activeTabId = inst.terminals[0]?.id ?? (inst.computeMode === "browser" ? (inst.desktop ? DESKTOP_TAB_ID : null) : "default");
+    state.activeTabId = inst.desktop && inst.desktopBackend === "wayland"
+      ? DESKTOP_TAB_ID
+      : inst.terminals[0]?.id ?? (inst.computeMode === "browser" ? (inst.desktop ? DESKTOP_TAB_ID : null) : "default");
   }
   renderApp(true);
   if (state.filesOpen) {
@@ -985,9 +989,12 @@ async function handleStart(id: string, opts?: { cold?: boolean }): Promise<void>
       state.activeTabId = raw.desktop ? DESKTOP_TAB_ID : tabs[0]?.id ?? null;
       toast("Local Browser-VM booted (0% server load)", "success");
     } else {
-      await api.startInstance(id, opts);
+      const previousTab = wasHibernated && state.selectedId === id ? state.activeTabId : null;
+      const { instance } = await api.startInstance(id, opts);
       state.selectedId = id;
-      state.activeTabId = raw?.desktop ? DESKTOP_TAB_ID : "default";
+      state.activeTabId = previousTab && instance.terminals.some(tab => tab.id === previousTab)
+        ? previousTab
+        : instance.desktop ? DESKTOP_TAB_ID : "default";
       await refreshInstances(true);
       toast(wasHibernated ? "Instance woke from hibernation" : "Instance booted", "success");
     }

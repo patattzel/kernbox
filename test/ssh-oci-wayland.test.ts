@@ -874,6 +874,28 @@ test(
       assert.equal(gotStreamOpen, true, "Wayland bridge must emit WL_MSG_STREAM_OPEN when guest wlandr dials vsock:1023");
 
       assert.equal(await hasStartup(), true, "the first connected Desktop starts foot");
+      // This minimal guest has no foot package. Its exited Startup tab is
+      // retained for logs, just like a terminal after the compositor disconnects.
+      const manager = handle.vmManager;
+      const startup = () => manager.getOrCreateTerminal("dev:alice-v20", wlVmId, "startup");
+      const first = await startup();
+      assert.equal(first.id, "startup");
+      const reconnect = new WebSocket(`${wsBaseUrl}/ws/instances/${wlVmId}/wayland`, {
+        headers: { Cookie: alice.cookie }
+      });
+      try {
+        await once(reconnect, "open");
+        const deadline = Date.now() + 8000;
+        while ((await startup()) === first && Date.now() < deadline) {
+          await new Promise(resolve => setTimeout(resolve, 50));
+        }
+        const replacement = await startup();
+        assert.equal(first.isClosed, true);
+        assert.notEqual(replacement, first, "reconnecting must replace the exited launcher");
+        assert.equal(replacement.id, "startup");
+      } finally {
+        reconnect.close();
+      }
       await alice.json(`/api/instances/${wlVmId}/stop`, { method: "POST" });
     } finally {
       if (mockRegistry) {

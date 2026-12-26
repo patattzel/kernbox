@@ -320,8 +320,17 @@ export class TerminalSession {
   }
 }
 
+// Detachable PTYs keep their session ID on wake. Keep that attach handle private
+// and derive a stable tab identifier scoped to this user and instance.
+function shellTabId(instanceKey: string, pty: Pty): string {
+  if (!pty.sessionId) return `tab-${crypto.randomBytes(8).toString("hex")}`;
+  const digest = crypto.createHash("sha256").update(instanceKey).update("\0").update(pty.sessionId).digest("hex");
+  return `tab-${digest.slice(0, 24)}`;
+}
+
 interface RunningInstance {
-  pendingWaylandFoot?: boolean;
+  autoWaylandFoot?: boolean;
+  launchingFoot?: Promise<void>;
   key: string;
   userId: string;
   instanceId: string;
@@ -1714,7 +1723,7 @@ export class VmManager {
         // wlandr dials vsock:1023 immediately. Only the Desktop WebSocket binds it.
         // Keep arbitrary user scripts and restored sessions on their existing paths.
         const deferFoot = enableWayland && meta.startupCommand.trim() === "wland foot";
-        rt.pendingWaylandFoot = !restoreOpt && deferFoot;
+        rt.autoWaylandFoot = !restoreOpt && deferFoot;
         rt.status = "running";
         rt.lastActivityMs = Date.now();
 
@@ -1728,7 +1737,7 @@ export class VmManager {
                 rows: ttySnap.rows || 30,
                 replay: true
               });
-              const id = `tab-${crypto.randomBytes(4).toString("hex")}`;
+              const id = shellTabId(rt.key, pty);
               const title = `Shell ${rt.nextTabNum++}`;
               const session = new TerminalSession(id, title, pty, () => {
                 rt.terminals.delete(id);
@@ -3278,7 +3287,7 @@ export class VmManager {
             detachTimeout: 120_000
           });
 
-    const id = `tab-${crypto.randomBytes(4).toString("hex")}`;
+    const id = shellTabId(rt.key, pty);
     const title = `Shell ${rt.nextTabNum++}`;
     const session = new TerminalSession(id, title, pty, () => {
       rt.terminals.delete(id);
@@ -3427,11 +3436,25 @@ export class VmManager {
     rt.lastActivityMs = Date.now();
     const running = rt;
     return attachServerWaylandBridge(rt.vm, ws, () => this.touchActivity(userId, instanceId), () => {
-      if (!running.pendingWaylandFoot || meta.startupCommand.trim() !== "wland foot") return;
-      running.pendingWaylandFoot = false;
-      void this.spawnStartupTerminal(running, meta).catch((err) => {
-        running.pendingWaylandFoot = true;
+      // A reload tears down the browser compositor. Only the built-in foot
+      // launcher may restart, never arbitrary startup commands or restored PTYs.
+      if (!running.autoWaylandFoot || meta.startupCommand.trim() !== "wland foot") return;
+      const launch = async () => {
+        const previous = running.terminals.get("startup");
+        if (previous && !previous.isClosed) {
+          // A fast reconnect can arrive before the old guest process exits.
+          await Promise.race([previous.pty.ended, new Promise(resolve => setTimeout(resolve, 2000))]);
+          if (!previous.isClosed) return;
+        }
+        if (ws.readyState !== ws.OPEN || running.status !== "running") return;
+        await this.spawnStartupTerminal(running, meta);
+      };
+      const task = (running.launchingFoot ?? Promise.resolve()).then(launch).catch(err => {
         console.warn(`[vm:${meta.id}] Failed to start Wayland terminal:`, err);
+      });
+      running.launchingFoot = task;
+      void task.then(() => {
+        if (running.launchingFoot === task) running.launchingFoot = undefined;
       });
     });
   }

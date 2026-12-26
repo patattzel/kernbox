@@ -60,6 +60,7 @@ interface ClosableMedia {
 
 export interface BrowserVmRecord {
   pendingWaylandFoot?: boolean;
+  waylandFootTab?: LocalTerminalTab;
   instanceId: string;
   status: "starting" | "running" | "stopping" | "error";
   errorMessage?: string;
@@ -963,10 +964,14 @@ export class BrowserVmManager {
 
   async startPendingWaylandFoot(inst: InstanceView): Promise<void> {
     const rec = this.records.get(inst.id);
-    if (!rec?.pendingWaylandFoot) return;
+    if (!rec || inst.startupCommand?.trim() !== "wland foot") return;
+    const previous = rec.waylandFootTab;
+    if (!rec.pendingWaylandFoot && !previous?.closed) return;
     rec.pendingWaylandFoot = false;
+    rec.waylandFootTab = undefined;
+    if (previous) rec.terminals.delete(previous.id);
     try {
-      await this.runCommandInNewTab(inst, "⚡ Startup", "cd /work && exec wland foot");
+      rec.waylandFootTab = await this.runCommandInNewTab(inst, "⚡ Startup", "cd /work && exec wland foot");
     } catch (err) {
       rec.pendingWaylandFoot = true;
       throw err;
