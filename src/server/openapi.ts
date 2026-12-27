@@ -3,7 +3,7 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
     openapi: "3.1.0",
     info: {
       title: "Kernbox API",
-      version: "0.21.3",
+      version: "0.21.4",
       description:
         "Self-hosted Linux playground & remote dev sandbox API powered by unkernel (Cloudron & Standalone Docker). Includes SSH-over-WebSocket (VS Code/Cursor Remote-SSH), OCI linux/arm64 image import, Wayland (wland) multi-window desktops, Scale-to-Zero Auto-Hibernate, and MCP 2026. Authenticate using `Authorization: Bearer kbx_...` Personal Access Tokens or MCP OAuth 2.1 tokens (`kbo_...` on `/mcp`). Path parameter `{id}` accepts either the full instance ID (e.g. `devbox-1a2b3c4d`) or a unique instance name (e.g. `devbox`)."
     },
@@ -43,14 +43,30 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
           summary: "List pending MCP registrations and capacity",
           security: [{ adminSession: [] }],
           responses: {
-            "200": { description: "Registration policy, counts and pending names, IDs, expiration times and busy flags" },
+            "200": { description: "Registration policy, temporary pause, rolling quota, rejection counters and pending names, IDs, expiration times and busy flags" },
             "401": { description: "Sign in required" }, "403": { description: "Administrator session required" }
+          }
+        }
+      },
+      "/api/admin/mcp/registrations/pause": {
+        put: {
+          summary: "Pause new registrations for 15 minutes or resume them",
+          description: "Requires the exact application Origin. The temporary pause ends on restart.",
+          security: [{ adminSession: [] }],
+          requestBody: { required: true, content: { "application/json": {
+            schema: { type: "object", required: ["paused"], properties: { paused: { type: "boolean" } } }
+          } } },
+          responses: {
+            "204": { description: "Policy applied" }, "400": { description: "Invalid pause request" },
+            "401": { description: "Sign in required" }, "403": { description: "Administrator session and application Origin required" },
+            "409": { description: "Registration disabled by server configuration" }
           }
         }
       },
       "/api/admin/mcp/registrations/{id}": {
         delete: {
           summary: "Remove an idle, unconfirmed MCP registration",
+          description: "Requires the exact application Origin.",
           security: [{ adminSession: [] }],
           parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
           responses: {

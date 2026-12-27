@@ -1,11 +1,15 @@
 // Runs against the compiled server, including inside the Cloudron image.
 // Each test uses only synthetic identities, mocked registries or a loopback listener.
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import { createServer as httpsServer } from "node:https";
+import { getCACertificates, setDefaultCACertificates } from "node:tls";
+import { createKernboxServer } from "../dist/server/index.js";
 import { randomBytes } from "node:crypto";
 import dns from "node:dns";
 import resolver from "node:dns/promises";
 import { once } from "node:events";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -107,7 +111,7 @@ async function fixture(t) {
   t.after(() => server.close());
   const origin = "http://127.0.0.1:" + server.address().port;
   const api = (path, opts) => fetch(origin + path, { redirect: "manual", ...opts });
-  const session = async user => ({ cookie: auth.sessionCookieName + "=" + await auth.signSession(user) });
+  const session = async user => ({ origin: config.appOrigin, cookie: auth.sessionCookieName + "=" + await auth.signSession(user) });
   return { config, oauth, auth, api, session };
 }
 
@@ -161,4 +165,150 @@ test("MCP operators can remove only idle pending entries and disable new registr
   assert.equal(consent.status, 200);
   assert.equal((await api(admin + "/" + next.client_id, { method: "DELETE", headers })).status, 409);
   assert.ok(await oauth.getClient(next.client_id));
+});
+
+test("admin writes require the exact configured origin through the full server middleware", async t => {
+  const dataDir = await mkdtemp(join(tmpdir(), "kbx-security-"));
+  const appOrigin = "https://admin.example:9443";
+  const app = await createKernboxServer({ port: 0, host: "127.0.0.1", dataDir, appOrigin,
+    localAuth: { enabled: true }, oidc: null, allowDevAuth: false, idleTimeoutMs: 0 });
+  t.after(async () => { await app.close(); await rm(dataDir, { recursive: true, force: true }); });
+  const user = await app.auth.localUsers.createUser({ username: "operator", password: randomBytes(20).toString("hex"), role: "admin" });
+  const cookie = app.auth.sessionCookieName + "=" + await app.auth.signSession({
+    id: user.id, username: user.username, role: "admin", authMode: "local"
+  });
+  const { client_id } = await app.mcpOAuth.registerClient(meta);
+  const url = "http://127.0.0.1:" + app.port;
+  const write = (method, origin) => fetch(url + admin + (method === "PUT" ? "/pause" : "/" + client_id), {
+    method, headers: { cookie, "content-type": "application/json", ...(origin ? { origin } : {}) },
+    body: method === "PUT" ? JSON.stringify({ paused: false }) : undefined
+  });
+  for (const method of ["PUT", "DELETE"]) {
+    for (const origin of [undefined, "null", url, "https://other.example", "https://admin.example", "http://admin.example:9443"]) {
+      assert.equal((await write(method, origin)).status, 403, method + " " + origin);
+    }
+    assert.ok(await app.mcpOAuth.getClient(client_id));
+    assert.equal((await write(method, appOrigin)).status, 204);
+  }
+  assert.equal(await app.mcpOAuth.getClient(client_id), null);
+});
+
+test("temporary pause protects existing clients, expires, and cannot override operator configuration", async t => {
+  const { config, api, session, oauth } = await fixture(t);
+  const headers = await session({ id: "operator-id", username: "qa", authMode: "oidc" });
+  const client = await oauth.registerClient(meta);
+  const change = (paused, h = headers) => api(admin + "/pause", { method: "PUT",
+    headers: { ...h, "content-type": "application/json" }, body: JSON.stringify({ paused }) });
+  const info = async () => (await api(admin, { headers })).json();
+  const discover = async () => (await (await api("/.well-known/oauth-authorization-server")).json()).registration_endpoint;
+  const register = () => api("/oauth/register", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(meta) });
+  assert.equal((await change(true, {})).status, 401);
+  assert.equal((await change(true, await session({ id: "other", username: "qa", authMode: "oidc" }))).status, 403);
+  assert.equal((await change("false")).status, 400);
+  assert.equal((await change(true)).status, 204);
+  const paused = await info();
+  assert.equal(paused.enabled, false);
+  assert.equal(await discover(), undefined);
+  const blocked = await register();
+  assert.equal(blocked.status, 503);
+  assert.ok(Number(blocked.headers.get("retry-after")) > 0);
+  assert.equal((await info()).rejected.paused, 1);
+  assert.ok(await oauth.getClient(client.client_id));
+  assert.equal((await change(true)).status, 204);
+  assert.equal((await info()).pausedUntil, paused.pausedUntil);
+  assert.equal((await change(false)).status, 204);
+  assert.ok(await discover());
+  assert.equal((await register()).status, 201);
+  assert.equal((await change(true)).status, 204);
+  const clock = t.mock.method(Date, "now", () => paused.pausedUntil + 60000);
+  assert.equal((await info()).pausedUntil, null);
+  assert.ok(await discover());
+  clock.mock.restore();
+  config.mcpRegistrationEnabled = false;
+  assert.equal((await change(false)).status, 409);
+  assert.equal((await register()).status, 403);
+});
+
+test("bad metadata consumes the source limit only and the panel reports aggregate pressure", async t => {
+  const { api, session } = await fixture(t);
+  const headers = await session({ id: "operator-id", username: "qa", authMode: "oidc" });
+  const info = async () => (await api(admin, { headers })).json();
+  const send = body => api("/oauth/register", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+  for (let i = 0; i < 7; i++) assert.equal((await send({})).status, 400);
+  assert.equal((await send(meta)).status, 201);
+  assert.equal((await send(meta)).status, 429);
+  const data = await info();
+  assert.equal(data.window.accepted, 1);
+  assert.equal(data.rejected.limited, 1);
+  assert.equal(data.pending.length, 1);
+  assert.ok(!JSON.stringify(data).includes("127.0.0.1"));
+  t.mock.method(Date, "now", () => data.window.nextExpiry + 1);
+  assert.equal((await info()).window.accepted, 0);
+  assert.equal((await send(meta)).status, 201);
+});
+
+test("OCI uses verified HTTPS for registry, token and download redirects with real sockets", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "kbx-security-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const key = join(dir, "key.pem"), cert = join(dir, "cert.pem");
+  execFileSync("openssl", ["req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", key,
+    "-out", cert, "-days", "1", "-subj", "/CN=localhost", "-addext", "subjectAltName=DNS:localhost"], { stdio: "ignore" });
+  const tls = { key: await readFile(key), cert: await readFile(cert, "utf8") };
+  const roots = getCACertificates("default");
+  t.after(() => setDefaultCACertificates(roots));
+  setDefaultCACertificates([tls.cert]);
+  const seen = [];
+  const listen = async (name, handler) => {
+    const server = httpsServer(tls, (req, res) => {
+      seen.push([name, req.socket.servername, req.headers.authorization?.split(" ")[0] || "none"]);
+      handler(req, res);
+    }).listen(0, "127.0.0.1");
+    await once(server, "listening");
+    t.after(() => server.close());
+    return "https://localhost:" + server.address().port;
+  };
+  const cdn = await listen("cdn", (_req, res) => res.writeHead(404).end());
+  let external = true;
+  const issuer = await listen("issuer", (req, res) => {
+    if (req.url.startsWith("/token")) res.writeHead(307, { location: "/continue" }).end();
+    else if (external) res.writeHead(302, { location: cdn + "/invalid" }).end();
+    else res.end(JSON.stringify({ token: "fixture" }));
+  });
+  const registry = await listen("registry", (req, res) => {
+    if (!req.headers.authorization) res.writeHead(401, { "www-authenticate": 'Bearer realm="' + issuer + '/token"' }).end();
+    else res.writeHead(307, { location: cdn + "/object" }).end();
+  });
+  const opts = { image: new URL(registry).host + "/test/image", auth: { username: "fixture", password: "dummy" },
+    allowPrivateNetwork: true, outputExt4Path: "unused" };
+  await assert.rejects(importOciImageToExt4(opts), /untrusted OCI token service/);
+  assert.deepEqual(seen.splice(0), [["registry", "localhost", "none"]]);
+  const trusted = { ...opts, tokenTrust: parseOciTokenTrust(registry + "=" + issuer) };
+  for (const auth of [opts.auth, undefined]) {
+    await assert.rejects(importOciImageToExt4({ ...trusted, auth }), /cross-origin OCI token redirect/);
+    const scheme = auth ? "Basic" : "none";
+    assert.deepEqual(seen.splice(0), [["registry", "localhost", "none"], ["issuer", "localhost", scheme], ["issuer", "localhost", scheme]]);
+  }
+  external = false;
+  await assert.rejects(importOciImageToExt4(trusted), /HTTP 404/);
+  assert.deepEqual(seen, [["registry", "localhost", "none"], ["issuer", "localhost", "Basic"],
+    ["issuer", "localhost", "Basic"], ["registry", "localhost", "Bearer"], ["cdn", "localhost", "none"]]);
+});
+
+
+test("capacity rejections preserve the rolling budget and removing idle entries frees only storage", async t => {
+  const { api, oauth, session } = await fixture(t);
+  const headers = await session({ id: "operator-id", username: "qa", authMode: "oidc" });
+  const info = async () => (await api(admin, { headers })).json();
+  const send = () => api("/oauth/register", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(meta) });
+  for (let i = 0; i < 32; i++) await oauth.registerClient(meta);
+  assert.equal((await send()).status, 503);
+  const full = await info();
+  assert.equal(full.rejected.capacity, 1);
+  assert.equal(full.window.accepted, 0);
+  const remove = id => api(admin + "/" + id, { method: "DELETE", headers });
+  assert.equal((await remove(full.pending[0].id)).status, 204);
+  const accepted = await send();
+  assert.equal(accepted.status, 201);
+  assert.equal((await remove((await accepted.json()).client_id)).status, 204);
+  assert.equal((await info()).window.accepted, 1);
 });

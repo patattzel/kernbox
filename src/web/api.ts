@@ -38,6 +38,10 @@ export interface McpRegistrations {
   total: number;
   capacity: number;
   pendingCapacity: number;
+  configured: boolean;
+  pausedUntil: number | null;
+  window: { accepted: number; limit: number; perSource: number; nextExpiry: number | null };
+  rejected: { limited: number; capacity: number; paused: number };
   pending: { id: string; name: string; expiresAt: number; busy: boolean }[];
 }
 
@@ -444,6 +448,8 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  pauseMcpRegistrations: (paused: boolean) =>
+    requestJson<void>("/api/admin/mcp/registrations/pause", { method: "PUT", body: JSON.stringify({ paused }) }),
   mcpRegistrations: () => requestJson<McpRegistrations>("/api/admin/mcp/registrations"),
   removeMcpRegistration: (id: string) =>
     requestJson<void>(`/api/admin/mcp/registrations/${encodeURIComponent(id)}`, { method: "DELETE" }),

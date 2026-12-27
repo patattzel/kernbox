@@ -17,9 +17,13 @@ const AUTH_CODE_TTL_MS = 60_000; // 60 seconds
 const CONSENT_TTL_MS = 10 * 60_000; // 10 minutes
 const MAX_REGISTERED_CLIENTS = 128;
 const MAX_PENDING_CLIENTS = 32;
+const SOURCE_LIMIT = 8;
+const GLOBAL_LIMIT = 32;
+const MAX_TRACKED_ATTEMPTS = 1024;
 const REGISTRATION_WINDOW_MS = 15 * 60_000;
 const PENDING_CLIENT_TTL_MS = REGISTRATION_WINDOW_MS;
 class RegistrationCapacityError extends Error {}
+class RegistrationRateError extends Error {}
 
 const MAX_STORED_TOKENS = 512;
 
@@ -205,7 +209,10 @@ export class McpOAuthService {
   private clients: OAuthClientRecord[] = [];
   private tokens: StoredOAuthToken[] = [];
   private loading?: Promise<void>;
-  private readonly registrations: { ip: string; at: number }[] = [];
+  private readonly attempts: { ip: string; at: number }[] = [];
+  private readonly registrations: number[] = [];
+  private pausedUntil = 0;
+  private readonly rejected = { limited: 0, capacity: 0, paused: 0 };
   private writeQueue: Promise<void> = Promise.resolve();
   private readonly authCodes = new Map<string, AuthCodeRecord>();
   private readonly consentTxs = new Map<string, ConsentTxRecord>();
@@ -302,15 +309,24 @@ export class McpOAuthService {
     }
   }
 
-  private allowRegistration(req: Request): boolean {
+  private pruneAttempts(now: number): void {
+    const since = now - REGISTRATION_WINDOW_MS;
+    while (this.attempts.length && this.attempts[0].at <= since) this.attempts.shift();
+    while (this.registrations.length && this.registrations[0] <= since) this.registrations.shift();
+  }
+
+  private get registrationOpen(): boolean {
+    return this.config.mcpRegistrationEnabled && Date.now() >= this.pausedUntil;
+  }
+
+  private allowAttempt(req: Request): boolean {
     const now = Date.now();
-    // Without a configured reverse proxy the socket peer is the only trusted source.
+    this.pruneAttempts(now);
+    // Only explicitly configured proxies can supply the client address.
     const ip = (this.config.cloudronProxyIps.length ? req.ip : req.socket.remoteAddress) ?? "unknown";
-    while (this.registrations.length && this.registrations[0].at <= now - REGISTRATION_WINDOW_MS) {
-      this.registrations.shift();
-    }
-    if (this.registrations.length >= 32 || this.registrations.filter(r => r.ip === ip).length >= 8) return false;
-    this.registrations.push({ ip, at: now });
+    if (this.attempts.length >= MAX_TRACKED_ATTEMPTS ||
+        this.attempts.filter(r => r.ip === ip).length >= SOURCE_LIMIT) return false;
+    this.attempts.push({ ip, at: now });
     return true;
   }
 
@@ -327,8 +343,15 @@ export class McpOAuthService {
   private async pendingSnapshot() {
     await this.load();
     const active = this.prunePendingClients();
+    const now = Date.now();
+    this.pruneAttempts(now);
     return {
-      enabled: this.config.mcpRegistrationEnabled,
+      enabled: this.registrationOpen,
+      configured: this.config.mcpRegistrationEnabled,
+      pausedUntil: this.pausedUntil > now ? this.pausedUntil : null,
+      window: { accepted: this.registrations.length, limit: GLOBAL_LIMIT, perSource: SOURCE_LIMIT,
+        nextExpiry: this.registrations.length ? this.registrations[0] + REGISTRATION_WINDOW_MS : null },
+      rejected: { ...this.rejected },
       total: this.clients.length,
       capacity: MAX_REGISTERED_CLIENTS,
       pendingCapacity: MAX_PENDING_CLIENTS,
@@ -362,6 +385,10 @@ export class McpOAuthService {
     client_id_issued_at: number;
   }> {
     await this.load();
+    return this.createClient(body);
+  }
+
+  private async createClient(body: Record<string, unknown>, dynamic = false) {
     const rawRedirects = body.redirect_uris;
     if (!Array.isArray(rawRedirects) || rawRedirects.length === 0 || rawRedirects.length > 16) {
       throw new Error("redirect_uris must be a non-empty array of valid URIs");
@@ -390,12 +417,15 @@ export class McpOAuthService {
       tokenEndpointAuthMethod !== "none" ? `kbx_secret_${crypto.randomBytes(24).toString("base64url")}` : undefined;
     const nowIso = new Date().toISOString();
 
+    // Charge the global quota only for valid registrations, before the first await.
+    if (dynamic && this.registrations.length >= GLOBAL_LIMIT) throw new RegistrationRateError();
     this.prunePendingClients();
     if (this.clients.length >= MAX_REGISTERED_CLIENTS ||
         this.clients.filter(c => c.pendingUntil).length >= MAX_PENDING_CLIENTS) {
       throw new RegistrationCapacityError("OAuth client registration capacity reached");
     }
 
+    if (dynamic) this.registrations.push(Date.now());
     this.clients.push({
       clientId,
       clientSecretHash: clientSecret ? sha256Hex(clientSecret) : undefined,
@@ -598,7 +628,7 @@ export class McpOAuthService {
         issuer: base,
         authorization_endpoint: `${base}/oauth/authorize`,
         token_endpoint: `${base}/oauth/token`,
-        ...(this.config.mcpRegistrationEnabled ? { registration_endpoint: `${base}/oauth/register` } : {}),
+        ...(this.registrationOpen ? { registration_endpoint: `${base}/oauth/register` } : {}),
         revocation_endpoint: `${base}/oauth/revoke`,
         response_types_supported: ["code"],
         grant_types_supported: ["authorization_code", "refresh_token"],
@@ -631,10 +661,27 @@ export class McpOAuthService {
         res.status(ctx ? 403 : 401).json({ error: "MCP administrator session required" });
         return;
       }
+      if (req.method !== "GET" && req.method !== "HEAD" && req.headers.origin !== new URL(this.issuerUrl).origin) {
+        res.status(403).json({ error: "Exact application Origin required" });
+        return;
+      }
       next();
     });
     router.get(adminPath, async (_req, res) => {
       res.json(await this.pendingSnapshot());
+    });
+    router.put(`${adminPath}/pause`, express.json({ limit: "1kb" }), (req, res) => {
+      if (!this.config.mcpRegistrationEnabled) {
+        res.status(409).json({ error: "Registration is disabled by server configuration" });
+        return;
+      }
+      if (typeof req.body?.paused !== "boolean") {
+        res.status(400).json({ error: "Expected a boolean paused field" });
+        return;
+      }
+      if (!req.body.paused) this.pausedUntil = 0;
+      else if (this.registrationOpen) this.pausedUntil = Date.now() + REGISTRATION_WINDOW_MS;
+      res.status(204).end();
     });
     router.delete(`${adminPath}/:id`, async (req, res) => {
       if (!await this.removePending(req.params.id)) {
@@ -654,15 +701,25 @@ export class McpOAuthService {
           res.status(403).json({ error: "access_denied", error_description: "New client registration is disabled" });
           return;
         }
-        if (!this.allowRegistration(req)) {
+        await this.load();
+        if (!this.registrationOpen) {
+          this.rejected.paused++;
+          res.setHeader("Retry-After", String(Math.max(1, Math.ceil((this.pausedUntil - Date.now()) / 1000))));
+          res.status(503).json({ error: "temporarily_unavailable" });
+          return;
+        }
+        if (!this.allowAttempt(req)) throw new RegistrationRateError();
+        const result = await this.createClient(body, true);
+        res.status(201).json(result);
+      } catch (err) {
+        if (err instanceof RegistrationRateError) {
+          this.rejected.limited++;
           res.setHeader("Retry-After", String(REGISTRATION_WINDOW_MS / 1000));
           res.status(429).json({ error: "temporarily_unavailable" });
           return;
         }
-        const result = await this.registerClient(body);
-        res.status(201).json(result);
-      } catch (err) {
         if (err instanceof RegistrationCapacityError) {
+          this.rejected.capacity++;
           res.status(503).json({ error: "temporarily_unavailable", error_description: err.message });
           return;
         }

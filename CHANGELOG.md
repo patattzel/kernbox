@@ -2,6 +2,18 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.21.4] - 2026-12-27
+
+### MCP administration
+
+- Require the exact application Origin for admin changes, including removal of pending registrations.
+- Show registration usage and rejection counts in **API & MCP**. Operators can pause new registrations for 15 minutes or until restart, and resume early. A server-wide disable setting always wins.
+- Keep invalid client metadata out of the global registration quota while retaining per-source limits. Existing clients and grants are unaffected. Cloudron operators still opt in by OIDC subject ID.
+
+### Tests
+
+- Exercise the full admin middleware, rate limits, capacity, pause and recovery. Test OCI token redirects, TLS hostname handling and credential isolation with three real local HTTPS endpoints in CI.
+
 ## [0.21.3] - 2026-12-27
 
 ### Security

@@ -5247,7 +5247,16 @@ function renderModal(): void {
         try {
           const info = await api.mcpRegistrations();
           if (current !== revision) return;
-          pending.innerHTML = `<p>${info.enabled ? "Open" : "Disabled"} · ${info.total}/${info.capacity} clients · ${info.pending.length}/${info.pendingCapacity} pending</p>` +
+          const status = !info.configured ? "Disabled by server configuration" : info.pausedUntil
+            ? "Paused until " + new Date(info.pausedUntil).toLocaleTimeString() : "Open";
+          const stats = info.window;
+          const full = info.total >= info.capacity || info.pending.length >= info.pendingCapacity;
+          pending.innerHTML = `<p><strong>${status}</strong> · ${info.total}/${info.capacity} clients · ${info.pending.length}/${info.pendingCapacity} pending</p>
+            <p>Last 15 min · ${stats.accepted}/${stats.limit} registered · ${stats.perSource} attempts per IP</p>
+            <p class="secret-meta">Rejected since startup · ${info.rejected.limited} rate limited · ${info.rejected.capacity} at capacity · ${info.rejected.paused} while paused</p>
+            ${full ? "<p>Capacity reached. Review idle registrations below.</p>" : ""}
+            ${stats.accepted >= stats.limit && stats.nextExpiry ? `<p>Global limit reached. Next slot at ${new Date(stats.nextExpiry).toLocaleTimeString()}. Removing a client does not reset this limit.</p>` : ""}
+            ${info.configured ? `<button type="button" class="btn btn-sm" id="mcp-pause">${info.pausedUntil ? "Resume registrations" : "Pause registrations for 15 min"}</button>` : ""}` +
             info.pending.map(c => `<div class="secret-row">
               <div style="min-width:0;overflow-wrap:anywhere;">
                 <strong>${escapeHtml(c.name)}</strong>
@@ -5255,6 +5264,18 @@ function renderModal(): void {
               </div>
               <button type="button" class="btn btn-danger btn-sm" data-registration="${escapeHtml(c.id)}" ${c.busy ? "disabled" : ""}>Remove</button>
             </div>`).join("");
+          const pause = pending.querySelector<HTMLButtonElement>("#mcp-pause");
+          if (pause) pause.onclick = async () => {
+            const paused = !info.pausedUntil;
+            if (!confirm(paused ? "Pause new MCP registrations for 15 minutes or until restart? Existing clients stay connected." : "Resume new MCP registrations now?")) return;
+            pause.disabled = true;
+            try {
+              await api.pauseMcpRegistrations(paused);
+            } catch (err) {
+              toast(err instanceof Error ? err.message : String(err), "error");
+            }
+            await refresh();
+          };
           pending.querySelectorAll<HTMLButtonElement>("[data-registration]").forEach(button => {
             button.onclick = async () => {
               const id = button.dataset.registration!;
