@@ -3,21 +3,18 @@ layout: home
 
 hero:
   name: Kernbox
-  text: Personal Linux playgrounds on Cloudron & Docker.
-  tagline: Boot isolated Alpine, Debian 13, BusyBox, or imported linux/arm64 OCI VMs in under a second — with VS Code/Cursor Remote-SSH, Wayland (wland) multi-window desktops, Auto-Hibernate, and MCP 2026 (30 tools).
-  image:
-    src: /logo.png
-    alt: Kernbox Logo
+  text: Give each agent its own Linux machine.
+  tagline: Connect over MCP, run commands in an isolated VM and open a Wayland desktop in your browser. Each machine runs its own Linux kernel in WebAssembly.
   actions:
     - theme: brand
-      text: What Can Kernbox Do?
-      link: /guide/what-is-kernbox
+      text: Install Kernbox
+      link: /guide/getting-started
     - theme: alt
-      text: Real-World Recipes
-      link: /guide/recipes
+      text: Feature tour · 36s
+      link: /guide/what-is-kernbox#feature-tour
     - theme: alt
-      text: Custom Domains & ZeroNetX
-      link: /guide/custom-domains
+      text: Connect an agent
+      link: /guide/api-and-mcp
 
 features:
   - icon:
@@ -113,8 +110,8 @@ These recordings show Kernbox v0.20.0 with a local demo account and a live Alpin
     <p>Run root-path web apps like ZeroNetX, Grafana, JupyterLab, or code-server on their own Cloudron alias domains (or standalone reverse proxy domains) — with Wake-on-Request and strict <code>__Host-</code> cookie isolation.</p>
   </div>
   <div class="kb-card">
-    <h4><a href="./guide/getting-started">Install on Cloudron & Docker →</a></h4>
-    <p>Deploy on Cloudron or Standalone Docker Compose with Local Auth or Generic OIDC, understand <code>/work</code> and <code>kwdata.img</code>, and tune quotas in <code>/app/data/env.sh</code> or <code>.env</code>.</p>
+    <h4><a href="./guide/getting-started">Installation options →</a></h4>
+    <p>Install from the Cloudron catalog or run Kernbox with the CLI, systemd, Proxmox LXC, Helm or Docker Compose.</p>
   </div>
   <div class="kb-card">
     <h4><a href="./guide/faq">FAQ & Honest Limitations →</a></h4>

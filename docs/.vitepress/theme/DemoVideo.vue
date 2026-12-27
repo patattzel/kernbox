@@ -7,44 +7,41 @@ defineProps<{
   caption?: string;
   duration?: string;
   compact?: boolean;
+  square?: boolean;
 }>();
 
 const videoEl = ref<HTMLVideoElement | null>(null);
-const playing = ref(false);
+const started = ref(false);
 
-function togglePlay() {
-  const v = videoEl.value;
-  if (!v) return;
-  if (v.paused) {
-    v.play().catch(() => {});
-  } else {
-    v.pause();
-  }
+function play() {
+  videoEl.value?.play().catch(() => {
+    // Leave native controls available if the browser blocks playback.
+    started.value = true;
+  });
 }
 </script>
 
 <template>
-  <figure class="kb-video-frame" :class="{ 'kb-video-compact': compact }">
+  <figure class="kb-video-frame" :class="{ 'kb-video-compact': compact, 'kb-video-square': square }">
     <div class="kb-video-stage">
       <video
         ref="videoEl"
         :src="src"
         :poster="poster"
-        controls
+        :controls="started"
+        :aria-label="caption || 'Kernbox overview'"
         playsinline
-        muted
-        loop
-        preload="metadata"
-        @play="playing = true"
-        @pause="playing = false"
-        @ended="playing = false"
+        :muted="!square"
+        :loop="!square"
+        :preload="square ? 'none' : 'metadata'"
+        @play="started = true"
       />
       <button
-        v-if="!playing"
+        v-if="!started"
         type="button"
         class="kb-video-play-overlay"
-        aria-label="Play demo video"
-        @click="togglePlay"
+        :aria-label="duration ? 'Play demo video (' + duration + ')' : 'Play demo video'"
+        @click="play"
       >
         <span class="kb-play-pill">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
@@ -72,6 +69,15 @@ function togglePlay() {
   max-width: 340px;
   margin-left: auto;
   margin-right: auto;
+}
+
+.kb-video-frame.kb-video-square {
+  width: min(100%, 480px);
+  margin: 0 auto;
+}
+
+.kb-video-square video {
+  aspect-ratio: 1;
 }
 
 .kb-video-stage {

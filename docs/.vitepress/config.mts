@@ -1,9 +1,11 @@
 import { defineConfig } from "vitepress";
+import { version } from "../../package.json";
+
+const description = "Self-hosted Linux machines for AI agents. Connect over MCP, run a Linux kernel in WebAssembly and open a Wayland desktop. Install on Cloudron or use the CLI, systemd, Proxmox LXC, Helm or Docker Compose.";
 
 export default defineConfig({
   title: "Kernbox",
-  description:
-    "Multi-user personal Linux playgrounds on Cloudron & Docker — Server & Browser Wasm VMs, VS Code/Cursor Remote-SSH, OCI arm64 Import, Wayland (wland) & Computer-Use Desktops, Auto-Hibernate, Custom Domains, and MCP 2026 (30 tools).",
+  description,
   base: "/kernbox/",
   cleanUrls: true,
   lastUpdated: true,
@@ -17,8 +19,7 @@ export default defineConfig({
       "meta",
       {
         property: "og:description",
-        content:
-          "Boot isolated Alpine, Debian 13, BusyBox & imported linux/arm64 OCI Linux playgrounds on Cloudron or Standalone Docker — with VS Code/Cursor Remote-SSH, Wayland (wland) multi-window desktop, Auto-Hibernate, Custom Domains, and MCP 2026 (30 tools)."
+        content: description
       }
     ]
   ],
@@ -38,7 +39,7 @@ export default defineConfig({
       { text: "API & MCP", link: "/guide/api-and-mcp" },
       { text: "FAQ", link: "/guide/faq" },
       {
-        text: "v0.20.0",
+        text: `v${version}`,
         items: [
           { text: "Changelog", link: "https://github.com/patattzel/kernbox/blob/main/CHANGELOG.md" },
           { text: "GitHub Repository", link: "https://github.com/patattzel/kernbox" },
@@ -53,7 +54,7 @@ export default defineConfig({
         text: "Start Here",
         items: [
           { text: "What Can Kernbox Do?", link: "/guide/what-is-kernbox" },
-          { text: "Getting Started (Cloudron & Docker)", link: "/guide/getting-started" },
+          { text: "Getting Started", link: "/guide/getting-started" },
           { text: "Recipes & Examples", link: "/guide/recipes" }
         ]
       },
@@ -88,7 +89,7 @@ export default defineConfig({
     },
 
     footer: {
-      message: "Released under the MIT License · Powered by unkernel on Cloudron & Docker.",
+      message: "Released under the MIT License · Powered by unkernel.",
       copyright: "Kernbox Contributors"
     },
 

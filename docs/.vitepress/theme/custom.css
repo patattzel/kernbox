@@ -93,3 +93,42 @@
   color: var(--vp-c-text-2);
   line-height: 1.55;
 }
+
+/* The square video needs space of its own in the hero, unlike the floating logo. */
+.VPHomeHero.has-image .image {
+  margin: 0;
+  min-width: 0;
+}
+
+.VPHomeHero .image .image-container {
+  width: 100%;
+  height: auto;
+  transform: none;
+}
+
+.VPHomeHero #overview {
+  position: relative;
+}
+
+#feature-tour,
+#overview {
+  scroll-margin-top: calc(var(--vp-nav-height) + 16px);
+}
+
+@media (min-width: 960px) {
+  .VPHomeHero.has-image .container {
+    align-items: center;
+    gap: 40px;
+  }
+
+  .VPHomeHero.has-image .main {
+    width: 52%;
+  }
+}
+
+@media (max-width: 959px) {
+  .VPHomeHero.has-image .image {
+    order: 3;
+    margin-top: 32px;
+  }
+}

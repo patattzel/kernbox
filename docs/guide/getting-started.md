@@ -1,6 +1,6 @@
-# Getting Started (Cloudron & Standalone Docker)
+# Getting Started
 
-Kernbox runs first-class on **Cloudron** (using the dedicated root `Dockerfile`, `start.sh`, and `CloudronManifest.json`) and can also be self-hosted anywhere via **Standalone Docker Compose** (`Dockerfile.standalone`, `docker-compose.yml`, and `.env.standalone.example`). Neither deployment requires root privileges, KVM, or a Docker socket.
+Install Kernbox from the Cloudron catalog or run it on your own infrastructure with Docker Compose, the CLI, systemd, Proxmox LXC or Helm. Kernbox runs its guests without KVM or access to the host Docker socket.
 
 ---
 

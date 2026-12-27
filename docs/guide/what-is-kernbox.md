@@ -1,4 +1,6 @@
 <script setup>
+import tourVideo from '../showcase-tour.mp4'
+import tourPoster from '../showcase-tour.webp'
 import showcaseVideo from '../showcase.mp4'
 import domainsVideo from '../showcase-domains.mp4'
 import mobileVideo from '../showcase-mobile.mp4'
@@ -9,11 +11,21 @@ import posterMobile from '../screenshot-mobile.png'
 
 # What Can Kernbox Do?
 
-Whether you run it on **Cloudron** or self-host it anywhere via **Standalone Docker Compose**, the easiest way to think about Kernbox is: **your own self-hosted fleet of lightweight, disposable-or-persistent Linux machines inside a single normal, unprivileged app.**
+Kernbox gives people and AI agents their own Linux machines on a server you control. An agent can [connect over MCP](./api-and-mcp), create a VM and run commands. You can open the same machine in your browser to inspect files or use a Wayland desktop.
 
-Under the hood, each VM runs a real Linux 7.x kernel compiled to WebAssembly via [unkernel](https://github.com/pithings/unkernel). That means **no privileged Docker container**, **no KVM requirement**, and **sub-second boot times** — even on modest VPS hosts. On Cloudron, every user logs in automatically with their Cloudron account (OIDC); on Standalone Docker, Kernbox includes built-in **Local Accounts** and **Generic OIDC SSO** (Authentik, Authelia, Keycloak, Pocket ID, Zitadel, Google, and more) with strict per-user isolation.
+## Feature tour
 
-Here is a plain-English tour of what you can actually *do* with it today.
+<DemoVideo
+  :src="tourVideo"
+  :poster="tourPoster"
+  square
+  duration="0:36"
+  caption="Kernbox v0.21.4 · See an agent create a machine, send desktop input and run commands. Explore Wayland, Git workspaces, OCI imports, automatic hibernation and MCP registration controls."
+/>
+
+Each VM runs its own Linux kernel in WebAssembly via [unkernel](https://github.com/pithings/unkernel). Guests run without KVM, privileged containers or access to the Docker socket. For automated clicks and screenshots, choose the [Computer-Use desktop](./compute-and-storage) with the framebuffer backend.
+
+[Install Kernbox](./getting-started) from the Cloudron catalog or use the CLI, systemd, Proxmox LXC, Helm or Docker Compose.
 
 ---
 

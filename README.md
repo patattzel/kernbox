@@ -5,11 +5,17 @@
 <h1 align="center">Kernbox</h1>
 
 <p align="center">
-  <strong>Multi-user personal Linux playgrounds &amp; AI agent sandboxes for Cloudron &amp; Standalone Docker, powered by <a href="https://github.com/pithings/unkernel">unkernel</a>.</strong>
+  <strong>Self-hosted Linux machines for AI agents and developers.</strong>
 </p>
 
 <p align="center">
-  Boot isolated Alpine Linux, Debian 13, BusyBox, or imported <code>linux/arm64</code> OCI container images in under a second — with Cloudron OIDC, Generic OIDC (Authentik/Authelia/Keycloak/Pocket ID), or built-in Local Auth, SSH-over-WebSocket for VS Code / Cursor Remote-SSH, Scale-to-Zero Auto-Hibernate, Framebuffer &amp; <code>wland</code> Wayland Desktops, AES-256-GCM encrypted secrets, persistent storage, and an MCP 2026 server (OAuth 2.1, Tasks, Elicitation, Resources, Prompts &amp; 30 tools).
+  Connect an agent over MCP, give it an isolated VM and open a Wayland desktop in your browser. Each VM runs its own Linux kernel in WebAssembly via <a href="https://github.com/pithings/unkernel">unkernel</a>. Install from the Cloudron catalog or use the CLI, systemd, Proxmox LXC, Helm or Docker Compose.
+</p>
+
+<p align="center">
+  <a href="https://patattzel.github.io/kernbox/#overview"><img src="docs/showcase-intro.webp" alt="Watch the 20-second Kernbox overview" width="340" /></a><br/>
+  <a href="https://patattzel.github.io/kernbox/#overview">▶ Overview · 20 s</a> &nbsp; · &nbsp;
+  <a href="https://patattzel.github.io/kernbox/guide/what-is-kernbox#feature-tour">▶ Feature tour · 36 s</a>
 </p>
 
 <p align="center">
@@ -20,7 +26,11 @@
 
 **Updating saved templates to v0.20.1** — In Templates & Blueprints, review local recipe changes before choosing **Update Preset**. Create a new VM from the rebuilt template to use the updated launcher. Existing VM disks stay unchanged. The Wayland preset starts foot when you open Desktop. Browser VMs run the startup command on fresh boots.
 
-## Kernbox v0.20.0 in action
+## Kernbox in action
+
+The [v0.21.4 feature tour](https://patattzel.github.io/kernbox/guide/what-is-kernbox#feature-tour) covers MCP, desktop input, Wayland, Git workspaces, OCI images, auto-hibernate and registration controls.
+
+### Earlier walkthroughs (v0.20.0)
 
 | Recording | Walkthrough | Duration |
 | --- | --- | --- |
