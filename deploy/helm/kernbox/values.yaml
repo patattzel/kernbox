@@ -57,6 +57,9 @@ config:
   allowPrivateNetwork: "false"
   # Optional: comma-separated sibling hostnames allowed to resolve to private IPs
   allowedPrivateHosts: ""
+  ociTrustedTokenOrigins: ""
+  mcpRegistrationEnabled: "true"
+  mcpAdminOidcSubjects: ""
   # Optional: Generic OIDC issuer & provider name (store OIDC_CLIENT_SECRET in existingSecret)
   oidcIssuer: ""
   oidcClientId: ""

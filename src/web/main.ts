@@ -5175,6 +5175,13 @@ function renderModal(): void {
 
           <div class="secret-list" style="margin:0 0 14px;">${tokensHtml}</div>
 
+          ${state.auth?.canManageMcpClients ? `
+            <details id="mcp-admin" style="margin-bottom:16px;">
+              <summary style="cursor:pointer;">Pending MCP registrations · Admin</summary>
+              <p>Unconfirmed clients expire after 15 minutes. Removing a pending registration requires the client to register again.</p>
+              <button type="button" class="btn btn-sm" id="refresh-mcp">Refresh</button>
+              <div id="mcp-pending" aria-live="polite"></div>
+            </details>` : ""}
           <form id="token-create-form" style="border-top:1px solid var(--border);padding-top:12px;">
             <div class="token-create-grid">
               <div class="field" style="margin:0;">
@@ -5230,6 +5237,44 @@ function renderModal(): void {
       state.modal = null;
       renderModal();
     });
+    const adminPanel = layer.querySelector<HTMLDetailsElement>("#mcp-admin");
+    const pending = layer.querySelector<HTMLElement>("#mcp-pending");
+    if (adminPanel && pending) {
+      let revision = 0;
+      const refresh = async () => {
+        const current = ++revision;
+        pending.textContent = "Loading registrations…";
+        try {
+          const info = await api.mcpRegistrations();
+          if (current !== revision) return;
+          pending.innerHTML = `<p>${info.enabled ? "Open" : "Disabled"} · ${info.total}/${info.capacity} clients · ${info.pending.length}/${info.pendingCapacity} pending</p>` +
+            info.pending.map(c => `<div class="secret-row">
+              <div style="min-width:0;overflow-wrap:anywhere;">
+                <strong>${escapeHtml(c.name)}</strong>
+                <div class="secret-meta">${escapeHtml(c.id.slice(-8))} · ${c.busy ? "Authorization in progress" : "Expires " + new Date(c.expiresAt).toLocaleTimeString()}</div>
+              </div>
+              <button type="button" class="btn btn-danger btn-sm" data-registration="${escapeHtml(c.id)}" ${c.busy ? "disabled" : ""}>Remove</button>
+            </div>`).join("");
+          pending.querySelectorAll<HTMLButtonElement>("[data-registration]").forEach(button => {
+            button.onclick = async () => {
+              const id = button.dataset.registration!;
+              if (!confirm(`Remove pending MCP registration ending in ${id.slice(-8)}?`)) return;
+              button.disabled = true;
+              try {
+                await api.removeMcpRegistration(id);
+              } catch (err) {
+                toast(err instanceof Error ? err.message : String(err), "error");
+              }
+              await refresh();
+            };
+          });
+        } catch (err) {
+          if (current === revision) pending.textContent = err instanceof Error ? err.message : String(err);
+        }
+      };
+      adminPanel.ontoggle = () => { if (adminPanel.open) void refresh(); };
+      layer.querySelector("#refresh-mcp")?.addEventListener("click", refresh);
+    }
     layer.querySelector("#copy-new-token")?.addEventListener("click", async () => {
       if (!rawToken) return;
       try {

@@ -2630,6 +2630,7 @@ export class VmManager {
       try {
         await fsp.mkdir(tmpDir, { recursive: true, mode: 0o700 });
         const result = await importOciImageToExt4({
+          tokenTrust: this.config.ociTokenTrust,
           image: parsedRef.raw,
           outputExt4Path: tmpDistroExt4,
           tempDir: tmpDir,
@@ -2889,6 +2890,7 @@ export class VmManager {
               const tmpDistroExt4 = path.join(tmpDir, "distro.ext4");
               const tmpDisk = path.join(tmpDir, "kwdata.img");
               const ociRes = await importOciImageToExt4({
+                tokenTrust: this.config.ociTokenTrust,
                 image: devc.image,
                 outputExt4Path: tmpDistroExt4,
                 tempDir: tmpDir,

@@ -18,7 +18,7 @@ const CONSENT_TTL_MS = 10 * 60_000; // 10 minutes
 const MAX_REGISTERED_CLIENTS = 128;
 const MAX_PENDING_CLIENTS = 32;
 const REGISTRATION_WINDOW_MS = 15 * 60_000;
-const PENDING_CLIENT_TTL_MS = 24 * 60 * 60_000;
+const PENDING_CLIENT_TTL_MS = REGISTRATION_WINDOW_MS;
 class RegistrationCapacityError extends Error {}
 
 const MAX_STORED_TOKENS = 512;
@@ -242,6 +242,12 @@ export class McpOAuthService {
       const parsed = JSON.parse(raw) as { clients?: OAuthClientRecord[] };
       if (Array.isArray(parsed.clients)) {
         this.clients = parsed.clients.filter((c) => Boolean(c && c.clientId && Array.isArray(c.redirectUris)));
+        // Apply the shorter window to pending 0.21.2 records without expiring confirmed or legacy IDs.
+        for (const client of this.clients) {
+          if (client.pendingUntil && Number.isFinite(Date.parse(client.createdAt))) {
+            client.pendingUntil = Math.min(client.pendingUntil, Date.parse(client.createdAt) + PENDING_CLIENT_TTL_MS);
+          }
+        }
       }
     } catch {
       this.clients = [];
@@ -308,13 +314,38 @@ export class McpOAuthService {
     return true;
   }
 
-  private prunePendingClients(): void {
+  private prunePendingClients(): Set<string> {
     this.pruneEphemeral();
     const now = Date.now();
     const active = new Set(this.tokens.filter(t => !t.revoked && Date.parse(t.refreshExpiresAt) > now).map(t => t.clientId));
     for (const tx of this.consentTxs.values()) active.add(tx.clientId);
     for (const code of this.authCodes.values()) active.add(code.clientId);
     this.clients = this.clients.filter(c => !c.pendingUntil || c.pendingUntil > now || active.has(c.clientId));
+    return active;
+  }
+
+  private async pendingSnapshot() {
+    await this.load();
+    const active = this.prunePendingClients();
+    return {
+      enabled: this.config.mcpRegistrationEnabled,
+      total: this.clients.length,
+      capacity: MAX_REGISTERED_CLIENTS,
+      pendingCapacity: MAX_PENDING_CLIENTS,
+      pending: this.clients.filter(c => c.pendingUntil).map(c => ({
+        id: c.clientId, name: c.clientName, expiresAt: c.pendingUntil!, busy: active.has(c.clientId)
+      }))
+    };
+  }
+
+  private async removePending(id: string): Promise<boolean> {
+    await this.load();
+    const active = this.prunePendingClients();
+    const index = this.clients.findIndex(c => c.clientId === id && c.pendingUntil);
+    if (index < 0 || active.has(id)) return false;
+    this.clients.splice(index, 1);
+    await this.persistClients();
+    return true;
   }
 
   /**
@@ -567,7 +598,7 @@ export class McpOAuthService {
         issuer: base,
         authorization_endpoint: `${base}/oauth/authorize`,
         token_endpoint: `${base}/oauth/token`,
-        registration_endpoint: `${base}/oauth/register`,
+        ...(this.config.mcpRegistrationEnabled ? { registration_endpoint: `${base}/oauth/register` } : {}),
         revocation_endpoint: `${base}/oauth/revoke`,
         response_types_supported: ["code"],
         grant_types_supported: ["authorization_code", "refresh_token"],
@@ -592,12 +623,37 @@ export class McpOAuthService {
       });
     }
 
+    const adminPath = "/api/admin/mcp/registrations";
+    router.use(adminPath, async (req, res, next) => {
+      res.setHeader("Cache-Control", "no-store");
+      const ctx = await auth.authenticateRequestContext(req);
+      if (!ctx || ctx.authKind !== "session" || !(await auth.canManageMcpClients(ctx.user))) {
+        res.status(ctx ? 403 : 401).json({ error: "MCP administrator session required" });
+        return;
+      }
+      next();
+    });
+    router.get(adminPath, async (_req, res) => {
+      res.json(await this.pendingSnapshot());
+    });
+    router.delete(`${adminPath}/:id`, async (req, res) => {
+      if (!await this.removePending(req.params.id)) {
+        res.status(409).json({ error: "Registration is in use or no longer pending" });
+        return;
+      }
+      res.status(204).end();
+    });
+
     // RFC 7591: Dynamic Client Registration
     router.post("/oauth/register", express.json({ limit: "32kb" }), async (req: Request, res: Response) => {
       setOAuthCorsHeaders(res);
       res.setHeader("Cache-Control", "no-store");
       try {
         const body = req.body && typeof req.body === "object" ? (req.body as Record<string, unknown>) : {};
+        if (!this.config.mcpRegistrationEnabled) {
+          res.status(403).json({ error: "access_denied", error_description: "New client registration is disabled" });
+          return;
+        }
         if (!this.allowRegistration(req)) {
           res.setHeader("Retry-After", String(REGISTRATION_WINDOW_MS / 1000));
           res.status(429).json({ error: "temporarily_unavailable" });

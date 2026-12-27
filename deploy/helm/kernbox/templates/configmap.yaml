@@ -18,6 +18,9 @@ data:
   DEFAULT_CPUS: {{ .Values.config.defaultCpus | quote }}
   MAX_CPUS_PER_INSTANCE: {{ .Values.config.maxCpusPerInstance | quote }}
   MAX_OCI_IMPORT_MB: {{ .Values.config.maxOciImportMiB | quote }}
+  OCI_TRUSTED_TOKEN_ORIGINS: {{ .Values.config.ociTrustedTokenOrigins | quote }}
+  MCP_REGISTRATION_ENABLED: {{ .Values.config.mcpRegistrationEnabled | quote }}
+  MCP_ADMIN_OIDC_SUBJECTS: {{ .Values.config.mcpAdminOidcSubjects | quote }}
   ALLOW_PRIVATE_NETWORK: {{ .Values.config.allowPrivateNetwork | quote }}
   {{- if .Values.config.allowedPrivateHosts }}
   ALLOWED_PRIVATE_HOSTS: {{ .Values.config.allowedPrivateHosts | quote }}

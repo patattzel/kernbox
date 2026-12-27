@@ -5,6 +5,28 @@ import os from "node:os";
 import path from "node:path";
 import { parseAllowedPrivateHosts } from "./safe-wisp.js";
 
+export interface OciTokenTrust {
+  registry: string;
+  tokenOrigin: string;
+}
+
+// Exact HTTPS origins only. A mapping for one registry cannot authorize another.
+export function parseOciTokenTrust(raw = ""): OciTokenTrust[] {
+  if (!raw.trim()) return [];
+  const invalid = () => new Error("OCI_TRUSTED_TOKEN_ORIGINS expects comma-separated https://registry=https://token-service pairs");
+  function origin(value: string): string {
+    if (!/^https:\/\/[a-z0-9.-]+(?::[0-9]+)?\/?$/i.test(value) || !URL.canParse(value)) throw invalid();
+    const url = new URL(value);
+    if (!url.hostname || url.port === "0") throw invalid();
+    return url.origin;
+  }
+  return raw.split(",").map(entry => {
+    const parts = entry.trim().split("=");
+    if (parts.length !== 2) throw invalid();
+    return { registry: origin(parts[0]), tokenOrigin: origin(parts[1]) };
+  });
+}
+
 const RESERVED_DOMAIN_SUFFIXES = [".local", ".internal", ".kernbox.local", ".arpa", ".invalid"] as const;
 const FQDN_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
 
@@ -84,6 +106,9 @@ export interface AppConfig {
   defaultDevUser: string;
   allowPrivateNetwork: boolean;
   allowedPrivateHosts: string[];
+  ociTokenTrust: OciTokenTrust[];
+  mcpRegistrationEnabled: boolean;
+  mcpAdminSubjects: string[];
   maxInstancesPerUser: number;
   maxRunningPerUser: number;
   defaultMemoryMiB: number;
@@ -296,6 +321,9 @@ export function loadConfig(): AppConfig {
     defaultDevUser,
     allowPrivateNetwork: boolEnv("ALLOW_PRIVATE_NETWORK", false),
     allowedPrivateHosts: parseAllowedPrivateHosts(process.env.ALLOWED_PRIVATE_HOSTS),
+    ociTokenTrust: parseOciTokenTrust(process.env.OCI_TRUSTED_TOKEN_ORIGINS),
+    mcpRegistrationEnabled: boolEnv("MCP_REGISTRATION_ENABLED", true),
+    mcpAdminSubjects: (process.env.MCP_ADMIN_OIDC_SUBJECTS || "").split(",").map(s => s.trim()).filter(Boolean),
     maxInstancesPerUser: intEnv("MAX_INSTANCES_PER_USER", 12, 1, 100),
     maxRunningPerUser: intEnv("MAX_RUNNING_PER_USER", 3, 1, 20),
     defaultMemoryMiB,

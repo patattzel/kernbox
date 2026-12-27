@@ -333,14 +333,26 @@ export class AuthService {
     return this.jwksCache;
   }
 
+  async canManageMcpClients(user: AuthUser): Promise<boolean> {
+    if (user.authMode === "oidc") {
+      return this.isOidcEnabled && this.config.mcpAdminSubjects.includes(user.id);
+    }
+    if (this.isLocalAuthEnabled && user.authMode === "local" && user.role === "admin") {
+      return (await this.localUsers.getById(user.id))?.role === "admin";
+    }
+    return false;
+  }
+
   createRouter(): Router {
     const router = express.Router();
 
     router.get("/status", async (req, res) => {
-      const user = await this.authenticateRequest(req);
+      const ctx = await this.authenticateRequestContext(req);
+      const user = ctx?.user ?? null;
       const needsLocalSetup = this.isLocalAuthEnabled ? await this.localUsers.needsSetup() : false;
       res.json({
         authenticated: user !== null,
+        canManageMcpClients: ctx?.authKind === "session" && await this.canManageMcpClients(ctx.user),
         user,
         oidcEnabled: this.isOidcEnabled,
         localAuthEnabled: this.isLocalAuthEnabled,

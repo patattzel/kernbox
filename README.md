@@ -213,7 +213,7 @@ cloudron install --location kernbox.yourdomain.com
 > **Optional: Pre-bundle Debian too**
 > By default, the Docker build pre-bundles Alpine (~4 MB) into `/app/code/distros` so Alpine boots instantly offline, while Debian (~78 MB) downloads on first use into `/app/data/cache/distros`. To bake both into the image:
 > ```bash
-> docker build --build-arg PREFETCH_DISTROS="alpine debian" -t ghcr.io/<your-user>/kernbox:0.21.2 .
+> docker build --build-arg PREFETCH_DISTROS="alpine debian" -t ghcr.io/<your-user>/kernbox:0.21.3 .
 > ```
 
 ---
@@ -290,6 +290,9 @@ On Cloudron, `start.sh` creates `/app/data/env.sh` on first boot (edit in Cloudr
 | `DEFAULT_AUTO_HIBERNATE` | `false` | Default `autoHibernate` setting for newly created instances (save live RAM checkpoint & free 100% RAM on idle instead of stopping) |
 | `WAKE_TIMEOUT_MS` | `30000` | Maximum milliseconds to wait when waking a hibernated VM for incoming HTTP/WS traffic |
 | `PUBLIC_WAKE_RATE_LIMIT` | `10` | Per-instance rate limit for unauthenticated Wake-on-Request triggers on public custom domains & `/share/` links |
+| `OCI_TRUSTED_TOKEN_ORIGINS` | *(empty)* | Comma-separated [HTTPS registry and token service pairs](https://patattzel.github.io/kernbox/guide/templates-and-blueprints.html), e.g. `https://registry.example=https://auth.example` |
+| `MCP_REGISTRATION_ENABLED` | `true` | Set to `false` to stop new dynamic registrations without revoking existing grants |
+| `MCP_ADMIN_OIDC_SUBJECTS` | *(empty)* | Comma-separated OIDC subject IDs allowed to [review pending clients](https://patattzel.github.io/kernbox/guide/api-and-mcp.html) in **API & MCP** |
 | `LOCAL_AUTH_ENABLED` | `false` *(Cloudron)* / `true` *(Docker)* | Enable built-in username/password accounts (`scrypt`, rate-limited, admin seeding) |
 | `LOCAL_AUTH_ALLOW_SIGNUP` | `false` | Allow unauthenticated visitors to self-register local accounts |
 | `LOCAL_AUTH_ADMIN_USER` / `LOCAL_AUTH_ADMIN_PASSWORD` | *(empty)* | Required on fresh Docker volumes with local authentication |

@@ -1,6 +1,6 @@
 {
   "name": "kernbox",
-  "version": "0.21.2",
+  "version": "0.21.3",
   "description": "Multi-user personal Linux playgrounds powered by unkernel, packaged as a Cloudron community app.",
   "license": "MIT",
   "type": "module",
@@ -21,7 +21,7 @@
     "start": "node dist/server/index.js",
     "typecheck": "tsc -p tsconfig.server.json --noEmit && tsc -p tsconfig.web.json --noEmit",
     "prefetch-distros": "node scripts/prefetch-distros.mjs",
-    "test": "node --import tsx --test test/*.test.ts"
+    "test": "node --import tsx --test test/*.test.ts scripts/test-security.mjs"
   },
   "dependencies": {
     "@xterm/addon-fit": "^0.10.0",
@@ -32,6 +32,7 @@
     "express": "^5.1.0",
     "jose": "^6.0.10",
     "parse5": "^8.1.1",
+    "undici": "7.30.5",
     "unkernel": "0.3.0-261211-8c60aa6",
     "wland": "0.1.0-261208-e72f4c9",
     "ws": "^8.18.1"

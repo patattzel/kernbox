@@ -45,6 +45,13 @@ export ALLOW_PRIVATE_NETWORK=false
 # Example: export ALLOWED_PRIVATE_HOSTS="rakazo.yourdomain.com,gitea.yourdomain.com"
 export ALLOWED_PRIVATE_HOSTS=""
 
+# Exact HTTPS pairs, for example https://registry.example=https://auth.example
+export OCI_TRUSTED_TOKEN_ORIGINS=""
+# Disable only new dynamic MCP registrations. Existing grants remain valid.
+export MCP_REGISTRATION_ENABLED=true
+# Comma-separated stable OIDC subject IDs allowed to manage idle registrations
+export MCP_ADMIN_OIDC_SUBJECTS=""
+
 # Maximum concurrent outbound TCP/UDP streams per VM through the Wisp relay (increase for P2P/Tor)
 export WISP_MAX_STREAMS=256
 

@@ -16,7 +16,21 @@ Saving, building, or importing a template **never** copies your Secret Vault ent
 
 ## 🐳 Import OCI Images (`linux/arm64`) — Zero Docker Daemon
 
-For private pulls, Kernbox sends credentials only to the exact HTTPS origin of the registry. Docker Hub may also use `https://auth.docker.io` for `https://registry-1.docker.io`. Other registries with separate token services need a same-origin HTTPS token endpoint for authenticated imports. Anonymous imports can still use external token services.
+### Private registries and token services
+
+Kernbox checks the registry, token server and each download redirect against the network policy. Each connection uses only IP addresses validated for that request. The original hostname is used for TLS verification. Token requests can redirect only within the token service's own origin. Blob downloads may redirect to a CDN without forwarding authorization across origins.
+
+Authenticated imports require HTTPS. By default the token endpoint must have the registry's own origin, except for Docker Hub's `https://registry-1.docker.io` and `https://auth.docker.io` pair. Anonymous pulls can still use an external token service.
+
+When a private registry uses another token host, set an exact pair on the **server**. For example, on Cloudron add this line to `/app/data/env.sh` and restart the app.
+
+```sh
+export OCI_TRUSTED_TOKEN_ORIGINS="https://registry.example:5443=https://login.example"
+```
+
+For Compose use the same variable in `.env` without `export` and recreate the container. For Helm set `config.ociTrustedTokenOrigins`. Separate multiple pairs with commas. Ports matter. Do not include credentials, paths, query strings or wildcards. Invalid pairs stop startup. This permission applies only to the specified registry and does not override private-network restrictions. Configure the registry to advertise its final token origin directly if it redirects to a different origin.
+
+### Import an image
 
 Want to spin up `python:3.12-alpine`, `node:22-slim`, `golang:1.24-alpine`, or a private `ghcr.io/org/app:v1` container image as a persistent Kernbox VM?
 

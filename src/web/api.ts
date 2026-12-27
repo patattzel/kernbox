@@ -33,7 +33,16 @@ export interface ApiTokenSummary {
   lastUsedAt: string | null;
 }
 
+export interface McpRegistrations {
+  enabled: boolean;
+  total: number;
+  capacity: number;
+  pendingCapacity: number;
+  pending: { id: string; name: string; expiresAt: number; busy: boolean }[];
+}
+
 export interface AuthStatus {
+  canManageMcpClients?: boolean;
   authenticated: boolean;
   user: AuthUser | null;
   oidcEnabled: boolean;
@@ -435,6 +444,9 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
+  mcpRegistrations: () => requestJson<McpRegistrations>("/api/admin/mcp/registrations"),
+  removeMcpRegistration: (id: string) =>
+    requestJson<void>(`/api/admin/mcp/registrations/${encodeURIComponent(id)}`, { method: "DELETE" }),
   authStatus: () => requestJson<AuthStatus>("/auth/status"),
   devLogin: (username: string) =>
     requestJson<{ user: AuthUser }>("/auth/dev-login", {

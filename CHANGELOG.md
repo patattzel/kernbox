@@ -2,6 +2,20 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.21.3] - 2026-12-27
+
+### Security
+
+- Pin OCI connections to checked DNS answers on every request and redirect. Keep TLS hostname checks and strip authorization on cross-origin downloads.
+- Restrict token redirects to the original token service. For private registries using a separate token service, configure exact HTTPS pairs in `OCI_TRUSTED_TOKEN_ORIGINS`.
+- Reclaim unconfirmed MCP registrations after 15 minutes, including pending entries created by 0.21.2. Preserve existing clients, tokens and in-progress authorizations.
+
+### Administration
+
+- Review pending MCP registrations and remove idle ones under **API & MCP**. Local administrators have access. For Cloudron, explicitly set `MCP_ADMIN_OIDC_SUBJECTS` to trusted subject IDs.
+- Set `MCP_REGISTRATION_ENABLED=false` to pause new registrations without revoking existing connections. Registration remains enabled by default.
+- Cloudron permissions and sign-in defaults are unchanged.
+
 ## [0.21.2] - 2026-12-26
 
 ### Security

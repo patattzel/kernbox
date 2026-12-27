@@ -3,13 +3,17 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
     openapi: "3.1.0",
     info: {
       title: "Kernbox API",
-      version: "0.21.2",
+      version: "0.21.3",
       description:
         "Self-hosted Linux playground & remote dev sandbox API powered by unkernel (Cloudron & Standalone Docker). Includes SSH-over-WebSocket (VS Code/Cursor Remote-SSH), OCI linux/arm64 image import, Wayland (wland) multi-window desktops, Scale-to-Zero Auto-Hibernate, and MCP 2026. Authenticate using `Authorization: Bearer kbx_...` Personal Access Tokens or MCP OAuth 2.1 tokens (`kbo_...` on `/mcp`). Path parameter `{id}` accepts either the full instance ID (e.g. `devbox-1a2b3c4d`) or a unique instance name (e.g. `devbox`)."
     },
     servers: [{ url: serverOrigin }],
     components: {
       securitySchemes: {
+        adminSession: {
+          type: "apiKey", in: "cookie", name: serverOrigin.startsWith("https://") ? "__Host-kernbox_session" : "kernbox_session",
+          description: "Interactive session of a local administrator or an explicitly configured OIDC subject."
+        },
         bearerAuth: {
           type: "http",
           scheme: "bearer",
@@ -32,6 +36,27 @@ export function buildOpenApiSpec(serverOrigin: string): Record<string, unknown> 
           summary: "Download standalone zero-dependency kernbox-ssh CLI helper (Node >= 18) for VS Code / Cursor Remote-SSH & TCP port forwarding",
           security: [],
           responses: { "200": { description: "Executable Node.js CLI script (text/plain)" } }
+        }
+      },
+      "/api/admin/mcp/registrations": {
+        get: {
+          summary: "List pending MCP registrations and capacity",
+          security: [{ adminSession: [] }],
+          responses: {
+            "200": { description: "Registration policy, counts and pending names, IDs, expiration times and busy flags" },
+            "401": { description: "Sign in required" }, "403": { description: "Administrator session required" }
+          }
+        }
+      },
+      "/api/admin/mcp/registrations/{id}": {
+        delete: {
+          summary: "Remove an idle, unconfirmed MCP registration",
+          security: [{ adminSession: [] }],
+          parameters: [{ name: "id", in: "path", required: true, schema: { type: "string" } }],
+          responses: {
+            "204": { description: "Registration removed" }, "409": { description: "In use or no longer pending" },
+            "401": { description: "Sign in required" }, "403": { description: "Administrator session required" }
+          }
         }
       },
       "/api/me": {

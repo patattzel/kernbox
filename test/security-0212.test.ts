@@ -50,7 +50,10 @@ test("registration preserves all legacy clients at capacity and expires only pen
   assert.ok(await reloaded.getClient("legacy-0"));
   assert.equal(await reloaded.getClient("legacy-127"), null);
   clients.length = 32;
-  for (const client of clients) client.pendingUntil = Date.now() + 60_000;
+  for (const client of clients) {
+    client.createdAt = new Date().toISOString();
+    client.pendingUntil = Date.now() + 60_000;
+  }
   await save();
   await assert.rejects(new McpOAuthService(config).registerClient(body), /capacity/);
 });

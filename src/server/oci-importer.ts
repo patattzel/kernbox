@@ -1,3 +1,5 @@
+import { Agent } from "undici";
+import type { OciTokenTrust } from "./config.js";
 import { execFile } from "node:child_process";
 import crypto from "node:crypto";
 import dns from "node:dns/promises";
@@ -39,15 +41,19 @@ export interface OciRegistryAuth {
   password?: string;
 }
 
-export interface OciImportOptions {
+interface RegistryNetworkOptions {
+  allowPrivateNetwork?: boolean;
+  allowedPrivateHosts?: readonly string[];
+  allowInsecureHttp?: boolean;
+  tokenTrust?: readonly OciTokenTrust[];
+}
+
+export interface OciImportOptions extends RegistryNetworkOptions {
   image: string;
   outputExt4Path: string;
   tempDir?: string;
   distroSlug?: string;
   auth?: OciRegistryAuth;
-  allowPrivateNetwork?: boolean;
-  allowedPrivateHosts?: readonly string[];
-  allowInsecureHttp?: boolean;
   maxUnpackedBytes?: number;
   onLog?: (line: string) => void;
 }
@@ -153,14 +159,17 @@ function resolveMkfsExt4(): string {
 
 async function assertSafeRegistryUrl(
   rawUrl: string,
-  opts: { allowPrivateNetwork?: boolean; allowedPrivateHosts?: readonly string[]; allowInsecureHttp?: boolean }
-): Promise<URL> {
+  opts: RegistryNetworkOptions
+) {
   const url = new URL(rawUrl);
   if (url.protocol !== "https:" && !(opts.allowInsecureHttp && url.protocol === "http:")) {
     throw new Error(`Refusing non-HTTPS registry URL: ${url.origin}`);
   }
   const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "");
-  if (!host) throw new Error("Empty registry hostname");
+  if (!host || url.username || url.password) throw new Error("Invalid registry URL");
+  if (url.protocol === "http:" && host !== "127.0.0.1" && host !== "localhost") {
+    throw new Error("Insecure OCI HTTP is limited to local test registries");
+  }
 
   const allowPrivate = Boolean(opts.allowPrivateNetwork);
   const hostAllowedPrivate = !net.isIP(host) && isAllowedPrivateHost(host, opts.allowedPrivateHosts ?? []);
@@ -172,7 +181,7 @@ async function assertSafeRegistryUrl(
     if (!allowPrivate && isBlockedIp(host)) {
       throw new Error(`Blocked private registry IP: ${host}`);
     }
-    return url;
+    return { url, host, addresses: [{ address: host, family: net.isIP(host) }] };
   }
 
   const resolved = await dns.lookup(host, { all: true });
@@ -187,7 +196,30 @@ async function assertSafeRegistryUrl(
       throw new Error(`Blocked private IP (${r.address}) for registry host ${host}`);
     }
   }
-  return url;
+  return { url, host, addresses: resolved };
+}
+
+// Keep the hostname for Host, TLS SNI and certificate checks. Never re-resolve it at connect time.
+async function fetchPinned(target: Awaited<ReturnType<typeof assertSafeRegistryUrl>>, init: RequestInit) {
+  const { url, host, addresses } = target;
+  const dispatcher = new Agent({
+    connect: {
+      lookup(name, options, callback) {
+        if (name.toLowerCase() !== host) return callback(new Error("Unexpected OCI connection host"), "", 0);
+        if (options.all) return callback(null, addresses);
+        const selected = addresses.find(a => !options.family || a.family === options.family);
+        if (!selected) return callback(new Error("No approved OCI address for this family"), "", 0);
+        callback(null, selected.address, selected.family);
+      }
+    }
+  });
+  try {
+    const request = { ...init, redirect: "manual" as const, dispatcher };
+    return await fetch(url.toString(), request);
+  } finally {
+    // Graceful close drains the streaming response without keeping a reusable pool.
+    void dispatcher.close().catch(() => dispatcher.destroy());
+  }
 }
 
 function parseWwwAuthenticateBearer(header: string): { realm: string; service?: string; scope?: string } | null {
@@ -206,22 +238,24 @@ function parseWwwAuthenticateBearer(header: string): { realm: string; service?: 
 async function safeFetchFollowingRedirects(
   initialUrl: string,
   init: RequestInit,
-  ssrfOpts: { allowPrivateNetwork?: boolean; allowedPrivateHosts?: readonly string[]; allowInsecureHttp?: boolean }
+  ssrfOpts: RegistryNetworkOptions,
+  tokenOrigin?: string
 ): Promise<Response> {
   let currentUrl = initialUrl;
   let currentHeaders = new Headers(init.headers ?? {});
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop++) {
-    const safeUrl = await assertSafeRegistryUrl(currentUrl, ssrfOpts);
-    const res = await fetch(safeUrl.toString(), {
-      ...init,
-      headers: currentHeaders,
-      redirect: "manual"
-    });
+    if (tokenOrigin && new URL(currentUrl).origin !== tokenOrigin) {
+      throw new Error("Refusing cross-origin OCI token redirect");
+    }
+    const target = await assertSafeRegistryUrl(currentUrl, ssrfOpts);
+    const safeUrl = target.url;
+    const res = await fetchPinned(target, { ...init, headers: currentHeaders });
 
     if (res.status >= 300 && res.status < 400) {
       const loc = res.headers.get("location");
       if (!loc) return res;
+      await res.body?.cancel();
       const nextUrl = new URL(loc, safeUrl).toString();
       // Drop Authorization header when crossing origins (e.g., Registry -> S3/R2 blob CDN)
       const nextOrigin = new URL(nextUrl).origin;
@@ -238,36 +272,28 @@ async function safeFetchFollowingRedirects(
 }
 
 // Registry credentials are scoped to an exact origin. Docker Hub uses a separate token service.
-export function canSendRegistryCredentials(registry: URL, realm: URL): boolean {
-  if (realm.username || realm.password || realm.protocol !== "https:") return false;
+export function canSendRegistryCredentials(registry: URL, realm: URL, trust: readonly OciTokenTrust[] = []): boolean {
+  if (registry.protocol !== "https:" || realm.username || realm.password || realm.protocol !== "https:") return false;
   return registry.origin === realm.origin ||
+    trust.some(pair => pair.registry === registry.origin && pair.tokenOrigin === realm.origin) ||
     (registry.origin === "https://registry-1.docker.io" && realm.origin === "https://auth.docker.io");
 }
 
 class OciRegistryClient {
   private readonly scheme: "https" | "http";
   private readonly tokenCache = new Map<string, string>();
-  private readonly ssrfOpts: {
-    allowPrivateNetwork?: boolean;
-    allowedPrivateHosts?: readonly string[];
-    allowInsecureHttp?: boolean;
-  };
-
   constructor(
     private readonly registry: string,
     private readonly auth?: OciRegistryAuth,
-    opts?: { allowPrivateNetwork?: boolean; allowedPrivateHosts?: readonly string[]; allowInsecureHttp?: boolean }
+    private readonly ssrfOpts: RegistryNetworkOptions = {}
   ) {
-    this.ssrfOpts = {
-      allowPrivateNetwork: opts?.allowPrivateNetwork,
-      allowedPrivateHosts: opts?.allowedPrivateHosts,
-      allowInsecureHttp: opts?.allowInsecureHttp
-    };
-    this.scheme = opts?.allowInsecureHttp && (registry.startsWith("127.0.0.1") || registry.startsWith("localhost")) ? "http" : "https";
+    const hostname = new URL(`https://${registry}`).hostname;
+    this.scheme = ssrfOpts.allowInsecureHttp && ["127.0.0.1", "localhost"].includes(hostname) ? "http" : "https";
   }
 
   private basicAuthHeader(): string | null {
     if (!this.auth?.username && !this.auth?.password) return null;
+    if (this.scheme !== "https") throw new Error("OCI credentials require HTTPS");
     const creds = `${this.auth.username ?? ""}:${this.auth.password ?? ""}`;
     return `Basic ${Buffer.from(creds, "utf8").toString("base64")}`;
   }
@@ -281,14 +307,15 @@ class OciRegistryClient {
     const basic = this.basicAuthHeader();
     if (basic) {
       const registry = new URL(`${this.scheme}://${this.registry}`);
-      if (!canSendRegistryCredentials(registry, tokenUrl)) {
+      if (!canSendRegistryCredentials(registry, tokenUrl, this.ssrfOpts.tokenTrust)) {
         throw new Error("Refusing to send credentials to an untrusted OCI token service");
       }
       headers.set("authorization", basic);
     }
 
-    const res = await safeFetchFollowingRedirects(tokenUrl.toString(), { method: "GET", headers }, this.ssrfOpts);
+    const res = await safeFetchFollowingRedirects(tokenUrl.toString(), { method: "GET", headers }, this.ssrfOpts, tokenUrl.origin);
     if (!res.ok) {
+      await res.body?.cancel();
       throw new Error(`OCI registry token auth failed (${res.status}) at ${tokenUrl.origin}`);
     }
     const json = (await res.json()) as { token?: string; access_token?: string };
@@ -318,12 +345,14 @@ class OciRegistryClient {
       const wwwAuth = res.headers.get("www-authenticate") || "";
       const challenge = parseWwwAuthenticateBearer(wwwAuth);
       if (challenge) {
+        await res.body?.cancel();
         const freshTok = await this.fetchBearerToken(challenge);
         this.tokenCache.set(cacheKey, freshTok);
         res = await safeFetchFollowingRedirects(url, { method: "GET", headers: makeHeaders(freshTok) }, this.ssrfOpts);
       } else if (/^Basic/i.test(wwwAuth)) {
         const basic = this.basicAuthHeader();
         if (basic) {
+          await res.body?.cancel();
           res = await safeFetchFollowingRedirects(url, { method: "GET", headers: makeHeaders(undefined, basic) }, this.ssrfOpts);
         }
       }
@@ -780,14 +809,8 @@ export async function importOciImageToExt4(opts: OciImportOptions): Promise<OciI
   const log = opts.onLog ?? (() => {});
   const parsed = parseOciImageRef(opts.image);
   const maxUnpackedBytes = opts.maxUnpackedBytes ?? DEFAULT_MAX_UNPACKED_BYTES;
-  const ssrfOpts = {
-    allowPrivateNetwork: opts.allowPrivateNetwork,
-    allowedPrivateHosts: opts.allowedPrivateHosts,
-    allowInsecureHttp: opts.allowInsecureHttp
-  };
-
   log(`[oci] Resolving ${parsed.canonical} (linux/arm64)...`);
-  const client = new OciRegistryClient(parsed.registry, opts.auth, ssrfOpts);
+  const client = new OciRegistryClient(parsed.registry, opts.auth, opts);
 
   // 1. Fetch manifest (or multi-arch image index)
   const manifestRes = await client.request(`/v2/${parsed.repository}/manifests/${parsed.reference}`, MANIFEST_ACCEPT);
