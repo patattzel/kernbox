@@ -2,6 +2,14 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.21.6] - 2026-12-29
+
+### Git workspace dialog
+
+- Fix unreadable distribution choices and white inputs in dark mode. Align the fields and stack them on narrow screens.
+- Keep the actions visible while scrolling through the form or import log. Show validation errors inside the dialog and clear them on edit.
+- Group the two optional Devcontainer settings with their trust warning. Both remain off by default.
+
 ## [0.21.5] - 2026-12-29
 
 ### Operator-defined quotas

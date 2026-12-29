@@ -3253,3 +3253,80 @@ textarea.input {
 }
 
 #editor-error:not(:empty) { color: var(--red); padding-block: 8px; overflow-wrap: anywhere; }
+
+/* Git workspace import */
+.git-import {
+  color-scheme: dark;
+  overflow-wrap: anywhere;
+}
+
+.git-import .form-grid-2 {
+  row-gap: 0;
+  column-gap: 16px;
+}
+
+.git-import .field {
+  min-width: 0;
+}
+
+.git-import .input {
+  min-height: 38px;
+  min-width: 0;
+}
+
+.git-import .input::placeholder {
+  color: var(--text-muted);
+  opacity: 1;
+}
+
+.git-import .checkbox-row {
+  align-items: flex-start;
+  color: var(--text-primary);
+  margin: 0;
+  padding: 6px 0;
+}
+
+.git-import .checkbox-row input {
+  margin: 2px 0 0;
+  width: 16px;
+  height: 16px;
+}
+
+.git-devcontainer {
+  min-width: 0;
+  border: 0;
+  border-top: 1px solid var(--border-strong);
+  margin: 14px 0 0;
+  padding: 0;
+}
+
+.git-devcontainer legend {
+  padding: 0 10px 0 0;
+  font-weight: 600;
+}
+
+#gi-repo-hint,
+#gi-trust {
+  font-size: 12.5px;
+  color: var(--text-secondary);
+}
+
+#gi-trust {
+  margin: 6px 0;
+}
+
+#gi-error:not(:empty) {
+  color: var(--red);
+  margin-top: 10px;
+}
+
+.git-import .build-job-head,
+.git-import .modal-actions {
+  flex-wrap: wrap;
+}
+
+@media (max-width: 560px) {
+  .git-import .btn { min-height: 42px; }
+  .git-import .checkbox-row { padding: 10px 0; }
+  .git-import .modal-actions:has(#gi-open-workspace) .btn { flex: 1 1 auto; }
+}

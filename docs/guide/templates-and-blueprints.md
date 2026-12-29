@@ -14,6 +14,19 @@ Saving, building, or importing a template **never** copies your Secret Vault ent
 
 ---
 
+## Open a Git workspace
+
+1. Choose **📂 Open Git Repo / Devcontainer** in the sidebar. Enter an HTTPS URL or a shorthand such as `github:patattzel/kernbox`.
+2. Optionally set a workspace name and a branch or tag. Choose **Debian 13** or **Alpine Linux** as the fallback distribution. Leave the token empty for public repositories.
+3. Choose **Clone & start VM**. When the import log shows **Ready**, choose **Open workspace**. The checkout is in `/work`. If validation fails, use the message in the dialog to correct the input and retry.
+
+Only enable the **Devcontainer** options for repositories you trust. Code running in the VM can read its secrets. Kernbox discovers `.devcontainer/devcontainer.json` even when both options are off.
+
+- **Import the image** (`useDevcontainerImage`) reuses your cached template or imports the repository's `linux/arm64` image.
+- **Apply the repository environment** (`runPostCreate`) also runs `postCreateCommand` once on first boot and `postStartCommand` on each fresh boot.
+
+For automation, use `POST /api/workspaces/import-git` or the MCP tool `kernbox_open_repo`. Both options default to `false`.
+
 ## 🐳 Import OCI Images (`linux/arm64`) — Zero Docker Daemon
 
 ### Private registries and token services
@@ -35,8 +48,6 @@ For Compose use the same variable in `.env` without `export` and recreate the co
 Want to spin up `python:3.12-alpine`, `node:22-slim`, `golang:1.24-alpine`, or a private `ghcr.io/org/app:v1` container image as a persistent Kernbox VM?
 
 Open **📦 Templates & Blueprints → 🐳 Import OCI Image (`linux/arm64`)** (or call `POST /api/templates/import-oci` / MCP tool **`kernbox_import_oci_image`** with optional MCP Task support):
-
-> **Tip — Direct Git Repo & `devcontainer.json` Workspaces:** Click **📂 Open Git Repo / Devcontainer** in the sidebar (or call `POST /api/workspaces/import-git` / MCP tool **`kernbox_open_repo`**) with any HTTPS Git URL or `github:owner/repo`. Kernbox checks out the repository in `/work` and discovers `.devcontainer/devcontainer.json`. For trusted repositories, opt in to `useDevcontainerImage` to reuse your own cached template or import the `linux/arm64` image. Enable `runPostCreate` to apply the repository environment, run `postCreateCommand` once on first boot, then launch `postStartCommand` on each fresh boot. Both options default to false because guest code can access VM secrets.
 
 - **100% Cloudron & Standalone Docker safe**: Powered by a pure-Node, SSRF-safe OCI Distribution v2 registry puller (`src/server/oci-importer.ts`) supporting Docker Hub, GHCR, Quay, MCR, GCR, and private registries (Bearer + Basic auth).
 - **Verified `linux/arm64` extraction**: Resolves multi-arch manifest indexes for `linux/arm64` (cleanly rejecting `amd64`-only images), verifies every layer's SHA-256 digest, applies OCI whiteouts (`.wh.*` and `.wh..wh..opq`), and packs an unprivileged sparse `ext4` image via `mkfs.ext4 -L kwroot -d` (no Docker daemon, no root, no loop/FUSE mounts).

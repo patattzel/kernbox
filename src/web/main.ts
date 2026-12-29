@@ -5643,101 +5643,89 @@ function renderModal(): void {
     const showProgress = isRunning || Boolean(job?.instanceId);
     const statusBadge = job
       ? job.status === "succeeded"
-        ? `<span class="badge-chip" style="color:var(--green);border-color:var(--green);">✓ Ready</span>`
+        ? `<span class="badge badge-teal">Ready</span>`
         : job.status === "failed"
-          ? `<span class="badge-chip" style="color:var(--red);border-color:var(--red);">✕ Failed</span>`
-          : `<span class="badge-chip" style="color:var(--accent);">⏳ Importing…</span>`
+          ? `<span class="badge badge-amber">Failed</span>`
+          : `<span class="badge badge-alpine">Importing…</span>`
       : "";
     layer.innerHTML = `
       <div class="modal-backdrop" id="modal-backdrop">
-        <div class="modal modal-wide">
-          <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:6px;">
-            <h3 style="margin:0;">📂 Open Git Repository / Devcontainer</h3>
+        <div class="modal modal-wide modal-flex git-import">
+          <div class="modal-head">
+            <h3>Open Git repository</h3>
             ${statusBadge}
           </div>
           <form id="git-import-form">
-            ${showProgress && job ? `
-              <p class="modal-desc" style="overflow-wrap:anywhere;">
-                <strong>${escapeHtml(job.name)}</strong> · ${escapeHtml(job.repoUrl)}
-                ${job.branch ? ` · ${escapeHtml(job.branch)}` : ""}
-                ${job.distro ? ` · ${escapeHtml(job.distro)}` : ""}
-              </p>
-            ` : `
-            <p class="modal-desc">
-              Clone any HTTPS Git repository (or <code>github:owner/repo</code>) straight into an isolated Server-VM.
-              Only enable images or setup for repositories you trust. Code running in this VM can read your VM secrets.
-            </p>
-            <div class="form-group">
-              <label for="gi-repo">Git Repository URL or <code>github:owner/repo</code></label>
-              <input id="gi-repo" type="text" required placeholder="https://github.com/owner/repo" value="${escapeHtml(job?.repoUrl || "")}" />
-            </div>
-            <div class="form-row">
-              <div class="form-group">
-                <label for="gi-name">Workspace Name (optional)</label>
-                <input id="gi-name" type="text" placeholder="Auto from repo name" value="${escapeHtml(job?.name || "")}" />
-              </div>
-              <div class="form-group">
-                <label for="gi-branch">Branch / Tag (optional)</label>
-                <input id="gi-branch" type="text" placeholder="Default branch" value="${escapeHtml(job?.branch || "")}" />
-              </div>
-            </div>
-            <div class="form-row">
-              <div class="form-group">
-                <label for="gi-distro">Fallback Base Distro</label>
-                <select id="gi-distro">
-                  <option value="debian" selected>Debian 13 (recommended)</option>
-                  <option value="alpine">Alpine Linux (lightweight)</option>
-                </select>
-              </div>
-              <div class="form-group">
-                <label for="gi-token">Private Repo Token (optional, never saved)</label>
-                <input id="gi-token" type="password" autocomplete="off" placeholder="ghp_... / glpat-..." />
-              </div>
-            </div>
-            <div style="display:flex;flex-wrap:wrap;gap:14px;margin:8px 0 12px;">
-              <label class="checkbox-label"><input type="checkbox" id="gi-use-oci" /> Auto-import <code>devcontainer.json</code> OCI image (<code>linux/arm64</code>)</label>
-              <label class="checkbox-label"><input type="checkbox" id="gi-post-create" /> Apply repository environment and run <code>postCreateCommand</code> and <code>postStartCommand</code></label>
-              <label class="checkbox-label"><input type="checkbox" id="gi-hibernate" ${state.limits?.defaultAutoHibernate ? "checked" : ""} /> Enable Scale-to-Zero Auto-Hibernate</label>
-            </div>
-            `}
-            ${
-              job
-                ? `
-                  <div class="build-log-box" style="margin-bottom:12px;">
-                    <div class="build-log-head">
-                      <span>${escapeHtml(job.devcontainerPath ? `Devcontainer: ${job.devcontainerPath}` : "Workspace Import Log")}${job.ociImage ? ` · 🐳 ${escapeHtml(job.ociImage)}` : ""}${job.forwardPorts.length > 0 ? ` · Ports: ${job.forwardPorts.join(", ")}` : ""}</span>
-                      ${job.status !== "running" ? `<button type="button" class="btn btn-sm" id="gi-clear-job">New import</button>` : ""}
-                    </div>
-                    <pre class="build-log-pre" id="gi-log-pre">${escapeHtml(job.log)}</pre>
+            <div class="modal-scroll">
+              ${showProgress && job ? `
+                <p class="modal-subtitle">
+                  <strong>${escapeHtml(job.name)}</strong> · ${escapeHtml(job.repoUrl)}
+                  ${job.branch ? ` · ${escapeHtml(job.branch)}` : ""}
+                  ${job.distro ? ` · ${escapeHtml(job.distro)}` : ""}
+                </p>
+              ` : `
+                <div class="field">
+                  <label for="gi-repo">Repository URL</label>
+                  <input class="input" id="gi-repo" type="text" required spellcheck="false" autocapitalize="none"
+                    aria-describedby="gi-repo-hint" placeholder="https://github.com/owner/repo" value="${escapeHtml(job?.repoUrl || "")}" />
+                  <span id="gi-repo-hint">Use an HTTPS URL or <code>github:owner/repo</code> to clone into a new server VM.</span>
+                </div>
+                <div class="form-grid-2">
+                  <div class="field">
+                    <label for="gi-name">Workspace name (optional)</label>
+                    <input class="input" id="gi-name" type="text" placeholder="Use repository name" value="${escapeHtml(job?.name || "")}" />
                   </div>
-                `
-                : ""
-            }
+                  <div class="field">
+                    <label for="gi-branch">Branch or tag (optional)</label>
+                    <input class="input" id="gi-branch" type="text" spellcheck="false" autocapitalize="none" placeholder="Default branch" value="${escapeHtml(job?.branch || "")}" />
+                  </div>
+                  <div class="field">
+                    <label for="gi-distro">Fallback distribution</label>
+                    <select class="input" id="gi-distro">
+                      <option value="debian" selected>Debian 13 (recommended)</option>
+                      <option value="alpine">Alpine Linux (lightweight)</option>
+                    </select>
+                  </div>
+                  <div class="field">
+                    <label for="gi-token">Private repository token (optional)</label>
+                    <input class="input" id="gi-token" type="password" autocomplete="off" placeholder="Used once, never saved" />
+                  </div>
+                </div>
+                <label class="checkbox-row"><input type="checkbox" id="gi-hibernate" ${state.limits?.defaultAutoHibernate ? "checked" : ""} /> Hibernate this VM when idle</label>
+                <fieldset class="git-devcontainer" aria-describedby="gi-trust">
+                  <legend>Devcontainer</legend>
+                  <p id="gi-trust">Only enable these options for trusted repositories. Code running in the VM can read its secrets.</p>
+                  <label class="checkbox-row"><input type="checkbox" id="gi-use-oci" /><span>Import the <code>linux/arm64</code> image from <code>devcontainer.json</code></span></label>
+                  <label class="checkbox-row"><input type="checkbox" id="gi-post-create" /><span>Apply the repository environment and run <code>postCreateCommand</code> and <code>postStartCommand</code></span></label>
+                </fieldset>
+              `}
+              ${job ? `
+                <div class="build-job-box">
+                  <div class="build-job-head">
+                    <span>${escapeHtml(job.devcontainerPath ? `Devcontainer: ${job.devcontainerPath}` : "Workspace import log")}${job.ociImage ? ` · ${escapeHtml(job.ociImage)}` : ""}${job.forwardPorts.length > 0 ? ` · Ports: ${job.forwardPorts.join(", ")}` : ""}</span>
+                    ${job.status !== "running" ? `<button type="button" class="btn btn-sm" id="gi-clear-job">New import</button>` : ""}
+                  </div>
+                  <pre class="build-log" id="gi-log-pre">${escapeHtml(job.log)}</pre>
+                </div>
+              ` : ""}
+              <div id="gi-error" role="alert"></div>
+            </div>
             <div class="modal-actions">
               <button type="button" class="btn" id="modal-cancel">Close</button>
               ${
                 job?.status !== "running" && job?.instanceId
                   ? `
-                    <button type="button" class="btn" id="gi-open-ssh">💻 Setup SSH / VS Code</button>
-                    <button type="button" class="btn btn-primary" id="gi-open-workspace">Open Workspace →</button>
+                    <button type="button" class="btn" id="gi-open-ssh">Setup SSH / VS Code</button>
+                    <button type="button" class="btn btn-primary" id="gi-open-workspace">Open workspace →</button>
                   `
-                  : `<button type="submit" class="btn btn-primary" id="gi-submit" ${isRunning ? "disabled" : ""}>${isRunning ? "Provisioning…" : "🚀 Clone & Boot Workspace"}</button>`
+                  : `<button type="submit" class="btn btn-primary" id="gi-submit" ${isRunning ? "disabled" : ""}>${isRunning ? "Provisioning…" : "Clone &amp; start VM"}</button>`
               }
             </div>
           </form>
         </div>
       </div>
     `;
-    document.getElementById("modal-backdrop")?.addEventListener("click", (e) => {
-      if (e.target === e.currentTarget) {
-        state.modal = null;
-        renderModal();
-      }
-    });
-    document.getElementById("modal-cancel")?.addEventListener("click", () => {
-      state.modal = null;
-      renderModal();
-    });
+    document.getElementById("modal-cancel")!.addEventListener("click", () => closeActiveModal());
     const logPre = document.getElementById("gi-log-pre");
     if (logPre) logPre.scrollTop = logPre.scrollHeight;
 
@@ -5792,12 +5780,21 @@ function renderModal(): void {
       window.setTimeout(poll, 900);
     }
 
-    document.getElementById("git-import-form")!.addEventListener("submit", async (e) => {
+    const importForm = document.getElementById("git-import-form")!;
+    const importError = document.getElementById("gi-error")!;
+    importForm.addEventListener("input", () => { importError.textContent = ""; });
+    const showImportError = (message: string) => {
+      if (!importError.isConnected) return toast(message, "error");
+      importError.textContent = message;
+      importError.scrollIntoView({ block: "nearest" });
+    };
+    importForm.addEventListener("submit", async (e) => {
       e.preventDefault();
       if (showProgress) return;
+      importError.textContent = "";
       const repoUrl = (document.getElementById("gi-repo") as HTMLInputElement).value.trim();
       if (!repoUrl) {
-        toast("Enter an HTTPS Git repository URL or github:owner/repo", "error");
+        showImportError("Enter an HTTPS Git repository URL or github:owner/repo");
         return;
       }
       const name = (document.getElementById("gi-name") as HTMLInputElement).value.trim() || undefined;
@@ -5828,12 +5825,12 @@ function renderModal(): void {
         if (state.modal === "git-import") renderModal();
       } catch (err) {
         const message = err instanceof Error ? err.message : String(err);
-        toast(message.startsWith("Running instance limit reached")
+        showImportError(message.startsWith("Running instance limit reached")
           ? "All server slots are in use. Stop or hibernate an instance, then try the import again."
-          : message, "error");
+          : message);
         if (submitBtn) {
           submitBtn.disabled = false;
-          submitBtn.textContent = "🚀 Clone & Boot Workspace";
+          submitBtn.textContent = "Clone & start VM";
         }
       }
     });
