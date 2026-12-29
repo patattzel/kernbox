@@ -160,25 +160,48 @@ If you created instances on an older pre-`v0.16.0` version of Kernbox, you may s
 
 ## 7. Tuning Quotas & Runtime Config (`/app/data/env.sh` or `.env`)
 
-- **On Cloudron**: Edit `/app/data/env.sh` in the **Cloudron File Manager** and restart the app.
-- **On Standalone Docker**: Edit `.env` next to `docker-compose.yml` and run `docker compose up -d`.
+### Count quotas {#count-quotas}
+
+Kernbox counts all stored instances, including stopped, hibernated and Browser instances. Only server VMs that are starting, running or waking use a concurrent server slot. For example, with both limits set to 80, keeping 10 stopped instances leaves room for 70 running servers. Raise the stored limit to 90 if you need those 10 in addition to 80 active servers.
+
+::: warning Before upgrading to 0.21.5
+Check your existing settings. Earlier versions silently capped stored instances at 100, concurrent server VMs at 20, owned templates at 100 and snapshots per instance at 50. Larger configured values now take effect. For these four counts only, `0` removes the quota. If you relied on the previous minimum of one, set `1` explicitly. Leaving the variables unset keeps the defaults.
+:::
+
+To allow up to 80 stored instances and 80 concurrent server VMs per user, edit the existing lines in Cloudron File Manager at `/app/data/env.sh` and restart the app.
+
+```sh
+export MAX_INSTANCES_PER_USER=80
+export MAX_RUNNING_PER_USER=80
+```
+
+- **Docker Compose** — Use the same assignments without `export` in `.env` and run `docker compose up -d` to recreate the container. When upgrading a customised Compose file, forward all four variables as shown in the [current Compose file](https://github.com/patattzel/kernbox/blob/main/docker-compose.yml).
+- **CLI** — Export the variables in the shell that starts `kernbox start`.
+- **systemd and Proxmox LXC** — Edit `/etc/kernbox/kernbox.env` without `export`, then run `sudo systemctl restart kernbox` inside the host or container running Kernbox.
+- **Helm** — Set `config.maxInstancesPerUser`, `config.maxRunningPerUser`, `config.maxTemplatesPerUser` and `config.maxSnapshotsPerInstance` in your values file and upgrade the release.
+
+**Verify the change** by signing in and opening `/api/me` on the same host. Under `limits`, check `maxInstancesPerUser`, `maxRunningPerUser`, `maxTemplatesPerUser` and `maxSnapshotsPerInstance`. The API returns numeric `0` for unlimited. The dashboard displays `∞`. Enter plain decimal integers without leading zeros, up to `9007199254740991`. Invalid entries use the default and produce a startup warning.
+
+**Plan for host capacity.** At 512 MiB per VM, 80 VMs have 40 GiB of configured guest memory, before runtime overhead. Actual usage varies. These quotas apply per user. They do not reserve host resources or override CPU, RAM, disk, upload or network limits. Keep finite quotas on shared hosts. In particular, `MAX_DOMAINS_PER_USER=0` disables new domain bindings.
+
+### Runtime settings
 
 | Variable | Default | What it controls |
 | --- | --- | --- |
-| `MAX_INSTANCES_PER_USER` | `12` | Maximum stored instances per user |
-| `MAX_RUNNING_PER_USER` | `3` | Maximum concurrently running Server-VMs per user |
-| `MAX_TEMPLATES_PER_USER` | `16` | Maximum owned custom templates per user |
+| `MAX_INSTANCES_PER_USER` | `12` | Stored instances per user (`0` unlimited) |
+| `MAX_RUNNING_PER_USER` | `3` | Concurrent server VMs per user (`0` unlimited) |
+| `MAX_TEMPLATES_PER_USER` | `16` | Owned custom templates per user (`0` unlimited) |
 | `MIN_MEMORY_MIB` / `DEFAULT_MEMORY_MIB` / `MAX_MEMORY_MIB` | `128` / `512` / `2048` | Guest RAM bounds (MiB) |
 | `DEFAULT_CPUS` / `MAX_CPUS_PER_INSTANCE` | `2` / `4` | Default and max SMP vCPUs per VM |
 | `DEFAULT_DISK_GIB` / `MAX_DISK_GIB` | `4` / `32` | Default and max sparse OS disk size (`kwdata.img`, up to `256`) |
 | `IDLE_TIMEOUT_MINUTES` | `30` | Idle timeout before auto-stop or auto-hibernate (`0` disables globally; overrideable per VM via `idleTimeoutMinutes` or **Keep running**) |
-| `DEFAULT_AUTO_HIBERNATE` | `false` *(Docker Compose: `true`)* | Default **Auto-Hibernate** setting for newly created Server-VMs (hibernate to 0 B RAM checkpoint on idle instead of powering off) |
+| `DEFAULT_AUTO_HIBERNATE` | `false` *(Compose and Helm use `true`)* | Default **Auto-Hibernate** setting for newly created Server-VMs (hibernate to 0 B RAM checkpoint on idle instead of powering off) |
 | `WAKE_TIMEOUT_MS` | `30000` | Max milliseconds to wait when transparently waking a hibernated VM on request (`5000`–`120000`) |
 | `PUBLIC_WAKE_RATE_LIMIT` | `10` | Max unauthenticated Wake-on-Request triggers per minute per instance on public domains/shares (`1`–`120`, config key `publicWakeRateLimitPerMin`) |
 | `BLUEPRINT_BUILD_TIMEOUT_MINUTES` | `20` | Blueprint Builder recipe timeout in minutes (`1`–`60`; Debian builds also default to `1024 MiB` RAM) |
 | `MAX_UPLOAD_MB` / `MAX_IMPORT_MB` | `50` / `500` | Max `/work` file upload size and `.kernbox.tar.gz` archive import size |
 | `MAX_OCI_IMPORT_MB` | `1536` | Max unpacked/compressed size limit in MiB for `linux/arm64` OCI image imports (`64`–`8192`) |
-| `MAX_SNAPSHOTS_PER_INSTANCE` | `8` | Max live RAM+disk checkpoints per instance |
+| `MAX_SNAPSHOTS_PER_INSTANCE` | `8` | RAM+disk snapshots per instance (`0` unlimited) |
 | `ALLOW_PRIVATE_NETWORK` | `false` | Allow guests to reach RFC1918/loopback IPs (keep `false` on multi-user servers!) |
 | `ALLOWED_PRIVATE_HOSTS` | *(empty)* | Comma/space-separated hostnames or `*.domain` wildcards allowed to resolve to private/hairpin IPs (e.g. sibling apps like `rakazo.example.com,gitea.example.com`) while keeping `ALLOW_PRIVATE_NETWORK=false` and unconditionally blocking cloud metadata (`169.254.169.254`) |
 | `WISP_MAX_STREAMS` | `256` | Max concurrent outbound TCP/UDP streams per VM (`32`–`1024`; raise for heavy P2P/Tor) |
@@ -186,7 +209,7 @@ If you created instances on an older pre-`v0.16.0` version of Kernbox, you may s
 | `ALIAS_DOMAINS` | *(empty)* | Comma/space-separated alias or wildcard domains pointed at standalone Kernbox (e.g. `*.apps.example.com,zeronet.example.com`; Cloudron injects `CLOUDRON_ALIAS_DOMAINS` automatically) |
 | `PREVIEW_WILDCARD_DOMAIN` | *(auto)* | Base domain for automatic `https://<port>-<id>.<wildcard>/` previews. Auto-detected from `CLOUDRON_ALIAS_DOMAINS` / `ALIAS_DOMAINS` when a `*.domain` alias is configured; set explicitly to override, or set to `off` to disable |
 | `ALLOWED_CUSTOM_DOMAINS` | *(empty)* | Optional comma-separated allowlist for custom domains (e.g. `zeronet.example.com,*.apps.example.com`) |
-| `MAX_DOMAINS_PER_USER` | `5` | Max explicit custom domain routes per user (`0` disables) |
+| `MAX_DOMAINS_PER_USER` | `5` | Explicit domain routes per user (0–50, `0` disables new bindings) |
 | `ALLOW_PUBLIC_DOMAIN_ROUTES` | `true` | Allow users to make a custom domain route `public` (no login). Set `false` to enforce owner-only auth everywhere |
 | `LOCAL_AUTH_ENABLED` / `LOCAL_AUTH_ALLOW_SIGNUP` | `false` / `false` *(Docker: `true` / `false`)* | Enable built-in local accounts (with `scrypt` + rate limiting) and optional self-signup |
 | `LOCAL_AUTH_ADMIN_USER` / `LOCAL_AUTH_ADMIN_PASSWORD` | *(empty)* | Required on fresh Docker volumes when local authentication is enabled |

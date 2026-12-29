@@ -244,7 +244,11 @@ test("Helm renders a single protected replica and rolls out config changes", asy
   const { stdout } = await render(values);
   assert.match(stdout, /image: "registry.example.com\/kernbox:qa"/);
   assert.match(stdout, /command: \["node", "\/app\/bin\/kernbox.mjs", "start"\]/);
-  const after = await render(values + ",config.maxRunningPerUser=4");
+  const after = await render(values + ",config.maxInstancesPerUser=80,config.maxRunningPerUser=80,config.maxTemplatesPerUser=0,config.maxSnapshotsPerInstance=0");
+  assert.match(after.stdout, /MAX_INSTANCES_PER_USER: "80"/);
+  assert.match(after.stdout, /MAX_RUNNING_PER_USER: "80"/);
+  assert.match(after.stdout, /MAX_TEMPLATES_PER_USER: "0"/);
+  assert.match(after.stdout, /MAX_SNAPSHOTS_PER_INSTANCE: "0"/);
   const checksum = /checksum\/config: "([a-f0-9]{64})"/;
   assert.match(stdout, checksum);
   assert.notEqual(after.stdout.match(checksum)?.[1], stdout.match(checksum)?.[1]);

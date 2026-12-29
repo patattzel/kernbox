@@ -15,6 +15,11 @@ ready() {
 ready
 curl -fsS "$base/auth/status" | jq -e '.needsLocalSetup==false'
 post /auth/local/login "$account" | jq -e '.user.role=="admin"'
+curl -fsS -b "$jar" "$base/api/me" | jq -e \
+  --argjson stored "${MAX_INSTANCES_PER_USER:-12}" --argjson running "${MAX_RUNNING_PER_USER:-3}" \
+  --argjson templates "${MAX_TEMPLATES_PER_USER:-16}" --argjson snapshots "${MAX_SNAPSHOTS_PER_INSTANCE:-8}" \
+  '.limits | .maxInstancesPerUser == $stored and .maxRunningPerUser == $running and
+   .maxTemplatesPerUser == $templates and .maxSnapshotsPerInstance == $snapshots'
 id=$(post /api/instances '{"name":"smoke","distro":"alpine","memoryMiB":128,"cpus":1,"autoStart":true}' | jq -er '.instance.id')
 post "/api/instances/$id/exec" '{"shell":true,"command":"echo alive > /tmp/smoke"}' | jq -e '.exitCode==0'
 post "/api/instances/$id/hibernate" '{}' | jq -e '.instance.status=="hibernated"'

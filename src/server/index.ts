@@ -19,6 +19,7 @@ nodeModule.enableCompileCache?.();
 import { createUnkernelAssetHandler, getInstalledUnkernelVersion } from "./asset-compression.js";
 import { AuthService, isSafeRelativeRedirect, parseCookies, type AuthenticatedRequest } from "./auth.js";
 import { loadConfig, type AppConfig } from "./config.js";
+import { quotaReached } from "./quotas.js";
 import { DISPLAY_PKT_IDLE, encodeDisplayFramePacket } from "./display-stream.js";
 import { DistroManager, isValidDistroId } from "./distro-manager.js";
 import {
@@ -1425,7 +1426,7 @@ export async function createKernboxServer(overrideConfig?: Partial<AppConfig>): 
       return;
     }
     const existing = await storage.listInstances(req.user!.id);
-    if (existing.length >= config.maxInstancesPerUser) {
+    if (quotaReached(existing.length, config.maxInstancesPerUser)) {
       res.status(429).json({ error: `Instance limit reached (max ${config.maxInstancesPerUser} per user)` });
       return;
     }

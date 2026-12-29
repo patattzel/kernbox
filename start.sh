@@ -8,7 +8,7 @@ if [[ ! -f /app/data/env.sh ]]; then
 # Kernbox optional Cloudron runtime configuration.
 # Edit these values via Cloudron File Manager and restart the app.
 
-# Per-user quotas
+# Set a count quota below to 0 for unlimited. Stored instances include stopped VMs.
 export MAX_INSTANCES_PER_USER=12
 export MAX_RUNNING_PER_USER=3
 export MAX_TEMPLATES_PER_USER=16
@@ -36,6 +36,7 @@ export BLUEPRINT_BUILD_TIMEOUT_MINUTES=20
 export MAX_UPLOAD_MB=50
 export MAX_IMPORT_MB=500
 export MAX_OCI_IMPORT_MB=1536
+# 0 allows unlimited snapshots per instance.
 export MAX_SNAPSHOTS_PER_INSTANCE=8
 
 # Block private/loopback/Cloudron-internal IPs from guest outbound networking (recommended: false)

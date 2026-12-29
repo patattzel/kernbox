@@ -47,8 +47,11 @@ config:
   localAuthAllowSignup: "false"
   defaultAutoHibernate: "true"
   idleTimeoutMinutes: "30"
+  # Set any of these four counts to 0 for unlimited.
   maxInstancesPerUser: "12"
   maxRunningPerUser: "3"
+  maxTemplatesPerUser: "16"
+  maxSnapshotsPerInstance: "8"
   defaultMemoryMiB: "512"
   maxMemoryMiB: "2048"
   defaultCpus: "2"

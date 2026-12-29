@@ -41,6 +41,7 @@ import { exportInstanceArchive, extractInstanceArchive } from "./archive.js";
 import { registerKernboxCompatCommand } from "./arm64-compat.js";
 import { getInstalledUnkernelVersion } from "./asset-compression.js";
 import type { AppConfig } from "./config.js";
+import { quotaReached } from "./quotas.js";
 import { executeDesktopActionsOnEvdev } from "./desktop-input.js";
 import { encodeRgbaToPng } from "./display-png.js";
 import {
@@ -636,7 +637,7 @@ export class VmManager {
   }
 
   private checkServerCapacity(userId: string) {
-    if (this.countUserRunning(userId) >= this.config.maxRunningPerUser) {
+    if (quotaReached(this.countUserRunning(userId), this.config.maxRunningPerUser)) {
       throw new Error("Running instance limit reached (" + this.config.maxRunningPerUser + "). Create stopped or choose Browser compute.");
     }
   }
@@ -678,7 +679,7 @@ export class VmManager {
     netbirdSetupKey?: string;
   }, workspace?: Parameters<InstanceStorage["createInstanceRecord"]>[1]): Promise<InstanceView> {
     const existing = await this.storage.listInstances(params.userId);
-    if (existing.length >= this.config.maxInstancesPerUser) {
+    if (quotaReached(existing.length, this.config.maxInstancesPerUser)) {
       throw new Error(`Instance limit reached (max ${this.config.maxInstancesPerUser} per user)`);
     }
 
@@ -1309,7 +1310,7 @@ export class VmManager {
 
     const paths = this.storage.instancePaths(userId, instanceId);
     const existingCount = await this.snapshots.count(paths.dir);
-    if (existingCount >= this.config.maxSnapshotsPerInstance) {
+    if (quotaReached(existingCount, this.config.maxSnapshotsPerInstance)) {
       throw new Error(`Snapshot limit reached (max ${this.config.maxSnapshotsPerInstance} per instance). Delete an older snapshot first.`);
     }
 
@@ -1949,7 +1950,7 @@ export class VmManager {
     if (!source) throw new Error("Source instance not found");
 
     const existing = await this.storage.listInstances(userId);
-    if (existing.length >= this.config.maxInstancesPerUser) {
+    if (quotaReached(existing.length, this.config.maxInstancesPerUser)) {
       throw new Error(`Instance limit reached (max ${this.config.maxInstancesPerUser} per user)`);
     }
 
@@ -2059,7 +2060,7 @@ export class VmManager {
     if (!source) throw new Error("Source instance not found");
 
     const owned = await this.templates.listOwned(userId);
-    if (owned.length >= this.config.maxTemplatesPerUser) {
+    if (quotaReached(owned.length, this.config.maxTemplatesPerUser)) {
       throw new Error(`Template limit reached (max ${this.config.maxTemplatesPerUser} per user)`);
     }
 
@@ -2193,7 +2194,7 @@ export class VmManager {
       if (!existing) throw new Error("Template not found or not owned by you");
     } else {
       const owned = await this.templates.listOwned(userId);
-      if (owned.length >= this.config.maxTemplatesPerUser) {
+      if (quotaReached(owned.length, this.config.maxTemplatesPerUser)) {
         throw new Error(`Template limit reached (max ${this.config.maxTemplatesPerUser} per user)`);
       }
     }
@@ -2582,7 +2583,7 @@ export class VmManager {
     }
 
     const owned = await this.templates.listOwned(userId);
-    if (owned.length >= this.config.maxTemplatesPerUser) {
+    if (quotaReached(owned.length, this.config.maxTemplatesPerUser)) {
       throw new Error(`Template limit reached (max ${this.config.maxTemplatesPerUser} per user)`);
     }
 
@@ -2788,7 +2789,7 @@ export class VmManager {
     const branch = sanitizeGitBranch(params.branch);
 
     const existingInstances = await this.storage.listInstances(userId);
-    if (existingInstances.length >= this.config.maxInstancesPerUser) {
+    if (quotaReached(existingInstances.length, this.config.maxInstancesPerUser)) {
       throw new Error(`Instance limit reached (max ${this.config.maxInstancesPerUser} per user)`);
     }
 
@@ -2885,7 +2886,7 @@ export class VmManager {
               job.ociImage = cached.ociImage;
               appendLog(`>>> Reusing cached OCI template "${cached.name}" (${cached.id}) for ${parsedOci.canonical}.\n`);
             } else {
-              if (owned.length >= this.config.maxTemplatesPerUser) throw new Error("Template quota full");
+              if (quotaReached(owned.length, this.config.maxTemplatesPerUser)) throw new Error("Template quota full");
               appendLog(`>>> Pulling devcontainer linux/arm64 OCI image ${parsedOci.canonical}...\n`);
               const tmpDistroExt4 = path.join(tmpDir, "distro.ext4");
               const tmpDisk = path.join(tmpDir, "kwdata.img");
@@ -2904,7 +2905,7 @@ export class VmManager {
               await this.distros.ensureDataDisk(tmpDisk, diskSizeGiB);
 
               const ownedCount = (await this.templates.listOwned(userId)).length;
-              if (ownedCount < this.config.maxTemplatesPerUser) {
+              if (!quotaReached(ownedCount, this.config.maxTemplatesPerUser)) {
                 const savedTpl = await this.templates.createOciTemplate(
                   {
                     ownerId: userId,
@@ -3230,7 +3231,7 @@ export class VmManager {
 
   async importInstance(userId: string, archivePath: string, opts?: { name?: string }): Promise<InstanceView> {
     const existing = await this.storage.listInstances(userId);
-    if (existing.length >= this.config.maxInstancesPerUser) {
+    if (quotaReached(existing.length, this.config.maxInstancesPerUser)) {
       throw new Error(`Instance limit reached (max ${this.config.maxInstancesPerUser} per user)`);
     }
 

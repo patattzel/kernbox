@@ -6,6 +6,10 @@ Kernbox runs real Linux 7.x VMs inside an unprivileged WebAssembly sandbox (`unk
 
 ## Frequently Asked Questions
 
+### Why does Kernbox stop at 20 running VMs when I set 80?
+
+Versions before 0.21.5 silently limited `MAX_RUNNING_PER_USER` to 20. Upgrade and check **both** the stored and concurrent limits in [Count quotas](./getting-started#count-quotas). Restart Kernbox after changing the environment, or recreate the Compose container. While signed in, open `/api/me` and check `limits.maxRunningPerUser` and `limits.maxInstancesPerUser`.
+
 ### Can I run Kernbox outside Cloudron (Standalone Docker)?
 **Yes!** While the root `Dockerfile`, `start.sh`, and `CloudronManifest.json` remain dedicated to Cloudron, Kernbox also ships with **`Dockerfile.standalone`**, **`docker-compose.yml`**, and **`.env.standalone.example`** so you can self-host it on any Docker host, Coolify, Dokploy, or Unraid server (`docker compose up -d`).
 

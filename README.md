@@ -223,7 +223,7 @@ cloudron install --location kernbox.yourdomain.com
 > **Optional: Pre-bundle Debian too**
 > By default, the Docker build pre-bundles Alpine (~4 MB) into `/app/code/distros` so Alpine boots instantly offline, while Debian (~78 MB) downloads on first use into `/app/data/cache/distros`. To bake both into the image:
 > ```bash
-> docker build --build-arg PREFETCH_DISTROS="alpine debian" -t ghcr.io/<your-user>/kernbox:0.21.4 .
+> docker build --build-arg PREFETCH_DISTROS="alpine debian" -t ghcr.io/<your-user>/kernbox:0.21.5 .
 > ```
 
 ---
@@ -287,17 +287,20 @@ Open `http://localhost:3000`. For ingress, configure `config.appOrigin`, matchin
 
 ### Configuration Reference (`/app/data/env.sh` on Cloudron or `.env` on Docker)
 
-On Cloudron, `start.sh` creates `/app/data/env.sh` on first boot (edit in Cloudron File Manager and restart). On Docker, pass variables via `.env` / `docker-compose.yml`:
+On Cloudron, edit the existing `/app/data/env.sh` in File Manager and restart Kernbox. For Compose, update `.env` and run `docker compose up -d`. See the [quota guide](https://patattzel.github.io/kernbox/guide/getting-started#count-quotas) for systemd, CLI, Helm and verification.
+
+**Upgrading to 0.21.5** — Review the four count quotas below before upgrading. Positive values above the old ceilings now take effect. An explicit `0` now means unlimited for that count (previously treated as `1`). Keep finite limits on shared hosts. To allow 80 simultaneous server VMs, set both `MAX_INSTANCES_PER_USER` and `MAX_RUNNING_PER_USER` to at least `80`. Stopped and hibernated instances still need storage slots. The dashboard shows unlimited counts as `∞`.
 
 | Variable | Default | Description |
 | --- | --- | --- |
-| `MAX_INSTANCES_PER_USER` | `12` | Maximum stored instances per user |
-| `MAX_RUNNING_PER_USER` | `3` | Maximum concurrently running VMs per user |
+| `MAX_INSTANCES_PER_USER` | `12` | Stored instances per user, including Browser compute (`0` unlimited) |
+| `MAX_RUNNING_PER_USER` | `3` | Concurrent server VMs per user, including starts and wakes (`0` unlimited) |
+| `MAX_TEMPLATES_PER_USER` | `16` | Owned custom templates per user (`0` unlimited) |
 | `MIN_MEMORY_MIB` / `DEFAULT_MEMORY_MIB` / `MAX_MEMORY_MIB` | `128` / `512` / `2048` | Guest RAM bounds (MiB) |
 | `DEFAULT_CPUS` / `MAX_CPUS_PER_INSTANCE` | `2` / `4` | Default and max SMP vCPUs per instance |
 | `DEFAULT_DISK_GIB` / `MAX_DISK_GIB` | `4` / `32` | Default and max sparse OS overlay disk (`kwdata.img`, up to `256`) |
 | `IDLE_TIMEOUT_MINUTES` | `30` | Default idle timeout in minutes (`0` disables globally; overrideable per VM via **Keep running** or `idleTimeoutMinutes`) |
-| `DEFAULT_AUTO_HIBERNATE` | `false` | Default `autoHibernate` setting for newly created instances (save live RAM checkpoint & free 100% RAM on idle instead of stopping) |
+| `DEFAULT_AUTO_HIBERNATE` | `false` (Compose and Helm use `true`) | Default `autoHibernate` setting for newly created instances (save live RAM checkpoint & free 100% RAM on idle instead of stopping) |
 | `WAKE_TIMEOUT_MS` | `30000` | Maximum milliseconds to wait when waking a hibernated VM for incoming HTTP/WS traffic |
 | `PUBLIC_WAKE_RATE_LIMIT` | `10` | Per-instance rate limit for unauthenticated Wake-on-Request triggers on public custom domains & `/share/` links |
 | `OCI_TRUSTED_TOKEN_ORIGINS` | *(empty)* | Comma-separated [HTTPS registry and token service pairs](https://patattzel.github.io/kernbox/guide/templates-and-blueprints.html), e.g. `https://registry.example=https://auth.example` |
@@ -312,13 +315,13 @@ On Cloudron, `start.sh` creates `/app/data/env.sh` on first boot (edit in Cloudr
 | `BLUEPRINT_BUILD_TIMEOUT_MINUTES` | `20` | Blueprint Builder recipe timeout in minutes (`1`–`60`; Debian builds default to `1024 MiB` RAM) |
 | `MAX_OCI_IMPORT_MB` | `1536` | Maximum unpacked OCI `linux/arm64` rootfs size per imported template (MiB) |
 | `MAX_UPLOAD_MB` / `MAX_IMPORT_MB` | `50` / `500` | Max `/work` file upload size and `.kernbox.tar.gz` archive import size (MiB) |
-| `MAX_SNAPSHOTS_PER_INSTANCE` | `8` | Maximum saved live RAM+disk snapshots per instance |
+| `MAX_SNAPSHOTS_PER_INSTANCE` | `8` | Saved RAM+disk snapshots per instance (`0` unlimited) |
 | `ALLOW_PRIVATE_NETWORK` | `false` | Allow guests to connect to RFC1918/loopback IPs (keep `false` on multi-user servers!) |
 | `ALLOWED_PRIVATE_HOSTS` | *(empty)* | Optional comma-separated hostnames or `*.domain` patterns (e.g. `rakazo.yourdomain.com`) that guest VMs may reach even when hairpin/internal DNS resolves to RFC1918/Docker IPs (`169.254.169.254` / cloud metadata and direct IP literals remain unconditionally blocked) |
 | `WISP_MAX_STREAMS` | `256` | Maximum concurrent outbound TCP/UDP streams per VM through the Wisp relay (increase for P2P/Tor) |
 | `PREVIEW_WILDCARD_DOMAIN` | *(auto)* | Base domain for automatic private root-path URLs (`https://<port>-<id>.<wildcard>/`). Auto-detected from `CLOUDRON_ALIAS_DOMAINS` / `ALIAS_DOMAINS` when a `*.domain` alias is configured |
 | `ALLOWED_CUSTOM_DOMAINS` | *(empty)* | Optional comma-separated allowlist of exact domains or wildcards (e.g. `zeronet.yourdomain.com,*.apps.yourdomain.com`) |
-| `MAX_DOMAINS_PER_USER` | `5` | Maximum explicit custom domain routes per user (`0` disables custom domain binding) |
+| `MAX_DOMAINS_PER_USER` | `5` | Explicit domain routes per user (0–50, `0` disables new bindings) |
 | `ALLOW_PUBLIC_DOMAIN_ROUTES` | `true` | Allow users to set `public` (no-login) access on custom domain routes (`false` enforces private owner-only auth) |
 | `TRUST_PROXY_IPS` | *(auto)* | Comma-separated reverse-proxy IPs for Express `trust proxy` (defaults to `CLOUDRON_PROXY_IP` on Cloudron) |
 | `SECRETS_MASTER_KEY` | *(auto)* | Optional 64-char hex master key for AES-256-GCM Secret Vault (defaults to `<DATA_DIR>/.secrets-master-key`) |

@@ -142,8 +142,24 @@ function intEnv(name: string, fallback: number, min = 0, max = Number.MAX_SAFE_I
   const raw = process.env[name];
   if (!raw) return fallback;
   const parsed = Number.parseInt(raw, 10);
-  if (!Number.isFinite(parsed)) return fallback;
-  return Math.max(min, Math.min(max, parsed));
+  const effective = Number.isFinite(parsed) ? Math.max(min, Math.min(max, parsed)) : fallback;
+  if (parsed !== effective || !/^[+-]?\d+$/.test(raw.trim())) {
+    console.warn(`[config] Invalid or out-of-range ${name}. Using ${effective}.`);
+  }
+  return effective;
+}
+
+function quotaEnv(name: string, fallback: number): number {
+  const raw = process.env[name]?.trim();
+  if (!raw) return fallback;
+  // Never interpret a malformed value such as "0.5" or "0oops" as unlimited.
+  const value = Number(raw);
+  if (!/^(0|[1-9]\d*)$/.test(raw) || !Number.isSafeInteger(value)) {
+    console.warn(`[config] Invalid ${name}. Expected a non-negative decimal integer. Using ${fallback}.`);
+    return fallback;
+  }
+  if (value === 0) console.warn(`[config] ${name}=0 removes this quota.`);
+  return value;
 }
 
 function boolEnv(name: string, fallback: boolean): boolean {
@@ -324,8 +340,8 @@ export function loadConfig(): AppConfig {
     ociTokenTrust: parseOciTokenTrust(process.env.OCI_TRUSTED_TOKEN_ORIGINS),
     mcpRegistrationEnabled: boolEnv("MCP_REGISTRATION_ENABLED", true),
     mcpAdminSubjects: (process.env.MCP_ADMIN_OIDC_SUBJECTS || "").split(",").map(s => s.trim()).filter(Boolean),
-    maxInstancesPerUser: intEnv("MAX_INSTANCES_PER_USER", 12, 1, 100),
-    maxRunningPerUser: intEnv("MAX_RUNNING_PER_USER", 3, 1, 20),
+    maxInstancesPerUser: quotaEnv("MAX_INSTANCES_PER_USER", 12),
+    maxRunningPerUser: quotaEnv("MAX_RUNNING_PER_USER", 3),
     defaultMemoryMiB,
     minMemoryMiB,
     maxMemoryMiB,
@@ -341,8 +357,8 @@ export function loadConfig(): AppConfig {
     maxUploadBytes: intEnv("MAX_UPLOAD_MB", 50, 1, 500) * 1024 * 1024,
     maxImportBytes: intEnv("MAX_IMPORT_MB", 500, 10, 2048) * 1024 * 1024,
     maxOciImportBytes: intEnv("MAX_OCI_IMPORT_MB", 1536, 64, 8192) * 1024 * 1024,
-    maxSnapshotsPerInstance: intEnv("MAX_SNAPSHOTS_PER_INSTANCE", 8, 1, 50),
-    maxTemplatesPerUser: intEnv("MAX_TEMPLATES_PER_USER", 16, 1, 100),
+    maxSnapshotsPerInstance: quotaEnv("MAX_SNAPSHOTS_PER_INSTANCE", 8),
+    maxTemplatesPerUser: quotaEnv("MAX_TEMPLATES_PER_USER", 16),
     blueprintBuildTimeoutMs: intEnv("BLUEPRINT_BUILD_TIMEOUT_MINUTES", 20, 1, 60) * 60_000,
     previewWildcardDomain,
     cloudronAliasDomains,

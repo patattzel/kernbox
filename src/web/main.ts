@@ -1,5 +1,6 @@
 import "@xterm/xterm/css/xterm.css";
 import "./styles.css";
+import { formatQuota, quotaReached } from "../server/quotas.js";
 
 import { FitAddon } from "@xterm/addon-fit";
 import { SearchAddon } from "@xterm/addon-search";
@@ -2264,7 +2265,7 @@ function renderModal(): void {
         local.disabled = customRoot;
         local.title = customRoot ? "OCI images require server compute" : "";
       }
-      const full = chosenCompute === "server" && serverRunning() >= limits.maxRunningPerUser;
+      const full = chosenCompute === "server" && quotaReached(serverRunning(), limits.maxRunningPerUser);
       if (startNow.disabled !== full) {
         startNow.checked = !full && preferredStart;
         startNow.disabled = full;
@@ -3840,7 +3841,7 @@ function renderModal(): void {
               <div>
                 <h3>📸 VM Snapshots — ${escapeHtml(inst.name)}</h3>
                 <p class="modal-subtitle">
-                  Freeze &amp; checkpoint a running Server-VM's exact RAM and <code>ext4</code> OS overlay (${state.instanceSnapshots.length}/${maxSnaps}). Ideal for instant rollbacks before risky installs or AI agent runs.
+                  Freeze &amp; checkpoint a running Server-VM's exact RAM and <code>ext4</code> OS overlay (${state.instanceSnapshots.length}/${formatQuota(maxSnaps)}). Ideal for instant rollbacks before risky installs or AI agent runs.
                 </p>
               </div>
               <button type="button" class="modal-close-x" id="modal-close-x" aria-label="Close">✕</button>
@@ -4368,7 +4369,7 @@ function renderModal(): void {
           <div class="modal-head">
             <div class="modal-head-title">
               <h3>📦 Custom Templates, OCI Import &amp; Blueprint Builder</h3>
-              <span class="badge badge-muted">${ownedCount} / ${maxTpls} owned</span>
+              <span class="badge badge-muted">${ownedCount} / ${formatQuota(maxTpls)} owned</span>
             </div>
             <button type="button" class="btn-icon" id="modal-close-x" aria-label="Close">✕</button>
           </div>
@@ -6464,8 +6465,9 @@ function renderApp(connectIfRunning: boolean): void {
   const effectiveInstances = state.instances.map(effectiveInstance);
   const runningCount = serverRunning();
   const localCount = effectiveInstances.filter(i => i.computeMode === "browser" && ["running","starting"].includes(i.status)).length;
+  quotaEl.title = "Stored instances · Active server VMs (∞ means unlimited)";
   quotaEl.textContent = state.limits
-    ? `${state.instances.length}/${state.limits.maxInstancesPerUser} · ${runningCount}/${state.limits.maxRunningPerUser} server${localCount ? " · " + localCount + " local" : ""}`
+    ? `${state.instances.length}/${formatQuota(state.limits.maxInstancesPerUser)} · ${runningCount}/${formatQuota(state.limits.maxRunningPerUser)} server${localCount ? " · " + localCount + " local" : ""}`
     : `${state.instances.length}`;
 
   // Show sort selector at 2+ instances and quick search filter at 3+ instances

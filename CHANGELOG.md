@@ -2,6 +2,15 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.21.5] - 2026-12-29
+
+### Operator-defined quotas
+
+- Honour configured counts for stored instances, running server VMs, templates and snapshots. This fixes [#16](https://github.com/patattzel/kernbox/issues/16), where a running limit of 80 silently became 20.
+- **Before upgrading**, review any explicit zero or high values. For these four counts, `0` now means unlimited (previously one). The defaults remain 12, 3, 16 and 8 respectively. Domain binding and per-VM resource limits keep their existing semantics.
+- Show unlimited counts as `∞`, log malformed settings and pass all four quotas through Compose and Helm. The [guide](https://patattzel.github.io/kernbox/guide/getting-started#count-quotas) explains how to check effective values.
+- Test the 80/81 boundary with simulated runtime entries and exercise unlimited quotas with an Alpine boot, snapshot and template through the authenticated API.
+
 ## [0.21.4] - 2026-12-27
 
 ### MCP administration

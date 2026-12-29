@@ -13,6 +13,8 @@ data:
   IDLE_TIMEOUT_MINUTES: {{ .Values.config.idleTimeoutMinutes | quote }}
   MAX_INSTANCES_PER_USER: {{ .Values.config.maxInstancesPerUser | quote }}
   MAX_RUNNING_PER_USER: {{ .Values.config.maxRunningPerUser | quote }}
+  MAX_TEMPLATES_PER_USER: {{ .Values.config.maxTemplatesPerUser | quote }}
+  MAX_SNAPSHOTS_PER_INSTANCE: {{ .Values.config.maxSnapshotsPerInstance | quote }}
   DEFAULT_MEMORY_MIB: {{ .Values.config.defaultMemoryMiB | quote }}
   MAX_MEMORY_MIB: {{ .Values.config.maxMemoryMiB | quote }}
   DEFAULT_CPUS: {{ .Values.config.defaultCpus | quote }}
