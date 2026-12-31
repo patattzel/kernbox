@@ -35,7 +35,7 @@
     "undici": "7.30.5",
     "unkernel": "0.3.0-261211-8c60aa6",
     "wland": "0.1.0-261208-e72f4c9",
-    "ws": "^8.18.1"
+    "ws": "^8.23.4"
   },
   "devDependencies": {
     "@types/express": "^5.0.1",
