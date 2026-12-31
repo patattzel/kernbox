@@ -2,6 +2,12 @@
 
 All notable changes to Kernbox will be documented in this file.
 
+## [0.21.7] - 2026-12-31
+
+### Security
+
+- Update ws to 8.23.4 to prevent denial of service from excessive decompression and processing many small buffered chunks (GHSA-8862-65x6-997w, GHSA-25qv-j4h4-x525).
+
 ## [0.21.6] - 2026-12-29
 
 ### Git workspace dialog
